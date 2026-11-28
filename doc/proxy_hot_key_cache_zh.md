@@ -64,3 +64,15 @@ slot 处于迁移或锁定状态时，proxy 不从热 key 缓存返回结果；s
 - `broadcast_dropped`
 - `broadcast_coalesced`
 - `remote_invalidations`
+
+## 真机验证脚本
+
+本能力没有独立脚本，由 [`../scripts/validation/proxy/run_proxy_functions.py`](../scripts/validation/proxy/run_proxy_functions.py) 的 `proxy-hot-key-cache` case 覆盖（该脚本共 7 个 case，其余属 `CLUSTER NODES` / `CLIENT LIST` / Stream 与 AUTH 防暴破）：allowlist 上的 key 在 proxy 1 命中缓存并记入 `hits`，随后经 proxy 0 写入，proxy 1 在 `hot_key_cache_ttl` 内读到新值（广播失效生效），同时核对 stats 的 `hot_key_cache` 字段。配置由 case 自己写入（`hot_key_cache_enabled` / `hot_key_cache_ttl` / `hot_key_cache_keys` / `hot_key_cache_broadcast_enabled`），结束时把 proxy TOML 原文件全文写回并重启 proxy。不覆盖客户端直连后端 Redis 的写入（那条路径只靠 TTL 收敛）。
+
+```bash
+python3 scripts/validation/env/setup_cluster.py --product codis-validation --groups 2 --replicas 1 --proxies 2
+python3 scripts/validation/proxy/run_proxy_functions.py --cluster <cluster.json>
+```
+
+- 证据：`run_proxy_functions-<run-id>.json`（默认 `.runtime/realmachine/`）；退出码 0 = 全部 case passed、1 = 有 failed、2 = 仅 blocked / skipped。
+- 当前状态：2026-11-28 macOS 本地冒烟通过；Linux 真机记录见 [validation/functional_regression_zh.md](validation/functional_regression_zh.md) §6，Linux 真机待记录（第 6.5 节待追加）。

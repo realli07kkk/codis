@@ -14,6 +14,8 @@ import hashlib
 import json
 import os
 import platform
+import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -687,6 +689,7 @@ def _ps_command(pid):
 
 
 def _pid_alive(pid):
+    """True while ``pid`` names a live process (a zombie counts as dead)."""
     try:
         os.kill(int(pid), 0)
     except ProcessLookupError:
@@ -695,6 +698,18 @@ def _pid_alive(pid):
         return True
     except OSError:
         return False
+    try:
+        proc = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        state = proc.stdout.decode("utf-8", "replace").strip()
+        if state.startswith("Z"):
+            return False
+    except (OSError, subprocess.SubprocessError):
+        pass
     return True
 
 
@@ -725,6 +740,11 @@ def stop_pid(pid, name, expect_substring=None, timeout=5):
         return result
     command = _ps_command(pid)
     if command is None:
+        return result
+    if "<defunct>" in command:
+        # A zombie has already exited; its parent simply has not waited for it.
+        result["status"] = "not_running"
+        result["command"] = command
         return result
     if expect_substring:
         wanted = (
@@ -958,6 +978,431 @@ def main_guard(evidence, fn, output_path=None):
 
 
 # ---------------------------------------------------------------------------
+# etcd 3.7 (the only coordinator of the current line)
+# ---------------------------------------------------------------------------
+
+ETCD_PRODUCT_PREFIX = "/codis3"
+
+
+def _endpoints_text(value):
+    """Normalise an endpoint list / comma separated string into one CSV string."""
+    if isinstance(value, (list, tuple)):
+        items = [str(item).strip() for item in value]
+    else:
+        items = [item.strip() for item in str(value).split(",")]
+    return ",".join(item for item in items if item)
+
+
+def find_etcd_binary(explicit=None, repo=None, name="etcd"):
+    """Locate the ``etcd`` / ``etcdctl`` binary.
+
+    Order: ``explicit`` (a file or a directory holding the binary), the
+    ``ETCD_BIN`` environment variable, ``PATH``, then
+    ``<repo>/.runtime/tools/etcd*/etcd`` (official release archives unpacked
+    by the operator; ``.runtime`` is gitignored so nothing is committed).
+    Returns ``None`` when nothing is found; callers decide whether that is a
+    blocker or only disables an optional probe.
+    """
+    candidates = []
+    for explicit in (explicit, os.environ.get("ETCD_BIN")):
+        if not explicit:
+            continue
+        path = Path(explicit).expanduser()
+        if path.is_dir():
+            candidates.append(path / name)
+        else:
+            # A path to the etcd binary: etcdctl ships next to it.
+            candidates.append(path.parent / name)
+            if path.name == name:
+                candidates.append(path)
+    which = shutil.which(name)
+    if which:
+        candidates.append(Path(which))
+    roots = []
+    if repo is not None:
+        roots.append(Path(repo) / ".runtime" / "tools")
+    here = Path(__file__).resolve()
+    for parent in [here] + list(here.parents):
+        candidate_root = parent / ".runtime" / "tools"
+        if candidate_root.is_dir():
+            roots.append(candidate_root)
+    for root in roots:
+        if not root.is_dir():
+            continue
+        candidates.append(root / name)
+        candidates.extend(sorted(root.glob("etcd*/{}".format(name))))
+        candidates.extend(sorted(root.glob("etcd-*/{}".format(name))))
+    for candidate in candidates:
+        try:
+            if candidate.is_file() and os.access(str(candidate), os.X_OK):
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def etcd_version(binary):
+    """Return the first ``etcd Version:`` line of ``etcd --version``."""
+    if not binary:
+        return None
+    result = run([binary, "--version"], timeout=15, check=False)
+    for line in result["stdout"].splitlines():
+        if line.lower().startswith("etcd version"):
+            return line.strip()
+    return result["stdout"].strip() or None
+
+
+def local_etcd_command(binary, *, name, client_url, peer_url, data_dir, extra=None):
+    """Return the argument vector of a single-member etcd process."""
+    command = [
+        str(binary),
+        "--name",
+        str(name),
+        "--data-dir",
+        str(data_dir),
+        "--listen-client-urls",
+        str(client_url),
+        "--advertise-client-urls",
+        str(client_url),
+        "--listen-peer-urls",
+        str(peer_url),
+        "--initial-advertise-peer-urls",
+        str(peer_url),
+        "--initial-cluster",
+        "{}={}".format(name, peer_url),
+        "--initial-cluster-state",
+        "new",
+        "--log-level",
+        "info",
+    ]
+    command.extend(str(item) for item in (extra or []))
+    return command
+
+
+def render_etcd_config(
+    path,
+    *,
+    endpoints,
+    username=None,
+    password=None,
+    dial_timeout=None,
+    request_timeout=None,
+    ca_file=None,
+    cert_file=None,
+    key_file=None,
+):
+    """Render the ``--etcd-config`` TOML connection file (doc/tutorial_zh.md §2.1)."""
+    lines = ["endpoints = [{}]".format(", ".join(_toml_string(e) for e in endpoints))]
+    if dial_timeout:
+        lines.append("dial_timeout = {}".format(_toml_string(dial_timeout)))
+    if request_timeout:
+        lines.append("request_timeout = {}".format(_toml_string(request_timeout)))
+    if username:
+        lines.append("username = {}".format(_toml_string(username)))
+    if password:
+        lines.append("password = {}".format(_toml_string(password)))
+    for key, value in (("ca_file", ca_file), ("cert_file", cert_file), ("key_file", key_file)):
+        if value:
+            lines.append("{} = {}".format(key, _toml_string(value)))
+    return _write_conf(path, lines)
+
+
+def etcdctl(etcd_binary, endpoints, *args, user=None, timeout=20, check=False):
+    """Run ``etcdctl`` (looked up next to ``etcd``) with ``--endpoints``."""
+    binary = find_etcd_binary(etcd_binary, name="etcdctl")
+    if binary is None:
+        return None
+    command = [str(binary), "--endpoints=" + _endpoints_text(endpoints)]
+    if user:
+        command.extend(["--user", str(user)])
+    command.extend(str(item) for item in args)
+    env = {"ETCDCTL_API": "3"}
+    return run(command, timeout=timeout, check=check, env=env, truncate=False)
+
+
+def etcdctl_keys(etcd_binary, endpoints, prefix, user=None):
+    """Return the key names stored under ``prefix`` ([] when etcdctl is absent)."""
+    result = etcdctl(etcd_binary, endpoints, "get", "--prefix", "--keys-only", prefix, user=user)
+    if result is None or result["returncode"] != 0:
+        return []
+    return [line.strip() for line in result["stdout"].splitlines() if line.strip()]
+
+
+def etcd_health(etcd_binary, endpoints, user=None):
+    """Return ``{"ok", "detail"}`` from ``etcdctl endpoint health`` (None without etcdctl)."""
+    result = etcdctl(etcd_binary, endpoints, "endpoint", "health", user=user)
+    if result is None:
+        return None
+    return {"ok": result["returncode"] == 0, "detail": result["stdout"].strip()[:2000]}
+
+
+def etcd_endpoint_status(etcd_binary, endpoints, user=None):
+    """Return the parsed ``etcdctl endpoint status -w json`` payload, or None."""
+    result = etcdctl(etcd_binary, endpoints, "endpoint", "status", "-w", "json", user=user)
+    if result is None or result["returncode"] != 0:
+        return None
+    try:
+        return json.loads(result["stdout"])
+    except ValueError:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# dashboard / proxy helpers shared by the scenario scripts
+# ---------------------------------------------------------------------------
+
+
+def admin_cmd(repo, admin_port, *args, timeout=60, check=True, truncate=True, etcd_config=None):
+    """Run ``codis-admin --dashboard=127.0.0.1:<port> ...``."""
+    command = [str(Path(repo) / "bin" / "codis-admin"), "--dashboard=127.0.0.1:{}".format(int(admin_port))]
+    command.extend(str(a) for a in args)
+    if etcd_config:
+        command.extend(["--etcd-config", str(etcd_config)])
+    return run(command, cwd=repo, timeout=timeout, check=check, truncate=truncate)
+
+
+def topom_url(cluster, path):
+    """Build a dashboard topom URL; ``{xauth}`` placeholders are replaced.
+
+    ``/api/topom/model`` is registered without an xauth segment
+    (pkg/topom/topom_api.go); every other route carries ``/{xauth}``.
+    """
+    dashboard = cluster.get("dashboard") or {}
+    url = "http://{}/{}".format(dashboard["addr"], path.lstrip("/")).format(xauth=cluster["xauth"])
+    return url
+
+
+def topom_json(cluster, method, path, body=None, timeout=15):
+    """Call a topom API and return ``(status, data)`` (see :func:`http_json`)."""
+    return http_json(method, topom_url(cluster, path), body=body, timeout=timeout)
+
+
+def cause_text(data):
+    """Extract the dashboard error text (``{"Cause": ...}`` or plain text)."""
+    if isinstance(data, dict):
+        return str(data.get("Cause") or data.get("error") or json.dumps(data, sort_keys=True))
+    return str(data)
+
+
+def slots_status(repo, admin_port, timeout=20):
+    """Return the parsed ``codis-admin --slots-status`` list."""
+    result = admin_cmd(repo, admin_port, "--slots-status", timeout=timeout, truncate=False)
+    try:
+        return json.loads(result["stdout"])
+    except ValueError as err:
+        raise ValidationError("cannot parse --slots-status output: {}".format(err))
+
+
+def topom_stats(cluster, timeout=15):
+    """Return ``GET /api/topom/stats/{xauth}`` — the whole cluster view.
+
+    Keys used by the scripts: ``slots`` (``models.SlotMapping`` list),
+    ``group.models`` / ``group.stats[addr]`` (``models.Group`` + Redis
+    ``INFO`` excerpts such as ``role`` / ``master_link_status``) and
+    ``proxy.models`` / ``proxy.stats[token]`` (``models.Proxy`` with ``state``
+    and the proxy ``/proxy/stats`` payload). ``/api/topom/model`` only returns
+    the dashboard descriptor, not the cluster.
+    """
+    status, data = topom_json(cluster, "GET", "/api/topom/stats/{xauth}", timeout=timeout)
+    if status != 200 or not isinstance(data, dict):
+        raise ValidationError("GET /api/topom/stats returned HTTP {}: {}".format(status, cause_text(data)))
+    return data
+
+
+def wait_slot_actions_drained(repo, admin_port, timeout=120, interval=0.5, expect=None, settle=1.5):
+    """Wait until no slot is locked / migrating and ``expect(slots)`` holds.
+
+    ``codis-admin --slot-action --create`` returns before the executor picks the
+    action up, so a poll that only looks for "nothing in flight" can pass
+    before the migration even started. The drained condition must therefore
+    hold for ``settle`` seconds, and ``expect`` (e.g. "slot 360 is owned by
+    group 2") must hold as well. Returns the final slot list.
+    """
+    deadline = time.time() + timeout
+    last = None
+    stable_since = None
+    while time.time() < deadline:
+        slots = slots_status(repo, admin_port)
+        busy = [
+            slot
+            for slot in slots
+            if slot.get("locked") or slot.get("migrate_from") or (slot.get("action") or {}).get("state")
+        ]
+        satisfied = not busy and (expect is None or expect(slots))
+        if satisfied:
+            if stable_since is None:
+                stable_since = time.time()
+            elif time.time() - stable_since >= settle:
+                return slots
+        else:
+            stable_since = None
+            last = "{} busy".format(len(busy)) if busy else "expectation not met"
+        time.sleep(interval)
+    raise ValidationError(
+        "slots did not settle within {}s (last: {})".format(timeout, last or "no poll")
+    )
+
+
+def group_problems(stats):
+    """Return a list of textual problems in ``topom_stats()["group"]``.
+
+    Empty when every group is in sync, no server action is pending (``synced``
+    is the settled state a sync action keeps), every server reports a role and
+    every replica reports ``master_link_status=up``.
+    """
+    problems = []
+    server_stats = stats.get("group", {}).get("stats", {})
+    for group in stats.get("group", {}).get("models", []):
+        if group.get("out_of_sync"):
+            problems.append("group-{} out_of_sync".format(group.get("id")))
+        for server in group.get("servers", []):
+            state = (server.get("action") or {}).get("state")
+            if state and state != "synced":
+                problems.append("{} action={}".format(server.get("server"), state))
+            info = (server_stats.get(server.get("server")) or {})
+            fields = info.get("stats") or {}
+            if info.get("error") or not fields:
+                problems.append("{} stats error: {}".format(server.get("server"), info.get("error")))
+                continue
+            if fields.get("role") == "slave" and fields.get("master_link_status") != "up":
+                problems.append("{} master_link_status={}".format(server.get("server"), fields.get("master_link_status")))
+    return problems
+
+
+def wait_groups_synced(cluster, timeout=90, interval=0.5):
+    """Wait until :func:`group_problems` is empty; return the final stats."""
+    deadline = time.time() + timeout
+    last = []
+    while time.time() < deadline:
+        stats = topom_stats(cluster)
+        last = group_problems(stats)
+        if not last:
+            return stats
+        time.sleep(interval)
+    raise ValidationError("groups not synced after {}s: {}".format(timeout, "; ".join(last[:5])))
+
+
+def proxy_stats(admin_addr, timeout=5):
+    """Return ``GET http://<admin>/proxy/stats`` (xauth-free route)."""
+    status, data = http_json("GET", "http://{}/proxy/stats".format(admin_addr), timeout=timeout)
+    if status != 200 or not isinstance(data, dict):
+        raise ValidationError("GET /proxy/stats on {} returned HTTP {}: {}".format(admin_addr, status, cause_text(data)))
+    return data
+
+
+def wait_proxy_online(admin_addr, timeout=120):
+    """Wait until the proxy reports ``online=true`` and return its stats."""
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        try:
+            stats = proxy_stats(admin_addr, timeout=5)
+            if stats.get("online"):
+                return stats
+            last = "online={!r}".format(stats.get("online"))
+        except ValidationError as err:
+            last = str(err)
+        time.sleep(0.3)
+    raise ValidationError("proxy admin {} did not come online within {}s: {}".format(admin_addr, timeout, last))
+
+
+def proxy_start_command(cluster, index, repo=None):
+    """Return the argv that starts proxy ``index`` as setup_cluster.py did."""
+    proxy = cluster["proxies"][index]
+    bin_dir = Path(cluster.get("bin_dir") or (Path(repo) / "bin"))
+    command = [str(bin_dir / "codis-proxy"), "-c", proxy["conf"], "--dashboard={}".format(cluster["dashboard"]["addr"])]
+    # The proxy takes --dashboard (auto online) together with --etcd-config
+    # (connection file); a bare --etcd is a mutually exclusive discovery source.
+    etcd_config = (cluster.get("coordinator") or {}).get("config_file")
+    if etcd_config:
+        command.extend(["--etcd-config", str(etcd_config)])
+    return command
+
+_STARTED_PROXIES = {}
+
+
+def _reap_started_proxy(pid):
+    """Wait on a proxy this process started earlier so it cannot turn into a zombie."""
+    proc = _STARTED_PROXIES.pop(pid, None)
+    if proc is None:
+        return None
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+        else:
+            proc.wait(timeout=5)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return {"pid": pid, "reaped": True}
+
+
+def restart_proxy(cluster, cluster_path, index, repo, note=None, timeout=60):
+    """Stop proxy ``index``, start it again, record the new pid in cluster.json."""
+    proxy = cluster["proxies"][index]
+    old_pid = proxy.get("pid")
+    _reap_started_proxy(old_pid)
+    stopped = stop_pid(old_pid, "codis-proxy-{}".format(index), expect_substring=[proxy["conf"], str(repo)])
+    if stopped.get("status") not in ("stopped", "not_running"):
+        raise ValidationError("cannot stop codis-proxy-{}: {}".format(index, json.dumps(stopped, sort_keys=True)))
+    if not wait_port_closed(proxy["port"], host=proxy.get("host", "127.0.0.1"), timeout=15):
+        raise ValidationError("proxy port {} stayed open".format(proxy["port"]))
+    log_path = Path(proxy["log"])
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    command = proxy_start_command(cluster, index, repo)
+    with log_path.open("ab") as handle:
+        handle.write("# {} restart by {}\n".format(utc_now(), note or "vlib.restart_proxy").encode("utf-8"))
+        handle.flush()
+        proc = subprocess.Popen(
+            command,
+            cwd=str(repo),
+            stdin=subprocess.DEVNULL,
+            stdout=handle,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    proxy["pid"] = proc.pid
+    _STARTED_PROXIES[proc.pid] = proc
+    save_cluster(cluster, cluster_path)
+    wait_tcp(proxy["admin_addr"], timeout=timeout)
+    wait_tcp(proxy["addr"], timeout=timeout)
+    wait_proxy_online(proxy["admin_addr"], timeout=timeout)
+    return {"pid": proc.pid, "command": " ".join(command), "log": str(log_path)}
+
+
+def rewrite_toml(path, set_values=None, append_lines=None):
+    """Rewrite ``key = value`` lines of a TOML file in place.
+
+    ``set_values`` keys replace the first matching top-level key (appended when
+    absent); ``append_lines`` are raw lines appended at the end (later duplicate
+    keys are rejected by the TOML decoder, so prefer ``set_values``).
+    """
+    target = Path(path)
+    lines = target.read_text(encoding="utf-8").splitlines()
+    for key, value in (set_values or {}).items():
+        pattern = re.compile(r"^{}\s*=\s*".format(re.escape(key)))
+        for position, line in enumerate(lines):
+            if pattern.match(line):
+                lines[position] = "{} = {}".format(key, _toml_scalar(value))
+                break
+        else:
+            lines.append("{} = {}".format(key, _toml_scalar(value)))
+    lines.extend(str(item) for item in (append_lines or []))
+    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return target
+
+
+def restart_proxy_with_config(cluster, cluster_path, index, repo, *, note, set_values=None, append_lines=None):
+    """Rewrite proxy ``index``'s config (see :func:`rewrite_toml`) and restart it."""
+    rewrite_toml(cluster["proxies"][index]["conf"], set_values=set_values, append_lines=append_lines)
+    return restart_proxy(cluster, cluster_path, index, repo, note=note)
+
+
+# ---------------------------------------------------------------------------
 # config generators
 # ---------------------------------------------------------------------------
 
@@ -981,6 +1426,8 @@ def _toml_scalar(value):
         return _toml_bool(value)
     if isinstance(value, (int, float)):
         return str(value)
+    if isinstance(value, (list, tuple)):
+        return "[{}]".format(", ".join(_toml_scalar(item) for item in value))
     return _toml_string(value)
 
 
@@ -1056,22 +1503,29 @@ def render_dashboard_conf(
     path,
     *,
     admin_port,
-    coordinator_dir,
+    coordinator_addr,
     product,
     workdir,
     pitr_enabled=True,
     pitr_restart_command=None,
     rdb_workspace=None,
     rdb_remote_fetch_auth=None,
+    data_migration_enabled=True,
+    data_migration_shake_bin="bin/codis-shake",
     extra=None,
 ):
-    """Render a codis-dashboard TOML config."""
+    """Render a codis-dashboard TOML config for the etcd 3.7 line.
+
+    ``coordinator_addr`` is the comma separated etcd client URL list; it is only
+    the address fallback because credentials and TLS material belong to the
+    ``--etcd-config`` connection file (see doc/tutorial_zh.md §2.1).
+    """
     workdir = Path(workdir)
     workspace = Path(rdb_workspace) if rdb_workspace else workdir / "rdb-analysis"
     remote_fetch = bool(rdb_remote_fetch_auth)
     lines = [
-        'coordinator_name = "filesystem"',
-        "coordinator_addr = {}".format(_toml_string(coordinator_dir)),
+        'coordinator_name = "etcd"',
+        "coordinator_addr = {}".format(_toml_string(_endpoints_text(coordinator_addr))),
         "product_name = {}".format(_toml_string(product)),
         'product_auth = ""',
         "admin_addr = {}".format(_toml_string("127.0.0.1:{}".format(int(admin_port)))),
@@ -1104,43 +1558,87 @@ def render_dashboard_conf(
         "pitr_max_concurrent_jobs = 1",
         'pitr_job_timeout = "30m"',
         "pitr_restart_command = {}".format(_toml_string(pitr_restart_command or "")),
+        "data_migration_enabled = {}".format(_toml_bool(data_migration_enabled)),
+        "data_migration_workspace = {}".format(_toml_string(workdir / "data-migration")),
+        "data_migration_shake_bin = {}".format(_toml_string(data_migration_shake_bin)),
+        "data_migration_max_concurrent_jobs = 2",
+        "data_migration_max_jobs_retained = 50",
     ]
     lines.extend(_extra_lines(extra))
     return _write_conf(path, lines)
 
 
-def render_proxy_conf(path, *, admin_port, proxy_port, product, acl_enabled=True, extra=None):
-    """Render a codis-proxy TOML config."""
+def render_proxy_conf(
+    path,
+    *,
+    admin_port,
+    proxy_port,
+    product,
+    acl_enabled=True,
+    session_auth=None,
+    etcd_register_online=None,
+    cluster_nodes_compat=None,
+    hot_key_cache=None,
+    bruteforce=None,
+    extra=None,
+):
+    """Render a codis-proxy TOML config.
+
+    ``etcd_register_online`` / ``cluster_nodes_compat`` are only written when
+    given (``all`` requires registration, see pkg/proxy/config.go). The
+    ``hot_key_cache`` and ``bruteforce`` mappings accept the ``hot_key_cache_*``
+    / ``session_auth_bruteforce_*`` TOML keys without their prefix, e.g.
+    ``{"enabled": True, "keys": ["hk:v1"]}``.
+    """
     lines = [
         "product_name = {}".format(_toml_string(product)),
         'product_auth = ""',
-        'session_auth = ""',
-        "admin_addr = {}".format(_toml_string("127.0.0.1:{}".format(int(admin_port)))),
-        'proto_type = "tcp4"',
-        "proxy_addr = {}".format(_toml_string("127.0.0.1:{}".format(int(proxy_port)))),
-        'proxy_datacenter = "validation"',
-        "codis_acl_enabled = {}".format(_toml_bool(acl_enabled)),
-        "proxy_max_clients = 1000",
-        'proxy_max_offheap_size = "0"',
-        'proxy_heap_placeholder = "0"',
-        'backend_ping_period = "1s"',
-        'backend_recv_bufsize = "128kb"',
-        'backend_recv_timeout = "30s"',
-        'backend_send_bufsize = "128kb"',
-        'backend_send_timeout = "30s"',
-        "backend_max_pipeline = 1024",
-        "backend_primary_only = false",
-        "backend_primary_parallel = 1",
-        "backend_replica_parallel = 1",
-        'backend_keepalive_period = "75s"',
-        "backend_number_databases = 16",
-        'session_recv_bufsize = "128kb"',
-        'session_recv_timeout = "30m"',
-        'session_send_bufsize = "64kb"',
-        'session_send_timeout = "30s"',
-        "session_max_pipeline = 1024",
-        'session_keepalive_period = "75s"',
-        "session_break_on_failure = false",
+        "session_auth = {}".format(_toml_string(session_auth or "")),
     ]
+    if bruteforce:
+        for key, value in bruteforce.items():
+            lines.append("session_auth_bruteforce_{} = {}".format(key, _toml_scalar(value)))
+    lines.extend(
+        [
+            "admin_addr = {}".format(_toml_string("127.0.0.1:{}".format(int(admin_port)))),
+            'proto_type = "tcp4"',
+            "proxy_addr = {}".format(_toml_string("127.0.0.1:{}".format(int(proxy_port)))),
+            'proxy_datacenter = "validation"',
+            "codis_acl_enabled = {}".format(_toml_bool(acl_enabled)),
+        ]
+    )
+    if cluster_nodes_compat is not None:
+        lines.append("cluster_nodes_compat = {}".format(_toml_string(cluster_nodes_compat)))
+        lines.append('cluster_nodes_refresh_period = "1s"')
+    if etcd_register_online is not None:
+        lines.append("etcd_register_online = {}".format(_toml_bool(etcd_register_online)))
+    lines.extend(
+        [
+            "proxy_max_clients = 1000",
+            'proxy_max_offheap_size = "0"',
+            'proxy_heap_placeholder = "0"',
+            'backend_ping_period = "1s"',
+            'backend_recv_bufsize = "128kb"',
+            'backend_recv_timeout = "30s"',
+            'backend_send_bufsize = "128kb"',
+            'backend_send_timeout = "30s"',
+            "backend_max_pipeline = 1024",
+            "backend_primary_only = false",
+            "backend_primary_parallel = 1",
+            "backend_replica_parallel = 1",
+            'backend_keepalive_period = "75s"',
+            "backend_number_databases = 16",
+            'session_recv_bufsize = "128kb"',
+            'session_recv_timeout = "30m"',
+            'session_send_bufsize = "64kb"',
+            'session_send_timeout = "30s"',
+            "session_max_pipeline = 1024",
+            'session_keepalive_period = "75s"',
+            "session_break_on_failure = false",
+        ]
+    )
+    if hot_key_cache:
+        for key, value in hot_key_cache.items():
+            lines.append("hot_key_cache_{} = {}".format(key, _toml_scalar(value)))
     lines.extend(_extra_lines(extra))
     return _write_conf(path, lines)

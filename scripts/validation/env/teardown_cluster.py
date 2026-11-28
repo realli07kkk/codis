@@ -31,7 +31,7 @@ def build_parser():
 
 
 def stop_order(cluster):
-    """Return ``[(name, pid, pidfile)]`` in proxy -> fe -> dashboard -> server order."""
+    """Return ``[(name, pid, pidfile)]`` in proxy -> fe -> dashboard -> server -> etcd order."""
     targets = []
     for proxy in reversed(cluster.get("proxies") or []):
         targets.append(
@@ -52,11 +52,18 @@ def stop_order(cluster):
                     server.get("pidfile"),
                 )
             )
+    coordinator = cluster.get("coordinator") or {}
+    if coordinator.get("type") == "etcd" and coordinator.get("mode") == "local" and coordinator.get("pid"):
+        targets.append(("etcd", coordinator.get("pid"), None))
     return targets
 
 
 def cluster_ports(cluster):
     ports = []
+    coordinator = cluster.get("coordinator") or {}
+    for key in ("client_port", "peer_port"):
+        if coordinator.get(key):
+            ports.append(int(coordinator[key]))
     dashboard = cluster.get("dashboard") or {}
     if dashboard.get("port"):
         ports.append(int(dashboard["port"]))
@@ -109,6 +116,12 @@ def main(argv=None):
     report = {
         "cluster": str(cluster_path),
         "generated_at": vlib.utc_now(),
+        "coordinator": {
+            "type": (cluster.get("coordinator") or {}).get("type"),
+            "mode": (cluster.get("coordinator") or {}).get("mode"),
+            "endpoints": (cluster.get("coordinator") or {}).get("endpoints"),
+            "stopped_by_this_script": (cluster.get("coordinator") or {}).get("mode") == "local",
+        },
         "stopped": [],
         "ports_released": False,
         "workdir_removed": False,

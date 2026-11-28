@@ -186,4 +186,5 @@ Forced DB 是 proxy 的路由属性，不会渲染进 Redis `ACL SETUSER`；迁�
 - 证据：`run_acl-<run-id>.json`（默认 `.runtime/realmachine/`），退出码 0 = passed、1 = failed、2 = 仅 blocked / skipped。
 - 实测差异：明文密码规则被拒的实际文案是 `acl user <name>: plain password token is not allowed`，不是 `plaintext ...`。
 - 实测差异：Redis master 重启后 runtime ACL 丢失，proxy 上以该用户 `AUTH` 仍成功，但后续命令实际返回 `ERR handle response, backend conn failure, EOF`（proxy 为 ACL 用户单独建后端连接并以该用户认证，连 Redis 的 AUTH 就失败），并非上文所述 `NOPERM`；`codis-admin --acl-sync` 后恢复。
+- 当前状态：2026-11-28 macOS 本地冒烟通过（18/18 passed）；Linux 真机记录见 [validation/functional_regression_zh.md](validation/functional_regression_zh.md) §6，Linux 真机待记录（第 6.5 节待追加）。
 - 脚本总索引见 [`../scripts/validation/README.md`](../scripts/validation/README.md)。

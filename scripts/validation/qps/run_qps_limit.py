@@ -190,56 +190,15 @@ def restart_proxy(ctx, case, index):
     cluster = ctx["cluster"]
     proxy = cluster["proxies"][index]
     old_pid = proxy.get("pid")
-    stopped = vlib.stop_pid(
-        old_pid,
-        "codis-proxy-{}".format(index),
-        expect_substring=[proxy["conf"], str(ctx["repo"])],
+    case.step("stopping proxy", index=index, pid=old_pid)
+    result = vlib.restart_proxy(
+        cluster,
+        ctx["cluster_path"],
+        index,
+        ctx["repo"],
+        note=SCRIPT,
     )
-    case.step("proxy stopped", index=index, pid=old_pid, status=stopped.get("status"))
-    if stopped.get("status") not in ("stopped", "not_running"):
-        raise vlib.ValidationError(
-            "cannot stop codis-proxy-{}: {}".format(index, json.dumps(stopped, sort_keys=True))
-        )
-    if not vlib.wait_port_closed(proxy["port"], host=proxy["host"], timeout=15):
-        raise vlib.ValidationError("proxy port {} stayed open".format(proxy["port"]))
-    log_path = Path(proxy["log"])
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    command = [
-        str(Path(ctx["bin_dir"]) / "codis-proxy"),
-        "-c",
-        proxy["conf"],
-        "--dashboard={}".format(cluster["dashboard"]["addr"]),
-    ]
-    with log_path.open("ab") as handle:
-        handle.write(
-            "# {} restart by {}\n".format(vlib.utc_now(), SCRIPT).encode("utf-8")
-        )
-        handle.flush()
-        proc = subprocess.Popen(
-            command,
-            cwd=str(ctx["repo"]),
-            stdin=subprocess.DEVNULL,
-            stdout=handle,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-    proxy["pid"] = proc.pid
-    vlib.save_cluster(cluster, ctx["cluster_path"])
-    case.step(
-        "proxy restarted",
-        index=index,
-        pid=proc.pid,
-        command=" ".join(command),
-        log=str(log_path),
-    )
-    vlib.wait_tcp(proxy["admin_addr"], timeout=60)
-    vlib.wait_tcp(proxy["addr"], timeout=60)
-    return proc.pid
-
-
-# ---------------------------------------------------------------------------
-# cases
-# ---------------------------------------------------------------------------
+    case.step("proxy restarted", index=index, **result)
 
 
 def case_qps_initial(evidence, ctx):

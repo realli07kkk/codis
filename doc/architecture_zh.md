@@ -210,7 +210,7 @@ flowchart LR
 | `Makefile`、`extern/redis-8.6.3/Makefile`、`extern/redis-8.6.3/src/Makefile` | `build-all`、`build-platforms`、`release-platforms`、`build-platform-artifact`、`build-no-redis-platform`；Redis 8 源码接入点（`codis_rdb_export.o` 在同一 Makefile 中登记） |
 | `config/redis.conf`、`config/sentinel.conf` | Redis 8 Codis Server tracked 默认模板，`redis.conf` 显式包含 `codis-enabled yes` |
 | `go.mod`、`go.sum` | module 依赖、`replace` 指令与校验锁定 |
-| `example/server.py`、`scripts/redis8_local_validation.py`、`scripts/validation/` | 本地示例入口；本地 Mac 非性能 validation gate。注意：`scripts/redis8_local_validation.py` 里的 filesystem coordinator 配置尚未适配 etcd，见[发布说明](etcd_3_7_release_notes_zh.md)；真机验证脚本（环境搭建、能力场景、Playwright） |
+| `example/server.py`、`scripts/redis8_local_validation.py`、`scripts/validation/` | 本地示例入口；本地 Mac 非性能 validation gate。`scripts/redis8_local_validation.py` 已迁到 etcd 3.7（每个场景各自起一个单成员 etcd），`scripts/validation/` 是 etcd 新线的真机验证脚本（环境搭建、能力场景、Playwright） |
 
 ## 已知约束与边界
 
@@ -274,6 +274,12 @@ flowchart LR
 - 为 stream 补齐 `GetElemCount()`。
 
 升级上游版本时必须重新确认以上四点，否则 Redis 8 RDB 会在 dashboard 侧解析失败。
+
+## 真机验证脚本
+
+codis-ha 的整体功能验证由 [`../scripts/validation/ha/run_ha.py`](../scripts/validation/ha/run_ha.py) 覆盖，4 个 case：`ha-precheck`（各组有副本且 synced、dashboard 应答、`bin/codis-ha` 就位）、`ha-process-starts`（进程启动并发现 dashboard）、`ha-promotes-replica`（SIGKILL master 后副本提升，实测 2.6–3.6s，proxy 恢复读写）、`ha-restores-topology`（宕掉的 master 以副本身份拉回并重新 synced）。运行 `python3 scripts/validation/ha/run_ha.py --cluster <cluster.json>`，或直接用一键套件 `scripts/validation/suite/run_suite.py`（ha 是最后一步）。
+
+恢复拓扑前必须先停 codis-ha：它会把重同步中的副本 `group-del`，所以 `ha-restores-topology` 自己先停 ha 再恢复。该脚本会 SIGKILL 一个 Group Master，只能对一次性验证集群跑；多副本选择策略、dashboard 的 server/proxy 修复路径与 coordinator 故障注入不在它的范围。当前状态：2026-11-28 macOS 本地冒烟通过；Linux 真机记录见 [validation/functional_regression_zh.md](validation/functional_regression_zh.md) §6，Linux 真机待记录（第 6.5 节待追加）。
 
 ## 相关文档
 

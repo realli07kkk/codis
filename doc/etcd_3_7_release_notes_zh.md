@@ -52,7 +52,9 @@
 | `ansible/` | **已适配** | 角色变量与模板改为 etcd 连接参数 |
 | `example/` | **已适配** | 示例配置与启动命令按新线再生 |
 | `deploy/Makefile` | **未动** | 按仓库约定本次未改 |
-| `scripts/validation/env/*`、`scripts/redis8_local_validation.py` | **未适配（后续验证工作）** | 仍生成旧线 coordinator 配置，不作为新线建群证据；新线本地端到端证据见[实施交付记录](etcd_3_7_implementation_record_zh.md) §8.4 |
+| `scripts/validation/vlib.py`、`scripts/validation/env/*`（含 `setup_cluster.py`）、`scripts/redis8_local_validation.py` | **已适配** | 统一生成 etcd 3.7 连接配置（`--etcd-config` 连接文件 / 本地单成员 etcd / `--etcd-endpoints` 外部 etcd），不再写旧线 coordinator 配置；2026-11-28 macOS 本地冒烟通过（HEAD `bcfc31e9` + 未提交脚本改动，etcd 3.7.4 darwin-arm64 单成员），**Linux 真机验证待记录**。脚本总表与运行记录见[真机整体功能回归手册](validation/functional_regression_zh.md)（§3 总表、§6 记录，Linux 记录待追加到 §6.5） |
+
+脚本已全部适配 etcd 3.7（不再生成旧线 coordinator 配置）；逐文件状态、一键套件与冒烟清单见[真机整体功能回归手册](validation/functional_regression_zh.md)：2026-11-28 macOS 本地冒烟通过，Linux 真机验证待记录（记录追加在该手册 §6.5）。
 
 ## 6. 验证状态
 
@@ -68,6 +70,13 @@
 | A7 构建与清理 | 通过（本地） | 干净副本 build/vet/test/默认配置一致；帮助与部署样例无旧后端选项，见记录 §8.1 第 5 步 |
 
 A6 已于 **2026-11-28 在 Linux 三成员真机上通过并签收**（华为云 3 台 ECS + 三成员 etcd 3.7.4，四场景 leader 切换 / 隔离单成员 / 失去与恢复多数派 / 正常退出），环境、步骤与逐条证据登记在[etcd 3.7 coordinator · A6 三成员 Linux 真机验证](validation/etcd_3_7_coordinator_a6_zh.md)，索引行见[真机验证索引](validation/README.md)（ENV-02）。本版本**仍没有新的性能数字**；A6 遗留项已按裁决闭环：启动期建连/鉴权失败（抢锁事务发出前）的非零退出由进程管理器退避重启、全隔离变体下 lease 按 TTL 过期与自动重注册，均属契约 v1.3 预期（细节见记录 §7 R5/R6、§10）。其余待验项：Linux 平台 x509 文案、`linux/arm64` 与交叉工具链构建、证书轮换/CRL、auth Token 刷新。全部实施细节、决策 D1–D10 与逐项证据见[etcd 3.7 coordinator 实施交付记录](etcd_3_7_implementation_record_zh.md)（交付说明见其 §11）。
+
+## 真机验证脚本
+
+新线验证脚本的入口是一键套件 `scripts/validation/suite/run_suite.py` 与建群脚本 `scripts/validation/env/setup_cluster.py`（默认自己拉起单成员 etcd 3.7，也可用 `--etcd-endpoints` / `--etcd-config` 接外部 etcd）；第 5 节列出的三个脚本都在这一套里，不再生成旧线 coordinator 配置。运行命令、case 清单与退出码约定见[真机整体功能回归手册](validation/functional_regression_zh.md) §2–§3。
+
+- 证据：`.runtime/realmachine/` 下的 `suite-<run-id>.json` / `suite-<run-id>.md`（本地证据，不入库）。
+- 当前状态：2026-11-28 macOS 本地冒烟通过；Linux 真机验证待记录（记录追加在[手册](validation/functional_regression_zh.md) §6.5）。
 
 ## 7. 相关文档
 

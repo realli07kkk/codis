@@ -344,6 +344,23 @@ pending → starting → running → succeeded | failed | stopped
 - 不做目标端数据备份或自动回滚：`empty_db_before_sync` 一旦启用即对目标执行 `FLUSHALL`，不可撤销。
 - 不提供 `codis-admin` 子命令，也没有独立 CLI；所有操作只能通过 codis-fe 页面或 dashboard HTTP API。
 
+## 真机验证脚本
+
+[`../scripts/validation/migration/run_migration.py`](../scripts/validation/migration/run_migration.py) 在验证集群里跑数据迁移控制台的端到端链路：dashboard 的 `data_migration_*` 配置可用、HTTP API 能建任务并驱动 `codis-shake`、任务终态与生命周期正确。共 8 个 case：`migration-precheck`（功能开启、清理 `validation-*` 残留任务、目标拓扑预览 `complete`）、`migration-rejects`（非法建任务请求被拒且不落任务）、standalone → codis 的 `scan` / `rdb` / `sync`（`sync` 含追平后的增量写入与 stop → `stopped`）、codis → standalone 的 `scan`、单节点 cluster-mode Redis → codis 的 `scan`、`migration-lifecycle`（终态 stop no-op、remove 拒绝非终态、log 接口分页、并发上限 2）。浏览器用例 [`../scripts/validation/browser/tests/migration.spec.js`](../scripts/validation/browser/tests/migration.spec.js) 另在一个一次性 codis-server 上种数据、建 `scan` 任务，然后验证 FE 列表反映任务及终态、再 remove。不覆盖 FE 表单交互（浏览器用例只验证列表反映任务），也不覆盖大数据量与增量同步失败恢复。
+
+实测约束：
+
+- cluster-mode 源必须 `codis-enabled no` 且显式 `cluster-port`；`ADDSLOTS` 之后 `cluster_state:ok` 需要轮询。
+- dashboard 的 `data_migration_enabled` / `data_migration_workspace` / `data_migration_shake_bin` / `data_migration_max_concurrent_jobs` 由 `scripts/validation/env/setup_cluster.py` 生成：workspace 在集群 workdir 下，`bin/codis-shake` 缺失时该功能关闭，相关 case 记 blocked。
+
+```bash
+python3 scripts/validation/env/setup_cluster.py --product codis-validation --groups 2 --replicas 1 --proxies 2
+python3 scripts/validation/migration/run_migration.py --cluster <cluster.json>
+```
+
+- 证据：`run_migration-<run-id>.json`（默认 `.runtime/realmachine/`）；退出码 0 = 全部 case passed、1 = 有 failed、2 = 仅 blocked / skipped。
+- 当前状态：2026-11-28 macOS 本地冒烟通过（8/8 passed）；Linux 真机记录见 [validation/functional_regression_zh.md](validation/functional_regression_zh.md) §6，Linux 真机待记录（第 6.5 节待追加）。
+
 ## 端到端验证
 
 以下行为在真实 `redis-server` 8.x 上做过端到端验证（不是 CI 用例，环境与数据不随仓库提供）：

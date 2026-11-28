@@ -102,6 +102,63 @@ def free_port():
     return port
 
 
+ETCD_BINARY = None
+
+
+def find_etcd_binary(explicit=None):
+    """Locate etcd: --etcd-bin, $ETCD_BIN, PATH, then <repo>/.runtime/tools/etcd*/etcd."""
+    candidates = []
+    for value in (explicit, os.environ.get("ETCD_BIN")):
+        if not value:
+            continue
+        path = Path(value).expanduser()
+        candidates.append(path / "etcd" if path.is_dir() else path)
+    if shutil.which("etcd"):
+        candidates.append(Path(shutil.which("etcd")))
+    tools = repo_root_from_script() / ".runtime" / "tools"
+    if tools.is_dir():
+        candidates.extend(sorted(tools.glob("etcd*/etcd")))
+        candidates.extend(sorted(tools.glob("etcd-*/etcd")))
+    for candidate in candidates:
+        if candidate.is_file() and os.access(str(candidate), os.X_OK):
+            return candidate
+    return None
+
+
+def start_etcd(processes, scenario_dir, logs_dir, name):
+    """Start a single-member etcd for one scenario; return its client URL."""
+    global ETCD_BINARY
+    if ETCD_BINARY is None:
+        raise ValidationError(
+            "no etcd binary found: pass --etcd-bin, set ETCD_BIN, put etcd 3.7.x on PATH "
+            "or unpack it under .runtime/tools/"
+        )
+    client_port = free_port()
+    peer_port = free_port()
+    client_url = "http://127.0.0.1:{}".format(client_port)
+    peer_url = "http://127.0.0.1:{}".format(peer_port)
+    data_dir = scenario_dir / "etcd-data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    args = [
+        ETCD_BINARY,
+        "--name", name,
+        "--data-dir", data_dir,
+        "--listen-client-urls", client_url,
+        "--advertise-client-urls", client_url,
+        "--listen-peer-urls", peer_url,
+        "--initial-advertise-peer-urls", peer_url,
+        "--initial-cluster", "{}={}".format(name, peer_url),
+        "--initial-cluster-state", "new",
+        "--log-level", "warn",
+    ]
+    proc = ManagedProcess("etcd", args, scenario_dir, logs_dir / "etcd.log")
+    processes.append(proc)
+    wait_tcp(client_port, timeout=30)
+    time.sleep(1.0)
+    version = run([ETCD_BINARY, "--version"], cwd=scenario_dir, timeout=15, check=False)["stdout"].strip()
+    return {"client_url": client_url, "peer_url": peer_url, "data_dir": str(data_dir), "pid": proc.proc.pid, "version": version}
+
+
 def wait_tcp(port, timeout=20):
     deadline = time.time() + timeout
     last_error = None
@@ -175,10 +232,10 @@ def write_redis_conf(path, port, data_dir):
     Path(path).write_text("\n".join(lines) + "\n")
 
 
-def write_dashboard_conf(path, admin_port, rootfs, product_name, migration_method):
+def write_dashboard_conf(path, admin_port, etcd_client_url, product_name, migration_method):
     lines = [
-        'coordinator_name = "filesystem"',
-        'coordinator_addr = "{}"'.format(rootfs),
+        'coordinator_name = "etcd"',
+        'coordinator_addr = "{}"'.format(etcd_client_url),
         'product_name = "{}"'.format(product_name),
         'product_auth = ""',
         'admin_addr = "127.0.0.1:{}"'.format(admin_port),
@@ -336,11 +393,10 @@ def migrate_slot(bin_dir, admin_port, slot_id):
 def run_e2e_scenario(repo, bin_dir, work_root, migration_method, keep_temp):
     scenario_dir = work_root / "e2e-{}".format(migration_method)
     scenario_dir.mkdir(parents=True, exist_ok=True)
-    rootfs = scenario_dir / "rootfs"
     data = scenario_dir / "data"
     logs = scenario_dir / "logs"
     conf = scenario_dir / "conf"
-    for directory in (rootfs, data, logs, conf):
+    for directory in (data, logs, conf):
         directory.mkdir(parents=True, exist_ok=True)
 
     ports = {
@@ -357,11 +413,15 @@ def run_e2e_scenario(repo, bin_dir, work_root, migration_method, keep_temp):
         "status": "running",
         "migration_method": migration_method,
         "ports": ports,
+        "coordinator": None,
         "workdir": str(scenario_dir),
         "events": [],
     }
 
     try:
+        etcd = start_etcd(processes, scenario_dir, logs, "redis8-e2e-{}".format(migration_method.replace("-", "")))
+        result["coordinator"] = {"type": "etcd", **etcd}
+        result["events"].append("single-member etcd {} is ready".format(etcd["version"].splitlines()[0] if etcd["version"] else ""))
         redis1_conf = conf / "redis-group-1.conf"
         redis2_conf = conf / "redis-group-2.conf"
         write_redis_conf(redis1_conf, ports["redis_group_1"], data)
@@ -373,7 +433,7 @@ def run_e2e_scenario(repo, bin_dir, work_root, migration_method, keep_temp):
         result["events"].append("redis8 group masters are ready")
 
         dashboard_conf = conf / "dashboard.toml"
-        write_dashboard_conf(dashboard_conf, ports["dashboard_admin"], rootfs, product_name, migration_method)
+        write_dashboard_conf(dashboard_conf, ports["dashboard_admin"], etcd["client_url"], product_name, migration_method)
         start_dashboard(processes, bin_dir, dashboard_conf, repo, logs / "dashboard.log")
         wait_tcp(ports["dashboard_admin"])
         wait_admin_ready(bin_dir, ports["dashboard_admin"])
@@ -536,7 +596,11 @@ def main():
     parser.add_argument("--output", help="write JSON evidence to this path")
     parser.add_argument("--only", default="all", choices=("all", "e2e"), help="all or e2e")
     parser.add_argument("--keep-temp", action="store_true", help="keep temporary workdirs")
+    parser.add_argument("--etcd-bin", help="etcd 3.7.x binary (default: $ETCD_BIN, PATH, .runtime/tools)")
     args = parser.parse_args()
+
+    global ETCD_BINARY
+    ETCD_BINARY = find_etcd_binary(args.etcd_bin)
 
     repo = Path(args.repo).resolve()
     bin_dir = repo / "bin"

@@ -44,3 +44,15 @@ session_auth_bruteforce_lock_duration = "60s"
 - `unlocks`
 
 stats 不包含完整 IP 列表，也不会输出客户端提交的密码。锁定和自动解锁事件会写入 proxy 日志，日志中只包含来源 IP、失败次数和锁定截止时间。
+
+## 真机验证脚本
+
+本能力没有独立脚本，由 [`../scripts/validation/proxy/run_proxy_functions.py`](../scripts/validation/proxy/run_proxy_functions.py) 的 `proxy-auth-guard` case 覆盖（该脚本共 7 个 case，其余属 `CLUSTER NODES` / `CLIENT LIST` / Stream 与热 key 缓存）：连续 3 次错误 `AUTH` 后来源 IP 被锁定，锁定期间用正确密码 `AUTH` 仍返回 `ERR too many invalid AUTH attempts, try again later`，等 `session_auth_bruteforce_lock_duration=2s` 过去后自动解锁并认证成功，同时核对 stats 的 `locks` / `locked_ips` / `unlocks`。case 临时把 proxy 切到 `session_auth` 模式并关闭 `codis_acl_enabled`，结束在 `finally` 里把 proxy TOML 原文件全文写回并重启。不覆盖 ACL 模式下的锁定分支、NAT 后共享 IP 与手动解锁（首版无该 API）。
+
+```bash
+python3 scripts/validation/env/setup_cluster.py --product codis-validation --groups 2 --replicas 1 --proxies 2
+python3 scripts/validation/proxy/run_proxy_functions.py --cluster <cluster.json>
+```
+
+- 证据：`run_proxy_functions-<run-id>.json`（默认 `.runtime/realmachine/`）；退出码 0 = 全部 case passed、1 = 有 failed、2 = 仅 blocked / skipped。
+- 当前状态：2026-11-28 macOS 本地冒烟通过；Linux 真机记录见 [validation/functional_regression_zh.md](validation/functional_regression_zh.md) §6，Linux 真机待记录（第 6.5 节待追加）。

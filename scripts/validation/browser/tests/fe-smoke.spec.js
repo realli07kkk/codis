@@ -30,6 +30,12 @@ const PAGES = [
     container: '.recovery-page',
     readyText: '任务摘要',
   },
+  {
+    name: 'migration',
+    hash: '/migration',
+    container: '.migration-page',
+    readyText: '数据迁移',
+  },
 ];
 
 for (const pageDef of PAGES) {

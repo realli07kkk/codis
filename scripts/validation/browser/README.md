@@ -17,10 +17,11 @@ scripts/validation/browser/
 ├── playwright.config.js  # serial chromium project, list + json reporter
 └── tests/
     ├── helpers.js          # context/env resolution, FE navigation, dashboard API, page errors
-    ├── fe-smoke.spec.js    # Overview / Security / RDB Analysis / PITR pages
+    ├── fe-smoke.spec.js    # Overview / Security / RDB Analysis / PITR / 数据迁移（5 个页面）
     ├── acl.spec.js         # add + delete an ACL user, API cross-check
     ├── qps-limit.spec.js   # proxy QPS limit 0 -> 3 -> 0
     ├── pitr.spec.js        # invalid ts, successful 9-step job, detail drawer, delete
+    ├── migration.spec.js   # scan job from a throwaway standalone Redis, FE list check
     └── rdb-analysis.spec.js# upload analysis + remote-fetch analysis
 ```
 
@@ -67,6 +68,7 @@ CODIS_CLUSTER=/path/to/cluster.json npx playwright test tests/fe-smoke.spec.js
 CODIS_CLUSTER=/path/to/cluster.json npx playwright test tests/acl.spec.js
 CODIS_CLUSTER=/path/to/cluster.json npx playwright test tests/qps-limit.spec.js
 CODIS_CLUSTER=/path/to/cluster.json npx playwright test tests/pitr.spec.js
+CODIS_CLUSTER=/path/to/cluster.json npx playwright test tests/migration.spec.js
 CODIS_CLUSTER=/path/to/cluster.json npx playwright test tests/rdb-analysis.spec.js
 ```
 
@@ -130,10 +132,11 @@ FE 选择器使用稳定 id 和按钮文本（没有 `data-testid` 属性）：
 
 ### `fe-smoke.spec.js`
 
-按顺序打开 Overview、Security & rate limit、RDB Analysis 和 PITR 页面。
-每个测试断言预期 hash、页面容器和该页面的就绪标记，然后断言
-`capturePageErrors()` 没有看到 `console.error`、没有 `pageerror`，也没有
-状态码 `>= 400` 的 HTTP 响应（favicon 响应忽略）。
+按顺序打开 5 个页面：Overview、Security & rate limit、RDB Analysis、PITR
+和 数据迁移（`#/<product>/migration`，容器 `.migration-page`）。每个测试断言
+预期 hash、页面容器和该页面的就绪标记，然后断言 `capturePageErrors()` 没有
+看到 `console.error`、没有 `pageerror`，也没有状态码 `>= 400` 的 HTTP 响应
+（favicon 响应忽略）。
 
 ### `acl.spec.js`
 
@@ -210,6 +213,29 @@ workspace 偏好跨用例泄漏）：
   默认 `expect` 超时内恢复 enabled，并能再次打开「新建 RDB 分析」抽屉
   （回归 `actionPending` 未释放导致按钮卡 disabled 的缺陷）。
 
+### `migration.spec.js`
+
+`test.setTimeout(180s)`。这是唯一自己起 Redis 的 spec：`child_process.spawn`
+在 `os.tmpdir()` 下用一个一次性 `bin/codis-server` 配置（`codis-enabled yes`、
+`save ""`、`appendonly no`、`daemonize no`，端口由 `net` 取空闲值），等
+`PING` 成功后写入 5 个 `mig-fe:<ts>:i` key。
+
+* 通过 dashboard API `PUT /api/topom/data-migration/create/{xauth}` 创建
+  `mode: "scan"` 任务：source `{kind: "standalone", address: <临时 server>}`、
+  target `{kind: "codis", codis_scope: "current"}`、filter
+  `{allow_key_prefix: ["mig-fe:<ts>:"]}`。
+* 轮询 `GET /api/topom/data-migration/get/{xauth}/{id}` 到 `state` ∈
+  `succeeded/failed/stopped`，期望 `succeeded`，并通过 proxy 确认
+  `mig-fe:<ts>:0` 已经写进 Codis 侧。
+* `openFE(page, '/migration')`：断言 `.migration-page` 可见且含「数据迁移」，
+  再断言 `codis-data-table tbody tr` 中该任务名的行同时包含任务名、临时
+  server 地址和终态 `succeeded`（状态列是 `<status-tag status="...">`，文本
+  就是原始 state）。
+* `PUT /api/topom/data-migration/remove/{xauth}/{id}` 清理任务并断言 `get`
+  返回 800；`finally`/`afterAll` 会删除 Codis 侧 key、杀掉临时 server 并删除
+  临时目录。若 `cluster.json` 的 `features.data_migration` 为 false（缺
+  `bin/codis-shake`），带原因 skip。
+
 ## 与 Python 验证脚本的关系
 
 浏览器套件是 API 级 Python 套件的 FE 层补充：
@@ -219,14 +245,14 @@ workspace 偏好跨用例泄漏）：
 * `scripts/validation/env/teardown_cluster.py --cluster <cluster.json>`
   在浏览器运行结束后停止集群（包括 PITR 重启过的 server，其 pid 会从
   pidfile 重新读取）。
-* `scripts/validation/{acl,qps,pitr,rdb}/run_*.py` 驱动同一个 dashboard、改动
-  同一份状态（ACL 用户、QPS 限额、PITR 任务、RDB 任务）。它们都会自行清理，
-  但**不要**与浏览器套件并发运行：`workers: 1` 只在 Playwright 内部串行，
-  管不到其他进程。在同一集群上按顺序跑 Python 套件与浏览器套件，或各给
-  一套集群。
-* `fe-smoke.spec.js` 是只读的；ACL/QPS/PITR/RDB spec 可重复执行，因为
-  `afterAll` 会复位 ACL（移除 `browser-test`）、QPS（`0`）、PITR 任务
-  （移除）和 RDB 任务（移除）。
+* `scripts/validation/{acl,qps,pitr,rdb,migration}/run_*.py` 驱动同一个
+  dashboard、改动同一份状态（ACL 用户、QPS 限额、PITR 任务、RDB 任务、
+  数据迁移任务）。它们都会自行清理，但**不要**与浏览器套件并发运行：
+  `workers: 1` 只在 Playwright 内部串行，管不到其他进程。在同一集群上按
+  顺序跑 Python 套件与浏览器套件，或各给一套集群。
+* `fe-smoke.spec.js` 是只读的；ACL/QPS/PITR/RDB/数据迁移 spec 可重复执行，
+  因为 `afterAll` 会复位 ACL（移除 `browser-test`）、QPS（`0`）、PITR 任务
+  （移除）、RDB 任务（移除）和数据迁移任务（移除 + 删除 Codis 侧测试 key）。
 * PITR spec 的成功用例会真实重启目标 Group Master（这是产品行为）。如果
   还排了 Python 的 `run_pitr.py` 或 `run_qps_limit.py`，顺序执行，并让每个
   套件先完成自己的复位阶段。
@@ -260,6 +286,11 @@ workspace 偏好跨用例泄漏）：
   `browser-test`。
 * **QPS 状态。** QPS spec 会故意把集群级限额设为 `3` 几秒钟。不要在承载真实
   流量的集群上运行而不考虑这段临时限流。
+* **数据迁移会真实写数据。** `migration.spec.js` 起一个临时 standalone
+  `codis-server`（`os.tmpdir()`，退出时删除），再把 5 个 `mig-fe:<ts>:i`
+  key 迁进当前 Codis product，因此只能对一次性集群运行；`afterAll` 会在
+  proxy 侧删除这些 key 并移除任务记录。desktop 上 spawn 的临时 server 不写入
+  `cluster.json`，所以 teardown 不需要知道它。
 * **选择器基于文本/id。** FE 没有 `data-testid`；测试匹配可见中文标签
   （`新增用户`、`保存用户`、`编辑限流`、`保存并同步`、`开始分析`、
   `清除任务`、`新建闪回任务`、`创建闪回任务`、`详情`、`删除` 等）。改 UI

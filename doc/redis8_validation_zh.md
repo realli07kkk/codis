@@ -145,11 +145,13 @@ bin/redis-benchmark -h 127.0.0.1 -p <codis-proxy-port> -t get,set -n <N> -c <C> 
 
 ## 真机验证脚本
 
-- 环境：`../scripts/validation/env/collect_env.py` 按上文"必须记录的环境字段"输出 8 类字段（`env-<run-id>.json`）；`setup_cluster.py` / `teardown_cluster.py` 拉起与回收单机验证集群（dashboard、fe、N proxy、N 组 master+replica，filesystem coordinator）。
-- 功能 gate：`../scripts/validation/redis8/run_functional_gate.py` 覆盖上文"必跑命令"中除性能 gate 外的全部：`make build-all`、`make gotest`、5 组 Redis 8 Codis Tcl（含 `codis_rdb_export`）、`scripts/redis8_local_validation.py` e2e。
+- 环境：`../scripts/validation/env/collect_env.py` 按上文"必须记录的环境字段"输出 8 类字段（`env-<run-id>.json`）；`../scripts/validation/env/setup_cluster.py` 拉起与回收单机验证集群（dashboard、fe、N proxy、N 组 master+replica），coordinator 为 etcd 3.7：默认自己拉起单成员 etcd，也可以用 `--etcd-endpoints` 接已有 etcd、用 `--etcd-config` 传连接文件（凭据 / TLS 统一以 `--etcd-config` 发给每个组件）；`teardown_cluster.py` 一并停掉本地 etcd。
+- 功能 gate：`../scripts/validation/redis8/run_functional_gate.py` 覆盖上文"必跑命令"中除性能 gate 外的全部：`make build-all`（可 `--skip-build` 复用已有产物）、`make gotest`、5 组 Redis 8 Codis Tcl（含 `codis_rdb_export`）、`e2e-local`（实际调用 `scripts/redis8_local_validation.py`，每个场景各自起一个单成员 etcd）。
 - 安全回归：`../scripts/validation/security/run_dependency_audit.py` 覆盖 govulncheck、`go build` / `go test`、`npm audit`、Redis 3 移除断言与 `codis-server` 版本。
 - 证据：`redis8-gate-<run-id>.json`、`env-<run-id>.json`、`security-audit-<run-id>.json`，默认在 `.runtime/realmachine/`；退出码 0 / 1 / 2 分别对应 passed / failed / blocked|skipped。
-- 性能 gate 按要求暂未脚本化：`redis-benchmark` 的参数与执行未入脚本，性能结论仍按上文手工执行并记录。
+- 一键入口：`../scripts/validation/suite/run_suite.py` 按固定顺序编排 build → redis8-gate → security → setup → 各能力场景 → ha → teardown，产出 `suite-<run-id>.json` 与 `suite-<run-id>.md`；套件给 gate 传 `--skip-build`，所以 gate 的 `build-all` case 记 skipped。
+- 性能 gate 按要求暂未脚本化：`redis-benchmark` 的参数与执行未入脚本，性能结论仍按上文手工执行并记录（`../scripts/validation/perf/run_benchmark.py` 只记录吞吐 / p99，不判阈值）。
+- 当前状态：2026-11-28 macOS 本地冒烟通过（脚本流程与编排可用），Linux 真机待记录，见 [`validation/functional_regression_zh.md`](validation/functional_regression_zh.md) §6。
 - 脚本总索引见 [`../scripts/validation/README.md`](../scripts/validation/README.md)。
 
 ## 相关文档

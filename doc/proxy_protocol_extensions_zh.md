@@ -136,6 +136,20 @@ Stream 缺口已修复：Stream 命令不再走未知命令 fallback，而由上
 
 这些缺口统一的收敛方向是补齐 Redis 8 command metadata 或等价的受控 key spec，而不是把未知命令 fallback 当作正式支持。当前没有逐个打开这些命令的配置开关，也没有模块 key-spec 的动态加载机制。
 
+## 真机验证脚本
+
+[`../scripts/validation/proxy/run_proxy_functions.py`](../scripts/validation/proxy/run_proxy_functions.py) 在验证集群的两个 proxy 上跑本页的协议面行为，共 7 个 case，其中 5 个属本页：`proxy-cluster-nodes-all`（`compat=all` 列出全部已注册 proxy、`0-16383` 与一个 myself）、`proxy-cluster-nodes-modes`（`compat=self` 只列本 proxy、`compat=disabled` 拒绝 `CLUSTER NODES`）、`proxy-cluster-unsupported`（`CLUSTER SLOTS` / `INFO` / `KEYSLOT` / `SHARDS` 被拒）、`proxy-client-list`（`CLIENT LIST` 返回本 proxy 活跃 session、`CLIENT INFO` 等其它 CLIENT 子命令被拒）、`proxy-stream-routing`（Stream 单 key 读写，同 tag 多 key `XREAD`，跨 tag `CROSSSLOT`，`BLOCK` 拒绝）；另 2 个 case 属热 key 缓存与 AUTH 防暴破，见各自文档。在线注册本身与 `compat=all` 的多节点视图另由 [`../scripts/validation/cluster/run_cluster_functions.py`](../scripts/validation/cluster/run_cluster_functions.py) 的 `cluster-proxy-online-registry` 覆盖（每个 proxy 都有在线记录，`CLUSTER NODES` all 列出它们）。不覆盖 ACL、QPS 限流与 slot 路由（各自脚本覆盖）。
+
+实测约束：compat 模式通过改 proxy TOML（`cluster_nodes_compat`）+ `vlib.restart_proxy` 切换，case 内改完即还原原文件；2 个节点时逻辑 slot 均分 `0-8191` / `8192-16383`，不要断言字面 `0-16383`；CLUSTER NODES 视图按 `cluster_nodes_refresh_period` 刷新（验证集群 1s），断言前需轮询。
+
+```bash
+python3 scripts/validation/env/setup_cluster.py --product codis-validation --groups 2 --replicas 1 --proxies 2
+python3 scripts/validation/proxy/run_proxy_functions.py --cluster <cluster.json>
+```
+
+- 证据：`run_proxy_functions-<run-id>.json`（默认 `.runtime/realmachine/`）；退出码 0 = 全部 case passed、1 = 有 failed、2 = 仅 blocked / skipped。
+- 当前状态：2026-11-28 macOS 本地冒烟通过（7/7 passed）；Linux 真机记录见 [validation/functional_regression_zh.md](validation/functional_regression_zh.md) §6，Linux 真机待记录（第 6.5 节待追加）。
+
 ## 相关文档
 
 - [unsupported_cmds.md](unsupported_cmds.md)：proxy 拒绝与半支持命令清单；本页是它在 `CLIENT LIST`、`CLUSTER NODES` 和 Stream 三处边界的展开说明。

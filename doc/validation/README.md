@@ -74,19 +74,29 @@
 
 ## 脚本索引
 
-各能力的真机验证脚本已入库到 `scripts/validation/`，脚本总索引（目录说明、快速开始、能力↔文档↔脚本总表、证据约定、实测与文档差异、限制）见 [scripts/validation/README.md](../../scripts/validation/README.md)。浏览器用例路径相对 `scripts/validation/`。
+各能力的真机验证脚本已入库到 `scripts/validation/`。**整体功能回归**（一次迭代后把集群拉起来、把各功能跑一遍）的方法、模块 ↔ 脚本总表与长期验证记录见[真机整体功能回归手册](functional_regression_zh.md)；脚本总索引（目录说明、快速开始、能力↔文档↔脚本总表、证据约定、实测与文档差异、限制）见 [scripts/validation/README.md](../../scripts/validation/README.md)。浏览器用例路径相对 `scripts/validation/`。
+
+状态：**2026-11-28 已完成本地 macOS 冒烟（etcd 3.7 新线）**，一键套件 `suite/run_suite.py` 默认参数退出 0（记录见[手册第 6 节](functional_regression_zh.md#6-验证记录长期追加)的 LOCAL-2026-11-28）；**Linux 真机脚本运行待记录**。上面的进度总表状态不因此变化。
 
 | 能力 | 脚本 | 浏览器用例 | 对应文档 |
 | --- | --- | --- | --- |
 | 环境搭建 · 采集 · 清理 | `scripts/validation/env/collect_env.py`、`scripts/validation/env/setup_cluster.py`、`scripts/validation/env/teardown_cluster.py` | — | [redis8_validation_zh.md](../redis8_validation_zh.md)（必须记录的环境字段）、本文件（ENV 登记） |
+| 构建与 CLI 契约 | `scripts/validation/build/run_build_contract.py` | — | [build_and_release_zh.md](../build_and_release_zh.md) |
 | Redis 8 功能 gate | `scripts/validation/redis8/run_functional_gate.py` | — | [redis8_validation_zh.md](../redis8_validation_zh.md) |
 | 依赖安全扫描 | `scripts/validation/security/run_dependency_audit.py` | — | [redis8_validation_zh.md](../redis8_validation_zh.md)、[build_and_release_zh.md](../build_and_release_zh.md) |
+| 集群基础功能（拓扑 / 路由 / 迁移 / rebalance / 在线注册） | `scripts/validation/cluster/run_cluster_functions.py` | — | [architecture_zh.md](../architecture_zh.md)、[tutorial_zh.md](../tutorial_zh.md) |
+| Proxy 能力（CLUSTER NODES / CLIENT LIST / Stream / 热 key / AUTH 防暴破） | `scripts/validation/proxy/run_proxy_functions.py` | — | [proxy_protocol_extensions_zh.md](../proxy_protocol_extensions_zh.md)、[proxy_hot_key_cache_zh.md](../proxy_hot_key_cache_zh.md)、[proxy_session_auth_bruteforce_zh.md](../proxy_session_auth_bruteforce_zh.md) |
 | Codis ACL | `scripts/validation/acl/run_acl.py` | `browser/tests/acl.spec.js` | [codis_acl_zh.md](../codis_acl_zh.md) |
 | Proxy QPS 限流 | `scripts/validation/qps/run_qps_limit.py` | `browser/tests/qps-limit.spec.js` | [proxy_qps_rate_limit_zh.md](../proxy_qps_rate_limit_zh.md) |
 | PITR | `scripts/validation/pitr/run_pitr.py` | `browser/tests/pitr.spec.js` | [pitr_flashback_zh.md](../pitr_flashback_zh.md) |
 | RDB Analysis | `scripts/validation/rdb/run_rdb_analysis.py` | `browser/tests/rdb-analysis.spec.js` | [rdb_analysis_zh.md](../rdb_analysis_zh.md) |
-| FE 浏览器冒烟 | —（环境由 `scripts/validation/env/setup_cluster.py --fe` 提供） | `browser/tests/fe-smoke.spec.js` | [../../cmd/fe/assets/README.md](../../cmd/fe/assets/README.md) |
-| 尚无脚本：性能基线（暂不固化）、数据迁移控制台、codis-ha、旧线（≤ `c635ade0…`）Consul/ZooKeeper coordinator、多平台发布；etcd 3.7 coordinator 目前只有 Go 集成测试入口（`CODIS_ETCD_SERVER_BINARY`），没有真机脚本 | — | — | [data_migration_zh.md](../data_migration_zh.md)、[benchmark.md](../benchmark.md)、[architecture_zh.md](../architecture_zh.md) |
+| 数据迁移控制台 | `scripts/validation/migration/run_migration.py` | `browser/tests/migration.spec.js` | [data_migration_zh.md](../data_migration_zh.md) |
+| codis-ha | `scripts/validation/ha/run_ha.py` | — | [tutorial_zh.md](../tutorial_zh.md)（HA）、[architecture_zh.md](../architecture_zh.md) |
+| 性能基线（只记录不判阈值） | `scripts/validation/perf/run_benchmark.py` | — | [benchmark.md](../benchmark.md) |
+| FE 浏览器冒烟 | —（环境由 `scripts/validation/env/setup_cluster.py --fe` 提供） | `browser/tests/fe-smoke.spec.js`（5 页） | [../../cmd/fe/assets/README.md](../../cmd/fe/assets/README.md) |
+| 一键套件（编排上述步骤） | `scripts/validation/suite/run_suite.py` | 经 `--with-browser` 触发 | [functional_regression_zh.md](functional_regression_zh.md) |
+
+仍无脚本：旧线（≤ `c635ade0…`）Consul/ZooKeeper coordinator、多机部署、etcd 3.7 coordinator 的模块级故障注入（A6 只有 Go 集成测试入口 `CODIS_ETCD_SERVER_BINARY` 与临时脚本，不是真机脚本）。
 
 ## 详细文档约定
 

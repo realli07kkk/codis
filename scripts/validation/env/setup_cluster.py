@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Bring up one Codis validation cluster and record it in cluster.json.
 
-Started processes (codis-server / codis-dashboard / codis-proxy / codis-fe)
-keep running after this script exits; stop them with
-``scripts/validation/env/teardown_cluster.py``.
+The cluster runs on the etcd 3.7 line: by default the script starts a
+single-member etcd next to the other processes (``--etcd-endpoints`` points it
+at an existing etcd instead, ``--etcd-config`` supplies the connection file
+for an authenticated / TLS deployment). Started processes (etcd /
+codis-server / codis-dashboard / codis-proxy / codis-fe) keep running after
+this script exits; stop them with ``scripts/validation/env/teardown_cluster.py``.
 """
 
 import argparse
@@ -30,6 +33,7 @@ REQUIRED_BINARIES = [
 ]
 
 SLOT_COUNT = 1024
+ETCD_MEMBER_NAME = "codis-validation"
 
 
 # ---------------------------------------------------------------------------
@@ -68,15 +72,6 @@ class PortAllocator(object):
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
-
-
-def admin_cmd(repo, admin_port, *args, timeout=30, check=True, truncate=True):
-    command = [
-        str(Path(repo) / "bin" / "codis-admin"),
-        "--dashboard=127.0.0.1:{}".format(int(admin_port)),
-    ]
-    command.extend(str(a) for a in args)
-    return vlib.run(command, cwd=repo, timeout=timeout, check=check, truncate=truncate)
 
 
 def wait_redis_pong(host, port, timeout=40):
@@ -124,7 +119,7 @@ def wait_dashboard_ready(repo, admin_port, timeout=90):
     deadline = time.time() + timeout
     last = None
     while time.time() < deadline:
-        result = admin_cmd(repo, admin_port, "--slots-status", timeout=15, check=False)
+        result = vlib.admin_cmd(repo, admin_port, "--slots-status", timeout=15, check=False)
         if result["returncode"] == 0:
             return True
         last = result
@@ -141,7 +136,7 @@ def wait_slots_ready(repo, admin_port, timeout=90):
     deadline = time.time() + timeout
     last = None
     while time.time() < deadline:
-        result = admin_cmd(
+        result = vlib.admin_cmd(
             repo, admin_port, "--slots-status", timeout=20, check=False, truncate=False
         )
         if result["returncode"] == 0:
@@ -168,32 +163,6 @@ def wait_slots_ready(repo, admin_port, timeout=90):
             last = "codis-admin exit {}".format(result["returncode"])
         time.sleep(0.5)
     raise vlib.ValidationError("slots never became ready: {}".format(last))
-
-
-def wait_proxy_ping(host, port, timeout=60):
-    """Return ``{"ok": bool, "error": str|None}``; only raises on timeout."""
-    deadline = time.time() + timeout
-    last = None
-    while time.time() < deadline:
-        try:
-            with vlib.Resp(host, port, timeout=3) as client:
-                reply = client.cmd("PING")
-            if reply == "PONG":
-                return {"ok": True, "error": None}
-            last = "unexpected PING reply {!r}".format(reply)
-        except vlib.RedisError as err:
-            text = str(err)
-            if "NOAUTH" in text.upper() or "AUTH" in text.upper():
-                # ACL is enabled in the proxy config; unauthenticated PING is
-                # refused. Record it instead of changing proxy semantics.
-                return {"ok": False, "error": text}
-            last = "redis error: {}".format(text)
-        except OSError as err:
-            last = str(err)
-        time.sleep(0.3)
-    raise vlib.ValidationError(
-        "proxy {}:{} did not answer within {}s: {}".format(host, port, timeout, last)
-    )
 
 
 def _sh_quote(value):
@@ -268,13 +237,49 @@ def split_slots(total, groups):
 
 
 # ---------------------------------------------------------------------------
+# etcd
+# ---------------------------------------------------------------------------
+
+
+def wait_etcd_ready(binary, client_url, timeout=60):
+    """Wait until ``etcdctl endpoint health`` succeeds on the local member."""
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        health = vlib.etcd_health(binary, client_url)
+        if health is None:
+            # No etcdctl next to the binary: fall back to a TCP probe.
+            host, port = vlib.split_addr(client_url.split("://", 1)[-1])
+            try:
+                vlib.wait_tcp("{}:{}".format(host, port), timeout=5)
+                time.sleep(1.0)
+                return {"ok": True, "detail": "tcp probe only (etcdctl not found)"}
+            except vlib.ValidationError as err:
+                last = str(err)
+        elif health["ok"]:
+            return health
+        else:
+            last = health["detail"]
+        time.sleep(0.5)
+    raise vlib.ValidationError(
+        "etcd {} did not become healthy within {}s: {}".format(client_url, timeout, last)
+    )
+
+
+def namespace_keys(binary, endpoints, product, user=None):
+    """Return the key names stored under the product namespace (/codis3/<product>/)."""
+    prefix = "{}/{}/".format(vlib.ETCD_PRODUCT_PREFIX, product)
+    return vlib.etcdctl_keys(binary, endpoints, prefix, user=user)
+
+
+# ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
 
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        description="Start one Codis validation cluster and write cluster.json."
+        description="Start one Codis validation cluster (etcd 3.7 line) and write cluster.json."
     )
     parser.add_argument("--repo", help="repository root (default: auto-detected)")
     parser.add_argument(
@@ -289,6 +294,11 @@ def build_parser():
     parser.add_argument("--proxies", type=int, default=2, help="number of codis-proxy processes")
     parser.add_argument("--fe", dest="fe", action="store_true", help="start codis-fe (default)")
     parser.add_argument("--no-fe", dest="fe", action="store_false", help="do not start codis-fe")
+    parser.add_argument(
+        "--fe-static",
+        action="store_true",
+        help="give codis-fe a static dashboard list instead of etcd discovery",
+    )
     parser.add_argument("--aof", dest="aof", action="store_true", help="enable AOF (default)")
     parser.add_argument(
         "--no-aof", dest="aof", action="store_false", help="disable AOF and PITR"
@@ -305,6 +315,46 @@ def build_parser():
         action="store_false",
         help="disable RDB HTTP export and dashboard remote fetch",
     )
+    parser.add_argument(
+        "--etcd-bin",
+        help="etcd binary (or directory holding etcd/etcdctl); default: $ETCD_BIN, PATH, .runtime/tools",
+    )
+    parser.add_argument(
+        "--etcd-endpoints",
+        help="use an existing etcd instead of starting one (comma separated client URLs)",
+    )
+    parser.add_argument(
+        "--etcd-config",
+        help="etcd connection file (credentials/TLS) handed to every component via --etcd-config",
+    )
+    parser.add_argument(
+        "--etcd-user",
+        help="user:password for the etcdctl namespace pre-check (never written to cluster.json)",
+    )
+    parser.add_argument(
+        "--no-namespace-check",
+        action="store_true",
+        help="skip the 'product namespace must be empty' pre-check",
+    )
+    parser.add_argument(
+        "--online",
+        dest="online",
+        action="store_true",
+        help="enable proxy online registration + CLUSTER NODES compat=all (default)",
+    )
+    parser.add_argument(
+        "--no-online",
+        dest="online",
+        action="store_false",
+        help="disable proxy online registration (CLUSTER NODES compat=disabled)",
+    )
+    parser.add_argument(
+        "--proxy-extra",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="extra raw TOML line appended to every proxy config (repeatable)",
+    )
     parser.add_argument("--bind", default="127.0.0.1", help="codis-server bind address")
     parser.add_argument(
         "--port-base",
@@ -318,7 +368,7 @@ def build_parser():
         help="keep the workdir and write cluster.json with status=failed",
     )
     parser.add_argument("--output", help="cluster.json path (default: <workdir>/cluster.json)")
-    parser.set_defaults(fe=True, aof=True, rdb_export=True)
+    parser.set_defaults(fe=True, aof=True, rdb_export=True, online=True)
     return parser
 
 
@@ -335,22 +385,41 @@ def main(argv=None):
     )
     output = Path(args.output).expanduser().resolve() if args.output else workdir / "cluster.json"
 
-    coordinator_dir = workdir / "coordinator"
     conf_dir = workdir / "conf"
     logs_dir = workdir / "logs"
     data_dir = workdir / "data"
+    etcd_dir = workdir / "etcd"
 
     rdb_export_auth = secrets.token_hex(32) if args.rdb_export else ""
+    etcd_binary = vlib.find_etcd_binary(args.etcd_bin, repo)
+    etcd_config_file = Path(args.etcd_config).expanduser().resolve() if args.etcd_config else None
+    shake_bin = bin_dir / "codis-shake"
+    # Every component gets the same --etcd-config connection file; for a local
+    # etcd it is rendered below, for an external one it is the caller's file.
+    local_etcd_config = workdir / "conf" / "etcd.toml"
 
     cluster = {
-        "schema": 1,
+        "schema": 2,
         "run_id": run_id,
         "product": args.product,
         "repo": str(repo),
         "workdir": str(workdir),
         "status": "failed",
         "error": None,
-        "coordinator": {"type": "filesystem", "root": str(coordinator_dir)},
+        "coordinator": {
+            "type": "etcd",
+            "mode": "external" if args.etcd_endpoints else "local",
+            "endpoints": [],
+            "config_file": str(etcd_config_file) if etcd_config_file else None,
+            "binary": str(etcd_binary) if etcd_binary else None,
+            "version": vlib.etcd_version(etcd_binary) if etcd_binary else None,
+            "data_dir": None,
+            "peer_url": None,
+            "pid": None,
+            "log": None,
+            "command": None,
+            "namespace_keys_before": None,
+        },
         "dashboard": None,
         "fe": None,
         "proxies": [],
@@ -361,6 +430,8 @@ def main(argv=None):
             "rdb_export_auth": rdb_export_auth,
             "pitr": bool(args.aof),
             "pitr_restart_command": "",
+            "proxy_online": bool(args.online),
+            "data_migration": shake_bin.is_file(),
         },
         "xauth": vlib.xauth_for(args.product),
         "bin_dir": str(bin_dir),
@@ -371,7 +442,7 @@ def main(argv=None):
     processes = []
 
     def start(name, command, log_path):
-        proc = vlib.ManagedProcess(name, command, cwd=repo, log_path=log_path).start()
+        proc = vlib.ManagedProcess(name, command, repo, log_path).start()
         processes.append(proc)
         return proc
 
@@ -392,17 +463,82 @@ def main(argv=None):
             raise vlib.ValidationError("--replicas must be >= 0")
         if args.proxies < 0:
             raise vlib.ValidationError("--proxies must be >= 0")
+        if args.online and args.proxies < 1:
+            raise vlib.ValidationError("--online needs at least one proxy")
+        if etcd_config_file and not etcd_config_file.is_file():
+            raise vlib.ValidationError("--etcd-config file not found: {}".format(etcd_config_file))
 
-        for directory in (coordinator_dir, conf_dir, logs_dir, data_dir):
+        for directory in (conf_dir, logs_dir, data_dir):
             directory.mkdir(parents=True, exist_ok=True)
 
         vlib.log("workdir {}".format(workdir))
         vlib.log(
-            "starting {} group(s) x (1 master + {} replica(s)), aof={} rdb_export={}".format(
-                args.groups, args.replicas, args.aof, args.rdb_export
+            "starting {} group(s) x (1 master + {} replica(s)), aof={} rdb_export={} online={}".format(
+                args.groups, args.replicas, args.aof, args.rdb_export, args.online
             )
         )
 
+        # 0. etcd --------------------------------------------------------------
+        coordinator = cluster["coordinator"]
+        if args.etcd_endpoints:
+            endpoints = vlib._endpoints_text(args.etcd_endpoints).split(",")
+            coordinator["endpoints"] = endpoints
+            client_url = endpoints[0]
+            vlib.log("using external etcd at {}".format(client_url))
+        else:
+            if etcd_binary is None:
+                raise vlib.ValidationError(
+                    "no etcd binary found: install etcd 3.7.x (https://github.com/etcd-io/etcd/releases), "
+                    "put it on PATH, set ETCD_BIN, or unpack it under .runtime/tools/; "
+                    "or point --etcd-endpoints at an existing etcd"
+                )
+            client_port = ports.take()
+            peer_port = ports.take()
+            client_url = "http://127.0.0.1:{}".format(client_port)
+            peer_url = "http://127.0.0.1:{}".format(peer_port)
+            etcd_dir.mkdir(parents=True, exist_ok=True)
+            etcd_log = logs_dir / "etcd.log"
+            etcd_command = vlib.local_etcd_command(
+                etcd_binary,
+                name=ETCD_MEMBER_NAME,
+                client_url=client_url,
+                peer_url=peer_url,
+                data_dir=etcd_dir / "data",
+            )
+            etcd_proc = start("etcd", etcd_command, etcd_log)
+            coordinator.update(
+                {
+                    "endpoints": [client_url],
+                    "client_port": client_port,
+                    "peer_port": peer_port,
+                    "data_dir": str(etcd_dir / "data"),
+                    "peer_url": peer_url,
+                    "pid": etcd_proc.pid,
+                    "log": str(etcd_log),
+                    "command": " ".join(str(item) for item in etcd_command),
+                }
+            )
+            wait_etcd_ready(etcd_binary, client_url)
+            vlib.log("etcd {} ready at {}".format(coordinator["version"], client_url))
+            vlib.render_etcd_config(local_etcd_config, endpoints=coordinator["endpoints"])
+            etcd_config_file = local_etcd_config
+            coordinator["config_file"] = str(etcd_config_file)
+
+        if not args.no_namespace_check:
+            keys = namespace_keys(etcd_binary, coordinator["endpoints"], args.product, user=args.etcd_user)
+            coordinator["namespace_keys_before"] = len(keys)
+            if etcd_binary is None:
+                cluster["notes"].append("namespace pre-check skipped: etcdctl not available")
+            elif keys:
+                raise vlib.ValidationError(
+                    "product namespace {}/{}/ already holds {} key(s); pick another --product".format(
+                        vlib.ETCD_PRODUCT_PREFIX, args.product, len(keys)
+                    )
+                )
+            else:
+                vlib.log("product namespace {}/{}/ is empty".format(vlib.ETCD_PRODUCT_PREFIX, args.product))
+
+        # 1. codis-server instances -----------------------------------------
         replica_host = "127.0.0.1"
         if args.bind not in ("127.0.0.1", "0.0.0.0"):
             cluster["notes"].append(
@@ -410,7 +546,6 @@ def main(argv=None):
                 "add 127.0.0.1 to the bind list if replication fails".format(args.bind)
             )
 
-        # 1. codis-server instances -----------------------------------------
         for gid in range(1, args.groups + 1):
             group = {"gid": gid, "servers": []}
             master_port = ports.take()
@@ -481,20 +616,23 @@ def main(argv=None):
         vlib.render_dashboard_conf(
             dashboard_conf,
             admin_port=dashboard_port,
-            coordinator_dir=coordinator_dir,
+            coordinator_addr=coordinator["endpoints"],
             product=args.product,
             workdir=workdir,
             pitr_enabled=bool(args.aof),
             pitr_restart_command=restart_command,
             rdb_workspace=workdir / "rdb-analysis",
             rdb_remote_fetch_auth=rdb_export_auth or None,
+            data_migration_enabled=shake_bin.is_file(),
+            data_migration_shake_bin=str(shake_bin),
         )
+        if not shake_bin.is_file():
+            cluster["notes"].append("bin/codis-shake is missing: data migration disabled on the dashboard")
+        dashboard_command = [bin_dir / "codis-dashboard", "-c", dashboard_conf]
+        if etcd_config_file:
+            dashboard_command.extend(["--etcd-config", etcd_config_file])
         dashboard_log = logs_dir / "dashboard.log"
-        dashboard_proc = start(
-            "codis-dashboard",
-            [bin_dir / "codis-dashboard", "-c", dashboard_conf],
-            dashboard_log,
-        )
+        dashboard_proc = start("codis-dashboard", dashboard_command, dashboard_log)
         cluster["dashboard"] = {
             "addr": "127.0.0.1:{}".format(dashboard_port),
             "host": "127.0.0.1",
@@ -502,27 +640,21 @@ def main(argv=None):
             "conf": str(dashboard_conf),
             "log": str(dashboard_log),
             "pid": dashboard_proc.pid,
+            "command": " ".join(str(item) for item in dashboard_command),
         }
         vlib.wait_tcp("127.0.0.1:{}".format(dashboard_port), timeout=60)
         wait_dashboard_ready(repo, dashboard_port)
         vlib.log("dashboard ready on 127.0.0.1:{}".format(dashboard_port))
 
         # 3. groups and slots ------------------------------------------------
+        admin = lambda *a, **kw: vlib.admin_cmd(repo, dashboard_port, *a, **kw)  # noqa: E731
         for group in cluster["groups"]:
             gid = group["gid"]
-            admin_cmd(repo, dashboard_port, "--create-group", "--gid={}".format(gid))
+            admin("--create-group", "--gid={}".format(gid))
             for server in group["servers"]:
-                admin_cmd(
-                    repo,
-                    dashboard_port,
-                    "--group-add",
-                    "--gid={}".format(gid),
-                    "--addr={}".format(server["addr"]),
-                )
+                admin("--group-add", "--gid={}".format(gid), "--addr={}".format(server["addr"]))
         for (beg, end), group in zip(split_slots(SLOT_COUNT, len(cluster["groups"])), cluster["groups"]):
-            admin_cmd(
-                repo,
-                dashboard_port,
+            admin(
                 "--slots-assign",
                 "--beg={}".format(beg),
                 "--end={}".format(end),
@@ -531,6 +663,16 @@ def main(argv=None):
             )
         wait_slots_ready(repo, dashboard_port)
         vlib.log("groups created and all {} slots assigned".format(SLOT_COUNT))
+
+        # --slots-assign marks the receiving groups out_of_sync; hand the
+        # replication config and the slot mappings to the dashboard so the
+        # cluster view is clean (every group synced, no pending server action).
+        for group in cluster["groups"]:
+            for server in group["servers"]:
+                admin("--sync-action", "--create", "--addr={}".format(server["addr"]))
+        admin("--resync-group", "--all")
+        vlib.wait_groups_synced(cluster, timeout=90)
+        vlib.log("group replication configs and slot mappings resynced")
 
         # 4. proxies ---------------------------------------------------------
         for index in range(args.proxies):
@@ -544,17 +686,19 @@ def main(argv=None):
                 proxy_port=proxy_port,
                 product=args.product,
                 acl_enabled=True,
+                etcd_register_online=bool(args.online),
+                cluster_nodes_compat="all" if args.online else "disabled",
+                extra=list(args.proxy_extra),
             )
-            proc = start(
-                "codis-proxy-{}".format(index),
-                [
-                    bin_dir / "codis-proxy",
-                    "-c",
-                    proxy_conf,
-                    "--dashboard=127.0.0.1:{}".format(dashboard_port),
-                ],
-                proxy_log,
-            )
+            proxy_command = [
+                bin_dir / "codis-proxy",
+                "-c",
+                proxy_conf,
+                "--dashboard={}".format(cluster["dashboard"]["addr"]),
+            ]
+            if etcd_config_file:
+                proxy_command.extend(["--etcd-config", etcd_config_file])
+            proc = start("codis-proxy-{}".format(index), proxy_command, proxy_log)
             entry = {
                 "index": index,
                 "addr": "127.0.0.1:{}".format(proxy_port),
@@ -565,21 +709,16 @@ def main(argv=None):
                 "conf": str(proxy_conf),
                 "log": str(proxy_log),
                 "pid": proc.pid,
+                "command": " ".join(str(item) for item in proxy_command),
             }
             cluster["proxies"].append(entry)
             vlib.wait_tcp("127.0.0.1:{}".format(admin_port), timeout=60)
-            probe = wait_proxy_ping("127.0.0.1", proxy_port)
-            if probe["ok"]:
-                vlib.log("proxy {} (admin {}) answered PING".format(proxy_port, admin_port))
-            else:
-                message = (
-                    "proxy {} refused unauthenticated PING ({}); codis_acl_enabled=true is "
-                    "kept as configured, downstream checks must authenticate".format(
-                        proxy_port, probe["error"]
-                    )
+            stats = vlib.wait_proxy_online(entry["admin_addr"], timeout=120)
+            vlib.log(
+                "proxy {} (admin {}) online, fillslots={}".format(
+                    proxy_port, admin_port, len(stats.get("slots") or [])
                 )
-                cluster["notes"].append(message)
-                vlib.log(message)
+            )
 
         # 5. codis-fe --------------------------------------------------------
         if args.fe:
@@ -588,16 +727,17 @@ def main(argv=None):
             if not assets_dir.is_dir():
                 assets_dir = repo / "cmd" / "fe" / "assets"
             fe_log = logs_dir / "fe.log"
-            fe_proc = start(
-                "codis-fe",
-                [
-                    bin_dir / "codis-fe",
-                    "--filesystem={}".format(coordinator_dir),
-                    "--listen=127.0.0.1:{}".format(fe_port),
-                    "--assets-dir={}".format(assets_dir),
-                ],
-                fe_log,
-            )
+            fe_command = [bin_dir / "codis-fe", "--listen=127.0.0.1:{}".format(fe_port)]
+            if args.fe_static:
+                fe_list = conf_dir / "fe-dashboard-list.json"
+                fe_list.write_text(
+                    json.dumps([{"name": args.product, "dashboard": cluster["dashboard"]["addr"]}]) + "\n",
+                    encoding="utf-8",
+                )
+                fe_command.extend(["--dashboard-list={}".format(fe_list), "--assets-dir={}".format(assets_dir)])
+            elif etcd_config_file:
+                fe_command.extend(["--etcd-config", etcd_config_file, "--assets-dir={}".format(assets_dir)])
+            fe_proc = start("codis-fe", fe_command, fe_log)
             fe_url = "http://127.0.0.1:{}".format(fe_port)
             vlib.wait_http_ok(fe_url + "/list", timeout=60)
             status, body = vlib.http_json("GET", fe_url + "/list", timeout=10)
@@ -613,8 +753,9 @@ def main(argv=None):
                 "url": fe_url,
                 "log": str(fe_log),
                 "pid": fe_proc.pid,
+                "discovery": "static" if args.fe_static else "etcd",
             }
-            vlib.log("codis-fe ready at {}".format(fe_url))
+            vlib.log("codis-fe ready at {} ({} discovery)".format(fe_url, cluster["fe"]["discovery"]))
 
         # 6. record ----------------------------------------------------------
         cluster["status"] = "ready"
@@ -624,6 +765,11 @@ def main(argv=None):
             "that stopped answering PING"
         )
         cluster["notes"].append("dashboard/proxy/fe admin listeners bind 127.0.0.1 only")
+        cluster["notes"].append(
+            "coordinator is etcd 3.7 ({} mode); proxies register online records under {}/{}/online-proxies/".format(
+                coordinator["mode"], vlib.ETCD_PRODUCT_PREFIX, args.product
+            )
+        )
         vlib.save_cluster(cluster, output)
 
         vlib.log("cluster ready: {}".format(output))

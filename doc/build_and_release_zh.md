@@ -123,6 +123,20 @@ make build-no-redis-platform TARGET_OS=darwin TARGET_ARCH=arm64
 - 测试优先用 fake 替代外部服务：需要 Redis 协议时用 fake server，需要 coordinator 时用 fake store，避免单测依赖本机正在运行的 Redis 或 coordinator 实例。
 - 真机 / 本地端到端验证走 [scripts/validation/README.md](../scripts/validation/README.md) 里的脚本（环境搭建、各能力场景、Playwright 浏览器用例）；结论口径见[真机验证索引](validation/README.md)。
 
+## 真机验证脚本
+
+[`../scripts/validation/build/run_build_contract.py`](../scripts/validation/build/run_build_contract.py) 校验本文提到的构建目标与 CLI 契约，共 8 个 case：`build-all`（`make build-all`）、`binaries-version`（每个产物 `--version`，并断言 `codis-server` 是 Redis 8）、`default-config-dashboard` / `default-config-proxy`（`--default-config` 输出与 `config/dashboard.toml`、`config/proxy.toml` 逐行一致）、`help-no-legacy-coordinator`（各组件 `--help` 不出现旧 coordinator 选项 token）、`legacy-option-rejected`（`--filesystem` / `--zookeeper` 在解析阶段被拒并给出旧线 SHA）、`platform-no-redis-host`（host 平台 `make build-no-redis-platform` 的产物清单）、`gotest`（可选，需 `--with-gotest`）。它只做 host 平台：跨平台产物仍依赖目标工具链（`ALLOW_CROSS_FULL_BUILD=1` + `PLATFORM_CC_<os>_<arch>`），不覆盖运行期行为、性能与交叉 C 工具链构建。
+
+实测差异：`codis-admin` 不支持 `--version`，脚本按实测把它归入 `unsupported_version_flag` 列表，不判失败。性能基线由 [`../scripts/validation/perf/run_benchmark.py`](../scripts/validation/perf/run_benchmark.py) 只记录直连与经 proxy 的吞吐 / p99，不判阈值，两者都不能替代真机基线。
+
+```bash
+python3 scripts/validation/build/run_build_contract.py            # 默认跑 make build-all
+python3 scripts/validation/build/run_build_contract.py --skip-build --with-gotest
+```
+
+- 证据：`build-contract-<run-id>.json`（默认 `.runtime/realmachine/`）；退出码 0 = 全部 case passed、1 = 有 failed、2 = 仅 blocked / skipped（操作者主动跳过的 case 不降级）。
+- 当前状态：2026-11-28 macOS 本地冒烟通过；Linux 真机记录见 [validation/functional_regression_zh.md](validation/functional_regression_zh.md) §6，Linux 真机待记录（第 6.5 节待追加）。
+
 ## 目录与路径约定
 
 | 路径 | 用途 |

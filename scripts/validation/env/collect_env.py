@@ -293,6 +293,56 @@ def collect_runtime_config(repo, bin_dir, cluster_path):
         "fe_url": (cluster.get("fe") or {}).get("url"),
     }
     info["conf_files"] = conf_files
+    info["coordinator"] = collect_coordinator(repo, cluster)
+    return info
+
+
+def collect_coordinator(repo, cluster):
+    """Describe the etcd 3.7 coordinator the cluster runs on (best effort)."""
+    coordinator = cluster.get("coordinator") or {}
+    if (coordinator.get("type") or "etcd") != "etcd":
+        return {"type": coordinator.get("type"), "error": "not an etcd coordinator"}
+    endpoints = coordinator.get("endpoints") or []
+    binary = coordinator.get("binary")
+    if binary and not Path(binary).is_file():
+        binary = None
+    info = {
+        "type": "etcd",
+        "mode": coordinator.get("mode"),
+        "endpoints": endpoints,
+        "config_file": coordinator.get("config_file"),
+        "version": vlib.etcd_version(binary) if binary else None,
+        "data_dir": coordinator.get("data_dir") if coordinator.get("mode") == "local" else None,
+        "started_by_setup": coordinator.get("mode") == "local",
+    }
+    if not endpoints:
+        return info
+    # Probes need an unauthenticated etcdctl unless the caller hands us the
+    # credentials; --etcd-config deployments stay at "version recorded only".
+    user = os.environ.get("CODIS_ETCDCTL_USER")
+    if coordinator.get("config_file") and not user:
+        info["probes"] = "skipped: connection file given and CODIS_ETCDCTL_USER is unset"
+        return info
+    health = vlib.etcd_health(binary, endpoints, user=user)
+    info["health"] = health
+    info["endpoint_status"] = vlib.etcd_endpoint_status(binary, endpoints, user=user)
+    prefix = "{}/{}/".format(vlib.ETCD_PRODUCT_PREFIX, cluster.get("product"))
+    keys = vlib.etcdctl_keys(binary, endpoints, prefix, user=user)
+    info["product_namespace"] = {
+        "prefix": prefix,
+        "key_count": len(keys) if keys or binary else None,
+        "keys": keys[:50],
+    }
+    lock_args = ["--show-lock", "--product={}".format(cluster.get("product"))]
+    if coordinator.get("config_file"):
+        lock_args.extend(["--etcd-config", coordinator["config_file"]])
+    else:
+        lock_args.extend(["--etcd", endpoints[0]])
+    lock = vlib.run([Path(repo) / "bin" / "codis-admin"] + lock_args, cwd=repo, timeout=20, check=False)
+    try:
+        info["topom_lock"] = json.loads(lock["stdout"]) if lock["returncode"] == 0 else None
+    except ValueError:
+        info["topom_lock"] = lock["stdout"].strip()[:500]
     return info
 
 
@@ -323,7 +373,7 @@ def collect_test_resources(cluster_path):
     workdir = cluster.get("workdir")
     info["directories"] = {
         "workdir": workdir,
-        "coordinator": (cluster.get("coordinator") or {}).get("root"),
+        "coordinator_data": (cluster.get("coordinator") or {}).get("data_dir"),
         "logs": str(Path(workdir) / "logs") if workdir else None,
         "conf": str(Path(workdir) / "conf") if workdir else None,
         "data": sorted(

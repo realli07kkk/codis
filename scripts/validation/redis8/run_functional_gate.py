@@ -57,6 +57,10 @@ def build_parser():
     )
     parser.add_argument("--skip-build", action="store_true", help="do not run make build-all")
     parser.add_argument(
+        "--etcd-bin",
+        help="etcd 3.7.x binary for the e2e cluster (default: $ETCD_BIN, PATH, .runtime/tools)",
+    )
+    parser.add_argument(
         "--keep-temp", action="store_true", help="pass --keep-temp through to the e2e script"
     )
     parser.add_argument(
@@ -108,19 +112,26 @@ def run_tcl(evidence, repo, log_path):
         result = record(
             case,
             vlib.run(
-                command, cwd=redis_root, timeout=TCL_TIMEOUT, check=False, log_path=log_path
+                command,
+                cwd=redis_root,
+                timeout=TCL_TIMEOUT,
+                check=False,
+                log_path=log_path,
+                truncate=False,
             ),
             log_path,
         )
+        # runtest prints thousands of lines; the pass marker is at the very end,
+        # so the full output (not the 4000-char preview) must be searched.
         combined = result["stdout"] + result["stderr"]
         if result["returncode"] != 0:
             case.fail("runtest exited {}".format(result["returncode"]))
         elif "All tests passed" not in combined:
-            case.fail("runtest output does not contain 'All tests passed'")
+            case.fail("runtest output does not contain 'All tests passed' (see {})".format(log_path))
 
 
-def run_e2e(evidence, repo, workdir, keep_temp):
-    with evidence.case("e2e-local", "local Codis cluster e2e (scripts/redis8_local_validation.py)") as case:
+def run_e2e(evidence, repo, workdir, keep_temp, etcd_bin=None):
+    with evidence.case("e2e-local", "Codis cluster e2e on a single-member etcd (scripts/redis8_local_validation.py)") as case:
         script = repo / "scripts" / "redis8_local_validation.py"
         if not script.is_file():
             case.blocked("{} is missing".format(script))
@@ -137,6 +148,8 @@ def run_e2e(evidence, repo, workdir, keep_temp):
         ]
         if keep_temp:
             command.append("--keep-temp")
+        if etcd_bin:
+            command.extend(["--etcd-bin", str(etcd_bin)])
         case.set(evidence=str(evidence_path))
         result = record(
             case,
@@ -236,7 +249,7 @@ def main(argv=None):
             run_tcl(evidence, repo, workdir / "tcl-codis.log")
 
         if "e2e" in selected:
-            run_e2e(evidence, repo, workdir, args.keep_temp)
+            run_e2e(evidence, repo, workdir, args.keep_temp, args.etcd_bin)
 
         return evidence.exit_code()
 
