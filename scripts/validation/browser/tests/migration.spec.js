@@ -21,6 +21,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 const { test, expect } = require('@playwright/test');
 const {
+  SERVER_ONLY_SKIP,
   api,
   dataRow,
   loadContext,
@@ -227,12 +228,15 @@ test.afterAll(async ({ request }) => {
       console.warn(`failed to remove migration job ${id}: ${err.message}`);
     }
   }
-  deleteKeysOnCodisSide();
+  if (!ctx.remote) {
+    deleteKeysOnCodisSide();
+  }
   await stopSourceServer(server);
   server = null;
 });
 
-test('data migration: scan job from a standalone Redis is listed with its terminal state', async ({ page, request }) => {
+test('data migration: scan job from a standalone Redis is listed with its terminal state @serverOnly', async ({ page, request }) => {
+  test.skip(ctx.remote, SERVER_ONLY_SKIP);
   skipUnlessMigrationAvailable();
 
   const stamp = Date.now();

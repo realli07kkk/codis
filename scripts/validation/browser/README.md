@@ -15,6 +15,8 @@ scripts/validation/browser/
 ├── README.md
 ├── package.json          # private; @playwright/test pinned to 1.65.1
 ├── playwright.config.js  # serial chromium project, list + json reporter
+├── fixtures/
+│   └── sample.rdb        # 5-key RDB saved by codis-server (REDIS0013, ~0.4 KB)
 └── tests/
     ├── helpers.js          # context/env resolution, FE navigation, dashboard API, page errors
     ├── fe-smoke.spec.js    # Overview / Security / RDB Analysis / PITR / 数据迁移（5 个页面）
@@ -39,7 +41,7 @@ scripts/validation/browser/
   该脚本把 `cluster.json` 路径打印到 stderr。它使用仓库
   `bin/codis-*`、`bin/redis-cli` 和 `bin/redis-check-aof` 二进制，默认开启
   AOF/PITR 以及 RDB HTTP 导出/远程拉取。
-* `bin/redis-cli`（或 `REDIS_CLI`）必须对运行测试的用户可执行。
+* `bin/redis-cli`（或 `CODIS_REDIS_CLI`）必须对运行测试的用户可执行。
 
 ## 安装
 
@@ -61,6 +63,31 @@ Playwright 与浏览器构建可复现。`node_modules/`、`test-results/`
 ```bash
 CODIS_CLUSTER=/path/to/cluster.json npx playwright test
 ```
+
+远端（Playwright 在本地、集群在另一台机器，`cluster.json` 的
+`fe.url` / `fe.addr` / `dashboard.addr` 已改成 `EIP:端口`）带上 JSON 证据：
+
+```bash
+CODIS_CLUSTER=/path/to/cluster.json npx playwright test --reporter=list,json
+```
+
+`--reporter` 是命令行覆盖项，但 `json` 仍按 `playwright.config.js` 里的
+`outputFile: 'test-results/results.json'` 写到该文件（相对 config 目录）。
+
+### `@serverOnly`
+
+标题带 `@serverOnly` 的用例需要**集群机上的** `redis-cli` 与
+`127.0.0.1:<server port>` 直连，本地直连 EIP 时跑不了：
+
+* `pitr.spec.js` — marker window（写 key、验证 `before` 存在 / `after` 消失）
+* `rdb-analysis.spec.js` — upload（种子 key + `SAVE`）与 remote-fetch
+* `migration.spec.js` — 在 Playwright 所在机起一次性 `codis-server` 作为迁移源，远端 dashboard 不可达
+
+远端模式（`cluster.json` 顶层 `listen == "0.0.0.0"` 或 `CODIS_REMOTE=1`）下，
+这些用例会在用例内 `test.skip` 并带上原因
+`server-only: needs redis-cli and server ports on the cluster host; run with --grep-invert @serverOnly`
+（reporter 里显示为 skipped，不是 failed）。只想跑远端可用的用例时可以显式
+`npx playwright test --grep-invert @serverOnly`。
 
 单个 spec（每个 spec 都可独立运行并自行复位状态）：
 
@@ -91,9 +118,10 @@ ACL/QPS/PITR/RDB 状态。
 | `CODIS_PRODUCT` | Codis product 名。 | `cluster.product`，否则 `codis-validation` |
 | `CODIS_DASHBOARD_ADDR` | 直连 API 使用的 dashboard `host:port`。 | `cluster.dashboard.addr`，否则 `127.0.0.1:18080` |
 | `CODIS_XAUTH` | Dashboard xauth token。 | product 匹配时为 `cluster.xauth`，否则 `sha256("Codis-XAuth-[<product>]")` 前 32 位 hex |
-| `CODIS_RDB_FILE` | upload 用例使用的本地 RDB 文件。相对路径按当前工作目录解析。 | 第一个 Group Master 的 `<dir>/<dbfilename>`；文件不存在时执行一次 `redis-cli SAVE` |
+| `CODIS_RDB_FILE` | upload 用例使用的本地 RDB 文件。相对路径按当前工作目录解析。 | 第一个 Group Master 的 `<dir>/<dbfilename>`；文件不存在时执行一次 `redis-cli SAVE`；都拿不到时回退到仓库样本 `fixtures/sample.rdb` |
 | `CODIS_PITR_MASTER` | PITR 的目标 `host:port`。 | `cluster.json` 中第一个 `aof: true` 的 Group Master |
-| `REDIS_CLI` | `redis-cli` 二进制。 | `<repo>/bin/redis-cli` |
+| `CODIS_REDIS_CLI` | `redis-cli` 二进制覆盖（本地默认不变）。 | `<repo>/bin/redis-cli`（兼容旧的 `REDIS_CLI`） |
+| `CODIS_REMOTE` | 置 `1` 强制远端模式（`@serverOnly` 用例 skip）。 | `cluster.json` 顶层 `listen == "0.0.0.0"` 时为远端 |
 
 也接受 `CODIS_REPO` 作为仓库根覆盖；未设置时仓库取自 `cluster.json` 或
 `helpers.js` 所在位置。`loadContext()` 还会暴露 `repo` 和 `rdbMaster`
@@ -175,7 +203,7 @@ FE 选择器使用稳定 id 和按钮文本（没有 `data-testid` 属性）：
 * **非法时间戳**：选择 master，输入 `0`，点击 `创建闪回任务`，断言客户端
   错误包含 `大于 0`、没有发出 `PUT /api/topom/pitr/create/` 请求、也没有
   弹出确认对话框。
-* **成功任务**：写入 `pitr:browser:before`，等 1.6s，写入
+* **成功任务（`@serverOnly`）**：写入 `pitr:browser:before`，等 1.6s，写入
   `pitr:browser:marker`，记录 `truncate_ts = floor(now/1000)`，再等 1.6s，
   写入 `pitr:browser:after`，再等 1.6s。通过 FE 创建任务（选择 master、
   `确认 SHUTDOWN 并创建`），轮询 API 到终态，期望 `succeeded` 且恰好 9 个
@@ -195,13 +223,13 @@ FE 选择器使用稳定 id 和按钮文本（没有 `data-testid` 属性）：
 `test.setTimeout(180s)`。两个独立测试，各自使用全新页面（避免 RDB
 workspace 偏好跨用例泄漏）：
 
-* **Upload**：打开 `新建分析`，把 `#rdb-upload-file` 设为 `ctx.rdbFile`，
+* **Upload（`@serverOnly`）**：打开 `新建分析`，把 `#rdb-upload-file` 设为 `ctx.rdbFile`，
   用 `开始分析` 保存，捕获 `POST /api/topom/rdb-analysis/upload/` 响应的
   id，轮询到 `status=done`，断言 `source` 以 `upload:` 开头、
   `objects_read` / `file_size` 均 `> 0`（API 与 Summary 表里的
   `objects_read` / `file_size` 行都要），然后用 `清除任务` → `确认清除`
   清除任务。
-* **Remote fetch**：切到 `Remote Server` 标签页，等待集群 server 列表，
+* **Remote fetch（`@serverOnly`）**：切到 `Remote Server` 标签页，等待集群 server 列表，
   在 `#rdb-remote-options` 选择第一个 master，断言 `#rdb-remote-server`
   已填充，启动分析，断言 `source` 以 `remote-http:` 开头，检查相同的
   Summary 正值，然后清除任务。若 `cluster.features.rdb_export` 为 false，
@@ -219,7 +247,8 @@ workspace 偏好跨用例泄漏）：
 `test.setTimeout(180s)`。这是唯一自己起 Redis 的 spec：`child_process.spawn`
 在 `os.tmpdir()` 下用一个一次性 `bin/codis-server` 配置（`codis-enabled yes`、
 `save ""`、`appendonly no`、`daemonize no`，端口由 `net` 取空闲值），等
-`PING` 成功后写入 5 个 `mig-fe:<ts>:i` key。
+`PING` 成功后写入 5 个 `mig-fe:<ts>:i` key。整条用例带 `@serverOnly`
+（迁移源在 Playwright 所在机，远端 dashboard 访问不到）。
 
 * 通过 dashboard API `PUT /api/topom/data-migration/create/{xauth}` 创建
   `mode: "scan"` 任务：source `{kind: "standalone", address: <临时 server>}`、
@@ -281,7 +310,14 @@ workspace 偏好跨用例泄漏）：
   `objects_read > 0` 断言有意义。remote 测试会让这些 key 保持在线直到
   `afterAll`（这样服务端 RDB 导出有对象），然后删除。把 `CODIS_RDB_FILE`
   指向带数据的 fixture，可让 upload 用例不依赖在线 master；remote-fetch
-  用例仍然需要在线 key（因此自己种两个 key）。
+  用例仍然需要在线 key（因此自己种两个 key）。无可用 master RDB 时
+  `ctx.rdbFile` 回退到仓库样本 `fixtures/sample.rdb`：由 `bin/codis-server`
+  （Redis 8.6.3）在临时目录 `SAVE` 产生，含 5 个 key（string / list / hash /
+  set / zset，前缀 `codis-browser-validation:rdb-sample:`），RDB 版本
+  `REDIS0013`（dashboard 的 `third_party/rdb` 解析器只接受 ≤ 13，Redis 8.4+
+  原生 `redis-server` 会写出 15，因此不要用它生成样本），仅 404 字节。
+  远端模式下 upload 用例本身是 `@serverOnly`（要种在线 key + `SAVE`），会
+  skip；样本留给本地（或 `CODIS_REMOTE=0`）直连 dashboard 时使用。
 * **ACL 状态。** 全新集群是 `enabled=false` 且没有用户。spec 会保持这个状态；
   如果对已有 ACL 用户的集群运行，它会保留这些用户的名称/规则，只移除
   `browser-test`。

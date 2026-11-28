@@ -19,6 +19,13 @@ const DEFAULT_PRODUCT = 'codis-validation';
 const DEFAULT_BASE_URL = 'http://127.0.0.1:8080';
 const DEFAULT_DASHBOARD = '127.0.0.1:18080';
 const RDB_SEED_KEY = 'codis-browser-validation:rdb-seed';
+// Repository RDB sample (a handful of keys saved by redis-server); used when
+// no master RDB file is reachable from the machine that runs Playwright.
+const SAMPLE_RDB = path.resolve(__dirname, '..', 'fixtures', 'sample.rdb');
+// Specs tagged @serverOnly need redis-cli on the cluster host plus direct
+// 127.0.0.1:<server port> access; they cannot run against a remote EIP.
+const SERVER_ONLY_SKIP = 'server-only: needs redis-cli and server ports on the ' +
+      'cluster host; run with --grep-invert @serverOnly';
 
 let cachedContext = null;
 
@@ -99,7 +106,11 @@ function runRedisCli(redisCli, addr, args) {
   });
 }
 
-function resolveRdbFile(cluster, redisCli) {
+function fallbackSampleRdb() {
+  return fs.existsSync(SAMPLE_RDB) ? SAMPLE_RDB : null;
+}
+
+function resolveRdbFile(cluster, redisCli, remote) {
   if (isPresent(process.env.CODIS_RDB_FILE)) {
     const file = path.resolve(process.env.CODIS_RDB_FILE);
     if (!fs.existsSync(file)) {
@@ -107,17 +118,20 @@ function resolveRdbFile(cluster, redisCli) {
     }
     return file;
   }
-  if (!cluster) {
-    return null;
+  // A remote run (Playwright on the laptop, cluster on another host) cannot
+  // read the master's data dir nor run redis-cli against 127.0.0.1:<port>,
+  // so the repository sample is the only local RDB available.
+  if (remote || !cluster) {
+    return fallbackSampleRdb();
   }
   const master = firstMasterServer(cluster);
   if (!master) {
-    return null;
+    return fallbackSampleRdb();
   }
   const dir = master.dir;
   const dbfilename = readDbfilename(master);
   if (!dir || !dbfilename) {
-    return null;
+    return fallbackSampleRdb();
   }
   const file = path.resolve(dir, dbfilename);
   if (!fs.existsSync(file)) {
@@ -170,7 +184,13 @@ function loadContext() {
   const dashboard = process.env.CODIS_DASHBOARD_ADDR ||
         (cluster && cluster.dashboard && cluster.dashboard.addr) ||
         DEFAULT_DASHBOARD;
-  const redisCli = process.env.REDIS_CLI || path.join(repo, 'bin', 'redis-cli');
+  const redisCli = process.env.CODIS_REDIS_CLI ||
+        process.env.REDIS_CLI ||
+        path.join(repo, 'bin', 'redis-cli');
+  // A cluster that listens on 0.0.0.0 is reached from another machine (the
+  // external EIP run in doc/validation §2.5); CODIS_REMOTE=1 forces it.
+  const remote = process.env.CODIS_REMOTE === '1' ||
+        String((cluster && cluster.listen) || '').trim() === '0.0.0.0';
   const xauth = resolveXauth(cluster, product);
   const pitrMaster = process.env.CODIS_PITR_MASTER ||
         (cluster ? firstAofMaster(cluster) : null);
@@ -184,8 +204,10 @@ function loadContext() {
     cluster,
     repo,
     redisCli,
+    remote,
     rdbMaster,
     pitrMaster,
+    sampleRdb: fallbackSampleRdb(),
   };
   // Resolving the upload fixture may run `redis-cli SAVE` and seed a key.
   // Keep it lazy so read-only specs (fe-smoke, ACL, QPS, PITR) never touch
@@ -196,7 +218,7 @@ function loadContext() {
     enumerable: true,
     get() {
       if (!rdbResolved) {
-        rdbValue = resolveRdbFile(cluster, redisCli);
+        rdbValue = resolveRdbFile(cluster, redisCli, remote);
         rdbResolved = true;
       }
       return rdbValue;
@@ -342,6 +364,7 @@ function isPitrTerminal(state) {
 }
 
 module.exports = {
+  SERVER_ONLY_SKIP,
   TERMINAL_PITR_STATES,
   acceptConfirm,
   api,

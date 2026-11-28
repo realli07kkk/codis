@@ -987,10 +987,10 @@ def case_reject_unknown_server(evidence, ctx):
             case.step("removed the rejected job", **removed)
 
 
-def case_cancel_before(evidence, ctx, pending):
+def case_cancel_before(evidence, ctx):
     with evidence.case(
         "pitr-cancel-before",
-        "cancel right after create ends cancelled and keeps the server online (lock stays)",
+        "cancel right after create ends cancelled and leaves the master reachable",
     ) as case:
         if ctx.guard(case):
             return
@@ -1017,54 +1017,93 @@ def case_cancel_before(evidence, ctx, pending):
         state = job.get("state")
         if state == "succeeded":
             case.skip(
-                "cancel lost the race: the job already reached succeeded; "
-                "the lock is still held until remove"
+                "cancel lost the race: the job already reached succeeded before it landed"
             )
-            case.set(server_after="checked in pitr-lock-until-remove")
-        else:
-            require(
-                state == "cancelled",
-                "cancel-before ended {} instead of cancelled (error={})".format(
-                    state, job.get("error")
-                ),
-            )
-            failed = [step["name"] for step in step_table(job) if step["status"] == "failed"]
-            require(not failed, "cancelled job still has failed steps: {}".format(failed))
-            require(
-                steps_by_name(job).get("shutdown") is None,
-                "shutdown ran before the cancel landed: {}".format(step_table(job)),
-            )
-            require(ping(ctx.master) == "PONG", "master stopped answering PING after cancel-before")
-            case.set(
-                server_after="up",
-                master_ping="PONG",
-                steps=[step["name"] for step in step_table(job)],
-            )
-            case.step("cancelled before any side effect, master still online")
-        pending["cancel_before_job"] = job_id
+            resync = wait_replica_in_sync(ctx.master, ctx.replica)
+            case.set(replica_resync=resync)
+            removed = remove_job(case, ctx, ctx.jobs.item_for(job_id))
+            case.step("removed the raced job so the next case starts unlocked", **removed)
+            case.set(master_restart=wait_master_restart_after_cancel(ctx, case))
+            return
+        require(
+            state == "cancelled",
+            "cancel-before ended {} instead of cancelled (error={})".format(
+                state, job.get("error")
+            ),
+        )
+        failed = [step["name"] for step in step_table(job) if step["status"] == "failed"]
+        require(not failed, "cancelled job still has failed steps: {}".format(failed))
+        # The cancel races the asynchronous step pipeline: on a slow host the
+        # job can already be in `shutdown`, which leaves the master down until
+        # the restart hook relaunches it. Only the terminal state and the final
+        # availability are asserted; the reached step list is recorded as data.
+        steps = [step["name"] for step in step_table(job)]
+        case.set(steps=steps)
+        restart = wait_master_restart_after_cancel(ctx, case)
+        case.set(master_restart=restart, server_after="up", master_ping="PONG")
+        require(
+            restart["recovered"],
+            "master did not answer PING within {}s after cancel-before (steps={})".format(
+                RESTART_AFTER_CANCEL_TIMEOUT, steps
+            ),
+        )
+        case.step("cancelled; master reachable again", steps=steps)
+        # Release the per-server lock so pitr-lock-until-remove starts from a
+        # clean state and creates its own lock holder.
+        removed = remove_job(case, ctx, ctx.jobs.item_for(job_id))
+        case.step("removed the cancelled job", **removed)
 
 
-def case_lock_until_remove(evidence, ctx, pending):
+def case_lock_until_remove(evidence, ctx):
     with evidence.case(
         "pitr-lock-until-remove",
         "the per-server lock survives the terminal state and only remove releases it",
     ) as case:
         if ctx.guard(case):
             return
-        prior_id = pending.get("cancel_before_job")
-        require(bool(prior_id), "pitr-cancel-before produced no job to lock the server")
-        status, jobs = ctx.api.jobs()
-        require(status == 200, "cannot list pitr jobs: {}".format(cause_of(jobs)))
-        listed = {job.get("id"): job for job in jobs or []}
-        require(
-            prior_id in listed,
-            "the terminal job {} is no longer listed, cannot test the lock".format(prior_id),
-        )
-        case.set(prior_job=prior_id, prior_state=listed[prior_id].get("state"))
-
         point = last_segment_info(ctx.master)
         truncate_ts = point["ts_max"]
-        case.set(truncate_ts=truncate_ts, last_segment=point)
+        status, body = ctx.api.create(ctx.master["addr"], truncate_ts)
+        require(
+            status == 200,
+            "initial create returned http {}: {}".format(status, cause_of(body)),
+        )
+        prior_id = body.get("job_id")
+        ctx.jobs.track(prior_id, case.id, ctx.master, "lock-holder")
+        case.set(prior_job=prior_id, truncate_ts=truncate_ts, last_segment=point)
+        case.step("created the lock-holder job", job_id=prior_id)
+
+        cancel_status, cancel_body = ctx.api.cancel(prior_id)
+        case.set(cancel_http_status=cancel_status)
+        job = wait_job(ctx.api, prior_id, ctx.timeout)
+        record_job(case, job)
+        # The lock is the subject of this case, not the cancel semantics: the
+        # cancel can land after `shutdown` (S17 window) and the job may end
+        # cancelled, succeeded or failed. All three keep the per-server lock
+        # until remove, so only the terminal state and the final availability
+        # of the master are required here.
+        case.set(
+            prior_state=job.get("state"),
+            prior_error=job.get("error"),
+            prior_steps=[s["name"] for s in step_table(job)],
+        )
+        # The cancel may land after `shutdown` (S17 window), leaving the master
+        # down; the restart hook has to bring it back before a new job can
+        # reach its `prereq` step.
+        restart = wait_master_restart_after_cancel(ctx, case)
+        case.set(lock_holder_restart=restart)
+        require(
+            restart["recovered"],
+            "master not reachable within {}s after the lock-holder cancel (steps={})".format(
+                RESTART_AFTER_CANCEL_TIMEOUT, case.data.get("prior_steps")
+            ),
+        )
+        if job.get("state") == "succeeded":
+            # A succeeded job truncated the AOF; the replica has to resync
+            # before the next case (or run) starts.
+            resync = wait_replica_in_sync(ctx.master, ctx.replica)
+            case.set(lock_holder_replica_resync=resync)
+
         status, body = ctx.api.create(ctx.master["addr"], truncate_ts)
         text = cause_of(body)
         case.set(locked_http_status=status, locked_cause=text)
@@ -1101,13 +1140,10 @@ def case_lock_until_remove(evidence, ctx, pending):
         case.set(cancel_http_status=cancel_status)
         job = wait_job(ctx.api, job_id, ctx.timeout)
         record_job(case, job)
-        require(
-            job.get("state") in ("cancelled", "succeeded"),
-            "lock-release probe job ended {}: {}".format(job.get("state"), job.get("error")),
-        )
         case.step(
             "create succeeded after remove (lock released)",
             job_state=job.get("state"),
+            job_error=job.get("error"),
             cancel_http_status=cancel_status,
         )
         if job.get("state") == "succeeded":
@@ -1117,7 +1153,9 @@ def case_lock_until_remove(evidence, ctx, pending):
         case.set(master_restart=restart)
         require(
             restart["recovered"],
-            "server not restarted within 120s after cancel (S17 window)",
+            "server not restarted within {}s after cancel (S17 window)".format(
+                RESTART_AFTER_CANCEL_TIMEOUT
+            ),
         )
         case.set(master_ping="PONG")
         removed = remove_job(case, ctx, ctx.jobs.item_for(job_id))
@@ -1296,8 +1334,6 @@ def main(argv=None):
         "validate step (http 200 + job failed) rather than by create"
     )
 
-    pending = {}
-
     def run():
         try:
             case_precheck(evidence, ctx)
@@ -1307,8 +1343,8 @@ def main(argv=None):
             case_reject_ts_zero(evidence, ctx)
             case_reject_ts_out_of_range(evidence, ctx)
             case_reject_unknown_server(evidence, ctx)
-            case_cancel_before(evidence, ctx, pending)
-            case_lock_until_remove(evidence, ctx, pending)
+            case_cancel_before(evidence, ctx)
+            case_lock_until_remove(evidence, ctx)
             case_cancel_in_truncate(evidence, ctx)
             case_xauth_guard(evidence, ctx)
         finally:

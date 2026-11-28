@@ -2,6 +2,7 @@
 
 const { test, expect } = require('@playwright/test');
 const {
+  SERVER_ONLY_SKIP,
   acceptConfirm,
   api,
   confirmDialog,
@@ -132,7 +133,7 @@ test.afterAll(async ({ request }) => {
       console.warn(`failed to clean PITR job ${id}: ${err.message}`);
     }
   }
-  if (ctx && ctx.pitrMaster) {
+  if (ctx && ctx.pitrMaster && !ctx.remote) {
     try {
       redisCli(ctx, ctx.pitrMaster, 'DEL', BEFORE_KEY, MARKER_KEY, AFTER_KEY);
     } catch (err) {
@@ -166,7 +167,8 @@ test('PITR: rejects truncate_ts = 0 on the client without creating a job', async
   await expect(page.locator('.resource-drawer')).toHaveCount(0);
 });
 
-test('PITR: creates a job for a marker window, exposes 9 done steps and deletes it', async ({ page, request }) => {
+test('PITR: creates a job for a marker window, exposes 9 done steps and deletes it @serverOnly', async ({ page, request }) => {
+  test.skip(ctx.remote, SERVER_ONLY_SKIP);
   skipUnlessPitrAvailable();
 
   const baselineIds = new Set((await listJobs(request)).map((job) => job.id));

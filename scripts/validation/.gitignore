@@ -3,3 +3,6 @@ test-results/
 playwright-report/
 __pycache__/
 *.pyc
+# The browser suite ships a tiny RDB fixture for upload runs on hosts where no
+# master RDB is reachable (see browser/README.md); keep it, ignore other RDBs.
+!browser/fixtures/*.rdb

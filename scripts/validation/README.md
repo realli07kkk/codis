@@ -122,9 +122,11 @@ cd scripts/validation/browser
 npm install
 npx playwright install chromium
 CODIS_CLUSTER=<cluster.json> npx playwright test
+# 远端（本地直连 EIP）带 JSON 证据：
+CODIS_CLUSTER=<本地改写为 EIP 的 cluster.json> npx playwright test --reporter=list,json
 ```
 
-`CODIS_CLUSTER` 会推导 FE URL、product、dashboard 地址、xauth、RDB 文件与 PITR master，只需对 `setup_cluster.py` 拉起的集群执行。工程细节、环境变量与每个 spec 的行为见 [browser/README.md](browser/README.md)。
+`CODIS_CLUSTER` 会推导 FE URL、product、dashboard 地址、xauth、RDB 文件与 PITR master，只需对 `setup_cluster.py` 拉起的集群执行。远端（`cluster.listen == "0.0.0.0"` 或 `CODIS_REMOTE=1`）时，标题带 `@serverOnly` 的 4 个用例（`pitr` marker-window、`rdb-analysis` upload / remote-fetch、`migration`）自动 `skip` 并给出原因，不需要 `--grep-invert migration`；需要显式排除时可用 `--grep-invert @serverOnly`。JSON 报告写入 `test-results/results.json`。工程细节、环境变量与每个 spec 的行为见 [browser/README.md](browser/README.md)。
 
 ## 运行约定
 

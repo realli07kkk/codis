@@ -2,6 +2,7 @@
 
 const { test, expect } = require('@playwright/test');
 const {
+  SERVER_ONLY_SKIP,
   acceptConfirm,
   api,
   confirmDialog,
@@ -168,14 +169,20 @@ test.afterAll(async ({ request }) => {
     }
   }
   try {
-    clearSeedKeys();
+    if (!ctx.remote) {
+      clearSeedKeys();
+    }
   } catch (err) {
     console.warn(`failed to delete RDB seed keys: ${err.message}`);
   }
 });
 
-test('RDB analysis: uploads an RDB file, reports objects/file size > 0 and clears the job', async ({ page, request }) => {
-  test.skip(!ctx.rdbFile, 'CODIS_RDB_FILE is unset and no master RDB file could be discovered');
+test('RDB analysis: uploads an RDB file, reports objects/file size > 0 and clears the job @serverOnly', async ({ page, request }) => {
+  test.skip(ctx.remote, SERVER_ONLY_SKIP);
+  test.skip(
+    !ctx.rdbFile,
+    'no RDB file: CODIS_RDB_FILE is unset, the master RDB is unreadable and fixtures/sample.rdb is missing'
+  );
 
   seedLiveKeys();
   saveDefaultRdb();
@@ -221,7 +228,8 @@ test('RDB analysis: uploads an RDB file, reports objects/file size > 0 and clear
   createdJobIds.delete(jobId);
 });
 
-test('RDB analysis: remote fetch from a cluster master, reports objects/file size > 0 and clears the job', async ({ page, request }) => {
+test('RDB analysis: remote fetch from a cluster master, reports objects/file size > 0 and clears the job @serverOnly', async ({ page, request }) => {
+  test.skip(ctx.remote, SERVER_ONLY_SKIP);
   test.skip(
     ctx.cluster && ctx.cluster.features && ctx.cluster.features.rdb_export === false,
     'RDB HTTP export / remote fetch is disabled in cluster.json features.rdb_export'

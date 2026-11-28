@@ -86,10 +86,10 @@ python3 scripts/validation/env/teardown_cluster.py --cluster <cluster.json>
 1. 服务器上的集群用 `setup_cluster.py --fe`（或套件 `--keep-cluster`）拉起并保留，拿到 `cluster.json`；FE 与 dashboard 必须监听 `0.0.0.0`（或私网 IP），而不是只监听 `127.0.0.1`。
 2. 安全组对本机出口 IP 的 `/32` 开放 FE 端口与 dashboard 端口（TCP，入方向）。扩大访问范围前回显命令、记录规则 ID；验证结束按 ID 撤销。先 `curl -s https://ipinfo.io/what-is-my-ip` 取当前出口 IP（会变，不要复用历史 IP）。
 3. 本地复制一份 `cluster.json`，把 `fe.addr`、`dashboard.addr`（及 `port`）改成 `EIP:端口`（浏览器用例会直接调用 dashboard API，所以 dashboard 端口也要开放），其余字段原样保留。
-4. 本地运行：`cd scripts/validation/browser && CODIS_CLUSTER=<本地改写后的 cluster.json> npx playwright test --grep-invert migration`。
+4. 本地运行：`cd scripts/validation/browser && CODIS_CLUSTER=<本地改写后的 cluster.json> npx playwright test --reporter=list,json`（JSON 报告固定写到 `test-results/results.json`；`--reporter=list,json` 覆盖 config 时不会丢 JSON）。
 5. 跑完在服务器 `teardown_cluster.py --cluster <cluster.json>`，然后撤销本次新增的安全组规则。
 
-限制（真机记录时按"问题清单"登记，不现场修）：`migration.spec.js` 会在 Playwright 所在机起一次性 codis-server 作为迁移源，远端 dashboard 无法访问本地源，**远端场景必须排除**（`--grep-invert migration`）；其它 spec 只依赖 FE/dashboard HTTP，直连即可。本地（macOS）验证的集群与 Playwright 同机，可用套件 `--with-browser`。
+`@serverOnly` 约定：需要服务器侧工具（集群机上的 `redis-cli`、`127.0.0.1:<server port>` 直连）的用例在标题里带 `@serverOnly`（目前是 `pitr.spec.js` 的 marker-window、`rdb-analysis.spec.js` 的 upload 与 remote-fetch、`migration.spec.js`），用例内检测到远端模式（`cluster.listen == "0.0.0.0"` 或 `CODIS_REMOTE=1`）时自动 `skip` 并给出原因（`server-only: needs redis-cli and server ports on the cluster host; run with --grep-invert @serverOnly`）。因此远端默认命令不需要任何 `--grep-invert`；只想跑远端可用的用例时仍可显式 `--grep-invert @serverOnly`。
 
 ## 3. 验证模块 ↔ 脚本总表
 
@@ -110,7 +110,7 @@ python3 scripts/validation/env/teardown_cluster.py --cluster <cluster.json>
 | 数据迁移控制台 | 8 case：precheck 与 `validation-*` 残留清理、参数拒绝、standalone → codis（scan / rdb / sync）、codis → standalone scan、cluster-mode → codis scan、任务生命周期（stop / remove / log / 并发上限 2） | `migration/run_migration.py` | `browser/tests/migration.spec.js`（列表反映任务终态） | `run_migration-<run-id>.json` | FE 表单交互（浏览器用例只验证列表反映任务）；大数据量、增量同步失败恢复 |
 | codis-ha | 4 case：precheck（各组 synced、有副本）、进程启动并发现 dashboard、SIGKILL master 后副本提升、停 ha 后恢复拓扑为副本 | `ha/run_ha.py` | — | `run_ha-<run-id>.json` | 多副本选择策略；dashboard 的 proxy/server 修复路径；coordinator 故障注入 |
 | 性能基线 | 4 case：precheck、直连 master、经 proxy、汇总（吞吐与 p99 比值），**只记录不判阈值** | `perf/run_benchmark.py` | — | `run_benchmark-<run-id>.json`（另有 `run_benchmark-<run-id>/` 日志目录） | 阈值判定与正式 Linux 基线；长稳 / 容量 |
-| FE 浏览器 | 6 个 spec 共 14 用例：`fe-smoke.spec.js`（5 页：overview / security / analysis / recovery / migration 加载无 console error 或 HTTP ≥ 400） + acl 2 + qps 1 + pitr 3 + rdb 2 + migration 1。**一律从本地用 Playwright 发起、直连 EIP:端口**（见 2.5），服务器内不运行 | `browser/tests/*.spec.js`（`helpers.js` 解析 `CODIS_CLUSTER`） | 同左，共 14 用例 | `browser-<run-id>.json`（套件内）或本地 Playwright 报告 | 需要真实集群与 FE；会真实改 ACL / 限流 / 建任务，只能对一次性验证集群跑；远端场景排除 `migration.spec.js`（2.5） |
+| FE 浏览器 | 6 个 spec 共 14 用例：`fe-smoke.spec.js`（5 页：overview / security / analysis / recovery / migration 加载无 console error 或 HTTP ≥ 400） + acl 2 + qps 1 + pitr 3 + rdb 2 + migration 1。**一律从本地用 Playwright 发起、直连 EIP:端口**（见 2.5），服务器内不运行 | `browser/tests/*.spec.js`（`helpers.js` 解析 `CODIS_CLUSTER`） | 同左，共 14 用例 | `browser-<run-id>.json`（套件内）或本地 Playwright 报告 | 需要真实集群与 FE；会真实改 ACL / 限流 / 建任务，只能对一次性验证集群跑；依赖服务器侧 `redis-cli` / `127.0.0.1:<server port>` 的 4 个用例打 `@serverOnly`，远端自动 skip（2.5） |
 | 一键套件 | 按固定顺序编排上述步骤，产出单一 JSON + Markdown 报告 | `suite/run_suite.py` | 经 `--with-browser` 触发 | `suite-<run-id>.json` / `suite-<run-id>.md` | 编排本身不做断言；模块级故障注入与正式切换裁决仍在各能力脚本 / A6 记录 |
 
 ## 4. 一键套件说明
@@ -355,6 +355,16 @@ python3 scripts/validation/env/teardown_cluster.py --cluster <cluster.json>
   15. 【浏览器用例】`rdb-analysis.spec.js` upload 用例在远端模式因无本机 RDB 样本而静默 skip；修法方向：提供一个仓库内的小样本 RDB（或 `CODIS_RDB_FILE` 指引）并在文档写明。
 - 结论：真实用户场景（本地直连 EIP:端口）**已打通**，FE 与 dashboard API 流程类用例可从本地验证；依赖服务器侧工具的 3 个用例需按 12–15 调整后才能在本地直连模式下给出明确结论。
 
+- **修复记录（11–15）**（本地修复后在 host1 复验；HEAD `75069dca` + 本地工作区改动，未提交）：
+  - 11. `pitr/run_pitr.py`：`pitr-cancel-before` 不再断言"cancel 一定早于 shutdown"——cancel 后只要求终态 `cancelled`、失败步骤为空、master 重新可用（复用 `wait_master_restart_after_cancel`，即 cancel 落到 `shutdown` 之后时由 `pitr_restart_command` 拉起），到达的步骤列表写入 `case.data.steps` 作为数据；`pitr-lock-until-remove` 改为自建 job（create → 立即 cancel → 等终态 → 断言 800 `is locked by pitr job` 且点名该 job → remove → 再 create 成功），不再依赖前一个 case，且对 cancel 落在 `shutdown` 窗口产生的 `cancelled/succeeded/failed` 终态都容忍（该 case 只验锁），随后同样等待 master 可用/副本 resync。
+  - 12/13. `browser/tests/helpers.js` 新增远端判定（`cluster.listen == "0.0.0.0"` 或 `CODIS_REMOTE=1` → `ctx.remote`）与 `CODIS_REDIS_CLI` 覆盖；`pitr.spec.js`（marker-window）、`rdb-analysis.spec.js`（upload、remote-fetch）、`migration.spec.js` 标题加 `@serverOnly`，用例内在远端模式 `test.skip(true, "server-only: needs redis-cli and server ports on the cluster host; run with --grep-invert @serverOnly")`；本地命令恢复为 `npx playwright test`（不再 `--grep-invert migration`，`fe-smoke` 的 migration page 用例回到运行）。
+  - 14. `browser/playwright.config.js` 里 `PLAYWRIGHT_JSON_OUTPUT_NAME` 默认指向 `test-results/results.json`（`--reporter=list,json` 会整体替换 config 的 reporter，CLI 版 json reporter 默认写 stdout），因此远端命令 `npx playwright test --reporter=list,json` 一定落盘。
+  - 15. 新增 `browser/fixtures/sample.rdb`（`bin/codis-server` 在临时目录 `SAVE` 产生，5 个 key、RDB 版本 `REDIS0013`、404 字节；原生 Redis 8.4+ 会写 version 15，dashboard 的 `third_party/rdb` 解析器只到 13，不能用它生成）。`helpers.js` 在 `CODIS_RDB_FILE` 未设且拿不到 master RDB（远端模式或被删了 `dir`/`conf`）时回退到该样本；`scripts/validation/.gitignore` 用 `!browser/fixtures/*.rdb` 放行（仓库根 `.gitignore` 忽略所有 `*.rdb`）。
+  - 本地复验（macOS，`setup_cluster.py --groups 2 --replicas 1 --proxies 2 --fe` 新集群）：`run_pitr.py` 连续 3 次均 **11 passed / 1 skipped（固定 S17）**，exit 2；`npx playwright test --reporter=list,json` **14 passed / 0 skipped**，`test-results/results.json` 生成；teardown 后无残留进程。
+  - host1 复验（`setup_cluster.py --product codis-val-pitr3 --groups 2 --replicas 1 --proxies 1 --no-fe` 新集群）：`run_pitr.py` 连续 3 次均 **11 passed / 1 skipped**（其中 2 次的 `pitr-cancel-before` 实际到达了 `shutdown` 步骤却仍判定通过，正对应问题 11）。中途曾出现（既有竞态，非本次改动引入）：cancel 落在 `shutdown` 时 dashboard 的 `SHUTDOWN` 读超时（5s）导致 job `failed` 且 master 短暂下线，紧接着的下一次 run 会在 precheck 里 `Connection refused`；复验时在每次 run 前等待 4 个 server `PING` 就绪即可稳定 3/3。
+  - 远端浏览器复验（`setup_cluster.py --product codis-val-real2 ... --fe --listen 0.0.0.0 --dashboard-port 18080 --fe-port 8080`，`ss -ltnp` 显示 `*:8080` / `*:18080`）：本地 `npx playwright test --reporter=list,json` → **10 passed / 4 skipped**（skipped 全是 `@serverOnly`，`results.json` 里带原因文案）；pass 的 10 个含 fe-smoke 5 页（含 migration page）、acl 2、qps、pitr 非法 ts、pitr 不存在的 server。证据：`.runtime/codis-val-1128/real2/`（cluster.remote/local.json、playwright.log、results.json、sg_rule_*.json、sg_after_revoke.json）。
+  - 安全组：本次出口 IP 与 6.6 记录时不同（以 `curl https://ipinfo.io/what-is-my-ip` 的当次结果为准，不要复用历史 IP），故新增规则按当次 IP：TCP 8080 与 TCP 18080 ← 当次出口 /32；另外原 TCP/22 规则只放行旧出口 /32，为进入 host1 临时开放 TCP/22 ← 当次出口 /32，用完即撤。全部验证后均已撤销，`ShowSecurityGroup` 复查只剩原 22 规则 + 同组规则 + 出方向规则；所有规则 ID 只记录在本地证据（`.runtime/codis-val-1128/real2/sg_rule_*.json`）。
+
 ### 6.5 下次 Linux 真机记录
 
 （按 6.1 模板追加；至少记录：机器与网络（EIP/私网/安全组）、发行版与内核、CPU / 内存、Go / Node 版本、etcd 来源与 sha256、HEAD、`run_suite.py` 参数与整份步骤表、本地 Playwright 驱动远端 FE 的结果（2.5）、证据路径、与 LOCAL 冒烟的差异、问题清单。规则：真机过程中出现的问题先记录到本节，再统一修复。）
@@ -367,7 +377,7 @@ python3 scripts/validation/env/teardown_cluster.py --cluster <cluster.json>
 4. 每次真机运行后在第 6 节追加一条记录，不要改写历史记录；状态与遗留变化写进新记录。
 5. 修改 `setup_cluster.py` 的 `cluster.json` 字段要同步 `env/teardown_cluster.py` 与 `env/collect_env.py`，否则拆除与采集会读到旧字段。
 6. 改 case id 要谨慎：详细文档与 ENV 记录会引用 case id；改名时同步所有引用。
-7. 浏览器用例**不得在服务器内运行，也不走 SSH 端口转发**：新增 spec 必须保证本地 Playwright 直连 `EIP:端口` 可跑通（只依赖 FE/dashboard 的 HTTP 端口，安全组对本机 `/32` 开放）；若 spec 需要一个 dashboard 可达的一次性实例（如迁移源），必须提供远端地址参数或在远端场景显式排除，并在 2.5 登记。验证集群脚本必须支持 FE/dashboard 监听 `0.0.0.0`，否则真实用户无法访问。
+7. 浏览器用例**不得在服务器内运行，也不走 SSH 端口转发**：新增 spec 必须保证本地 Playwright 直连 `EIP:端口` 可跑通（只依赖 FE/dashboard 的 HTTP 端口，安全组对本机 `/32` 开放）；若 spec 需要一个 dashboard 可达的一次性实例（如迁移源）或依赖集群机上的 `redis-cli` / `127.0.0.1:<server port>`，必须在标题打 `@serverOnly` 标签，并在用例内对远端模式（`cluster.listen == "0.0.0.0"` 或 `CODIS_REMOTE=1`）显式 `test.skip` 写清原因，且在 2.5 登记。验证集群脚本必须支持 FE/dashboard 监听 `0.0.0.0`，否则真实用户无法访问。
 
 ## 8. 与 `doc/redis8_validation_zh.md` 验证 Gate 的关系
 

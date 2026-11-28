@@ -1,6 +1,15 @@
 'use strict';
 
+const path = require('path');
 const { defineConfig, devices } = require('@playwright/test');
+
+// The json reporter resolves PLAYWRIGHT_JSON_OUTPUT_NAME before its own
+// outputFile, and `--reporter=list,json` replaces the reporter list from this
+// config (a CLI json reporter without outputFile prints to stdout). Defaulting
+// the env var here keeps external EIP runs (doc/validation §2.5) writing
+// scripts/validation/browser/test-results/results.json.
+process.env.PLAYWRIGHT_JSON_OUTPUT_NAME = process.env.PLAYWRIGHT_JSON_OUTPUT_NAME ||
+      path.join(__dirname, 'test-results', 'results.json');
 
 module.exports = defineConfig({
   testDir: './tests',
