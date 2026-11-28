@@ -43,6 +43,12 @@ STEP_ORDER = (
 )
 TERMINAL_STATES = ("succeeded", "failed", "cancelled")
 RESYNC_TIMEOUT = 60
+# A cancel that lands after the shutdown step leaves the master down: the
+# dashboard only runs `pitr_restart_command` on the restart step, which the
+# cancelled job never reaches (S17 window). Wait for the configured hook to
+# bring the server back instead of failing on the first PING.
+RESTART_AFTER_CANCEL_TIMEOUT = 120
+RESTART_AFTER_CANCEL_RETRY = 30
 MANIFEST_LINE = re.compile(r"^file\s+(\S+)\s+seq\s+(\d+)\s+type\s+(\S+)(?:\s+\S+.*)?$")
 
 
@@ -328,6 +334,55 @@ def ensure_server_up(repo, server, timeout=40):
     report["restarted"] = restart_server(repo, server, timeout=timeout)
     report["status"] = "up_after_restart" if report["restarted"] else "down"
     return report
+
+
+def wait_master_restart_after_cancel(ctx, case, timeout=RESTART_AFTER_CANCEL_TIMEOUT):
+    """Wait until the master answers PING again after a cancelled job.
+
+    A cancel that lands after ``shutdown`` leaves the server down and the job
+    never reaches ``restart`` (S17 window). The dashboard's own restart hook
+    (``pitr_restart_command`` from cluster.json, rendered by setup_cluster.py)
+    only probes and relaunches the server that stopped answering PING, so the
+    script kicks it while polling instead of killing or starting codis-server
+    itself. Returns a report; ``recovered`` is False after ``timeout``.
+    """
+    command = (ctx.cluster.get("features") or {}).get("pitr_restart_command") or ""
+    started = time.time()
+    deadline = started + timeout
+    hook_runs = 0
+    next_hook = started
+    stderr = ""
+    while time.time() < deadline:
+        if ping(ctx.master) == "PONG":
+            return {
+                "recovered": True,
+                "waited_sec": round(time.time() - started, 2),
+                "restart_hook_runs": hook_runs,
+                "pitr_restart_command": command or None,
+            }
+        if command and time.time() >= next_hook:
+            result = vlib.run(
+                ["sh", "-c", command],
+                cwd=ctx.repo,
+                timeout=30,
+                check=False,
+            )
+            hook_runs += 1
+            stderr = (result["stderr"] or "").strip()[-400:]
+            next_hook = time.time() + RESTART_AFTER_CANCEL_RETRY
+            case.step(
+                "ran the configured pitr_restart_command while the master was down",
+                returncode=result["returncode"],
+                stderr=stderr,
+            )
+        time.sleep(1.0)
+    return {
+        "recovered": False,
+        "waited_sec": round(time.time() - started, 2),
+        "restart_hook_runs": hook_runs,
+        "pitr_restart_command": command or None,
+        "stderr": stderr,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1058,7 +1113,12 @@ def case_lock_until_remove(evidence, ctx, pending):
         if job.get("state") == "succeeded":
             resync = wait_replica_in_sync(ctx.master, ctx.replica)
             case.set(replica_resync=resync)
-        require(ping(ctx.master) == "PONG", "master stopped answering PING")
+        restart = wait_master_restart_after_cancel(ctx, case)
+        case.set(master_restart=restart)
+        require(
+            restart["recovered"],
+            "server not restarted within 120s after cancel (S17 window)",
+        )
         case.set(master_ping="PONG")
         removed = remove_job(case, ctx, ctx.jobs.item_for(job_id))
         case.step("removed the probe job", **removed)

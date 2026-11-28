@@ -68,6 +68,18 @@ class PortAllocator(object):
                 return port
         raise vlib.ValidationError("cannot allocate a free port")
 
+    def take_fixed(self, port, flag):
+        """Reserve an operator-chosen port (``--dashboard-port`` / ``--fe-port``)."""
+        port = int(port)
+        if port in self._used:
+            raise vlib.ValidationError(
+                "{} {} was already allocated to another component".format(flag, port)
+            )
+        if vlib.port_is_open(port):
+            raise vlib.ValidationError("{} {} is already in use".format(flag, port))
+        self._used.add(port)
+        return port
+
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -357,6 +369,23 @@ def build_parser():
     )
     parser.add_argument("--bind", default="127.0.0.1", help="codis-server bind address")
     parser.add_argument(
+        "--listen",
+        default="127.0.0.1",
+        help="dashboard/proxy/fe bind address (default: 127.0.0.1; use 0.0.0.0 to expose them)",
+    )
+    parser.add_argument(
+        "--dashboard-port",
+        type=int,
+        default=0,
+        help="fixed dashboard admin port (0 = pick a free port)",
+    )
+    parser.add_argument(
+        "--fe-port",
+        type=int,
+        default=0,
+        help="fixed codis-fe port (0 = pick a free port)",
+    )
+    parser.add_argument(
         "--port-base",
         type=int,
         default=0,
@@ -434,6 +463,7 @@ def main(argv=None):
             "data_migration": shake_bin.is_file(),
         },
         "xauth": vlib.xauth_for(args.product),
+        "listen": args.listen,
         "bin_dir": str(bin_dir),
         "notes": [],
     }
@@ -598,7 +628,13 @@ def main(argv=None):
         vlib.log("replicas report master_link_status:up")
 
         # 2. dashboard -------------------------------------------------------
-        dashboard_port = ports.take()
+        dashboard_port = (
+            ports.take_fixed(args.dashboard_port, "--dashboard-port")
+            if args.dashboard_port
+            else ports.take()
+        )
+        dashboard_listen = "{}:{}".format(args.listen, dashboard_port)
+        dashboard_addr = vlib.connect_addr(dashboard_listen)
         masters = [
             {
                 "port": group["servers"][0]["port"],
@@ -619,6 +655,7 @@ def main(argv=None):
             coordinator_addr=coordinator["endpoints"],
             product=args.product,
             workdir=workdir,
+            listen=args.listen,
             pitr_enabled=bool(args.aof),
             pitr_restart_command=restart_command,
             rdb_workspace=workdir / "rdb-analysis",
@@ -633,18 +670,20 @@ def main(argv=None):
             dashboard_command.extend(["--etcd-config", etcd_config_file])
         dashboard_log = logs_dir / "dashboard.log"
         dashboard_proc = start("codis-dashboard", dashboard_command, dashboard_log)
+        dashboard_host, _ = vlib.split_addr(dashboard_addr)
         cluster["dashboard"] = {
-            "addr": "127.0.0.1:{}".format(dashboard_port),
-            "host": "127.0.0.1",
+            "addr": dashboard_addr,
+            "listen": dashboard_listen,
+            "host": dashboard_host,
             "port": dashboard_port,
             "conf": str(dashboard_conf),
             "log": str(dashboard_log),
             "pid": dashboard_proc.pid,
             "command": " ".join(str(item) for item in dashboard_command),
         }
-        vlib.wait_tcp("127.0.0.1:{}".format(dashboard_port), timeout=60)
+        vlib.wait_tcp(dashboard_addr, timeout=60)
         wait_dashboard_ready(repo, dashboard_port)
-        vlib.log("dashboard ready on 127.0.0.1:{}".format(dashboard_port))
+        vlib.log("dashboard ready on {} (listen {})".format(dashboard_addr, dashboard_listen))
 
         # 3. groups and slots ------------------------------------------------
         admin = lambda *a, **kw: vlib.admin_cmd(repo, dashboard_port, *a, **kw)  # noqa: E731
@@ -685,26 +724,39 @@ def main(argv=None):
                 admin_port=admin_port,
                 proxy_port=proxy_port,
                 product=args.product,
+                listen=args.listen,
                 acl_enabled=True,
                 etcd_register_online=bool(args.online),
                 cluster_nodes_compat="all" if args.online else "disabled",
                 extra=list(args.proxy_extra),
             )
+            proxy_listen = "{}:{}".format(args.listen, proxy_port)
+            admin_listen = "{}:{}".format(args.listen, admin_port)
+            proxy_addr = vlib.connect_addr(proxy_listen)
+            admin_addr = vlib.connect_addr(admin_listen)
+            proxy_host, _ = vlib.split_addr(proxy_addr)
             proxy_command = [
                 bin_dir / "codis-proxy",
                 "-c",
                 proxy_conf,
                 "--dashboard={}".format(cluster["dashboard"]["addr"]),
+                # A 0.0.0.0 listener otherwise makes the product advertise its
+                # hostname / first interface IP; the dashboard must be able to
+                # reach the admin RPC, so advertise the connectable host.
+                "--host-admin={}".format(admin_addr),
+                "--host-proxy={}".format(proxy_addr),
             ]
             if etcd_config_file:
                 proxy_command.extend(["--etcd-config", etcd_config_file])
             proc = start("codis-proxy-{}".format(index), proxy_command, proxy_log)
             entry = {
                 "index": index,
-                "addr": "127.0.0.1:{}".format(proxy_port),
-                "host": "127.0.0.1",
+                "addr": proxy_addr,
+                "listen": proxy_listen,
+                "host": proxy_host,
                 "port": proxy_port,
-                "admin_addr": "127.0.0.1:{}".format(admin_port),
+                "admin_addr": admin_addr,
+                "admin_listen": admin_listen,
                 "admin_port": admin_port,
                 "conf": str(proxy_conf),
                 "log": str(proxy_log),
@@ -712,7 +764,7 @@ def main(argv=None):
                 "command": " ".join(str(item) for item in proxy_command),
             }
             cluster["proxies"].append(entry)
-            vlib.wait_tcp("127.0.0.1:{}".format(admin_port), timeout=60)
+            vlib.wait_tcp(admin_addr, timeout=60)
             stats = vlib.wait_proxy_online(entry["admin_addr"], timeout=120)
             vlib.log(
                 "proxy {} (admin {}) online, fillslots={}".format(
@@ -722,12 +774,18 @@ def main(argv=None):
 
         # 5. codis-fe --------------------------------------------------------
         if args.fe:
-            fe_port = ports.take()
+            fe_port = (
+                ports.take_fixed(args.fe_port, "--fe-port")
+                if args.fe_port
+                else ports.take()
+            )
+            fe_listen = "{}:{}".format(args.listen, fe_port)
+            fe_addr = vlib.connect_addr(fe_listen)
             assets_dir = bin_dir / "assets"
             if not assets_dir.is_dir():
                 assets_dir = repo / "cmd" / "fe" / "assets"
             fe_log = logs_dir / "fe.log"
-            fe_command = [bin_dir / "codis-fe", "--listen=127.0.0.1:{}".format(fe_port)]
+            fe_command = [bin_dir / "codis-fe", "--listen={}".format(fe_listen)]
             if args.fe_static:
                 fe_list = conf_dir / "fe-dashboard-list.json"
                 fe_list.write_text(
@@ -738,7 +796,7 @@ def main(argv=None):
             elif etcd_config_file:
                 fe_command.extend(["--etcd-config", etcd_config_file, "--assets-dir={}".format(assets_dir)])
             fe_proc = start("codis-fe", fe_command, fe_log)
-            fe_url = "http://127.0.0.1:{}".format(fe_port)
+            fe_url = "http://{}".format(fe_addr)
             vlib.wait_http_ok(fe_url + "/list", timeout=60)
             status, body = vlib.http_json("GET", fe_url + "/list", timeout=10)
             text = body if isinstance(body, str) else json.dumps(body)
@@ -748,8 +806,12 @@ def main(argv=None):
                         args.product, text[:500]
                     )
                 )
+            fe_host, _ = vlib.split_addr(fe_addr)
             cluster["fe"] = {
-                "addr": "127.0.0.1:{}".format(fe_port),
+                "addr": fe_addr,
+                "listen": fe_listen,
+                "host": fe_host,
+                "port": fe_port,
                 "url": fe_url,
                 "log": str(fe_log),
                 "pid": fe_proc.pid,
@@ -764,7 +826,10 @@ def main(argv=None):
             "conf/pitr-restart.sh probes every master port and restarts the one "
             "that stopped answering PING"
         )
-        cluster["notes"].append("dashboard/proxy/fe admin listeners bind 127.0.0.1 only")
+        cluster["notes"].append(
+            "dashboard/proxy/fe listeners bind {}; cluster.json keeps 127.0.0.1 "
+            "connect addresses and records each listener in listen".format(args.listen)
+        )
         cluster["notes"].append(
             "coordinator is etcd 3.7 ({} mode); proxies register online records under {}/{}/online-proxies/".format(
                 coordinator["mode"], vlib.ETCD_PRODUCT_PREFIX, args.product

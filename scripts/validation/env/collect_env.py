@@ -288,6 +288,7 @@ def collect_runtime_config(repo, bin_dir, cluster_path):
         "status": cluster.get("status"),
         "workdir": cluster.get("workdir"),
         "features": cluster.get("features"),
+        "listen": cluster.get("listen"),
         "dashboard_addr": dashboard.get("addr"),
         "proxy_addrs": [proxy.get("addr") for proxy in cluster.get("proxies") or []],
         "fe_url": (cluster.get("fe") or {}).get("url"),

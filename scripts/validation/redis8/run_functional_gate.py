@@ -3,7 +3,9 @@
 
 Cases: build-all, gotest, tcl-codis and e2e-local. Every case is recorded in one
 Evidence JSON file; the exit code follows the evidence status (0 passed, 1
-failed, 2 blocked/skipped).
+failed, 2 blocked), except that a case skipped through ``--skip-build`` or a
+group left out by ``--only`` does not downgrade a run without failures or
+blockers.
 """
 
 import argparse
@@ -167,6 +169,25 @@ def run_e2e(evidence, repo, workdir, keep_temp, etcd_bin=None):
                 case.step("e2e evidence is not valid JSON", error=str(err))
 
 
+def final_exit_code(evidence):
+    """Exit code of the gate, ignoring skips caused by an operator flag.
+
+    ``--skip-build`` and the groups left out by ``--only`` are explicit
+    operator choices (the suite always passes ``--skip-build`` because the
+    build step already ran ``make build-all``), so a green run must not report
+    exit 2 the way vlib's default "any skipped case -> 2" rule would. Failed
+    or blocked cases keep their usual non-zero exit code.
+    """
+    states = [case.status for case in evidence.cases]
+    if any(state == "failed" for state in states) or any(state == "blocked" for state in states):
+        return evidence.exit_code()
+    skipped = [case.id for case in evidence.cases if case.status == "skipped"]
+    if skipped:
+        evidence.status = "passed"
+        evidence.note("skipped by operator: {}".format(", ".join(skipped)))
+    return 0
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
     repo = vlib.find_repo(args.repo)
@@ -251,7 +272,7 @@ def main(argv=None):
         if "e2e" in selected:
             run_e2e(evidence, repo, workdir, args.keep_temp, args.etcd_bin)
 
-        return evidence.exit_code()
+        return final_exit_code(evidence)
 
     return vlib.main_guard(evidence, run_all, output)
 

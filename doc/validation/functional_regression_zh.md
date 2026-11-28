@@ -11,6 +11,7 @@
 - **真机 = Linux**（Ubuntu 22.04、Rocky 等），最好与发布目标同发行版、同架构。**macOS 只算"脚本流程冒烟"**：编排、参数、证据格式、浏览器用例可以验证，但不能作为真机结论。按 [进度索引的口径](README.md#口径)，macOS 结果不计入真机验证。
 - **当前状态**：全部能力目前只有 macOS 脚本冒烟（etcd 3.7 新线，2026-11-28）。Linux 真机脚本运行记录待用户下次提供机器后追加到第 6 节。
 - **本手册长期维护**：每完成一次迭代验证，就在第 6 节追加一条记录；新增功能必须同步第 3 节总表与 [scripts/validation/README.md](../../scripts/validation/README.md) 的总表。
+- **浏览器验证从本地发起、直连真实地址**：Linux 真机上的 FE 用本地（开发机）的 Playwright 驱动，直接访问 `http://<EIP>:<fe_port>`，**不使用 SSH 端口转发**，安全组对本机出口 IP 的 `/32` 开放 FE 与 dashboard 的真实端口，模拟真实用户从外部访问；**服务器内不安装、不运行 Playwright/chromium**（见 2.5）。本地验证同样优先用 Playwright，不做手工点页。
 
 ## 2. 验证流程
 
@@ -21,7 +22,8 @@
 | etcd | 3.7.x | 按 `--etcd-bin` / 环境变量 `ETCD_BIN` / `PATH` / `<repo>/.runtime/tools/etcd-v3.7.x-linux-<arch>/etcd` 的顺序发现（`vlib.find_etcd_binary`，`setup_cluster.py` 自动发现）；也可用 `--etcd-endpoints` / `--etcd-config` 接已有 etcd |
 | Go 工具链 + gcc/make | 能跑 `make build-all`（含 codis-server） | Linux 构建依赖（jemalloc autogen 需要 `autoconf`/`automake`/`libtool`/`gawk`）见 [build_and_release_zh.md](../build_and_release_zh.md) |
 | `tclsh` | Redis Tcl gate（`extern/redis-8.6.3/runtest`） | `redis8/run_functional_gate.py` 的 `tcl-codis` case |
-| node + Playwright chromium | `scripts/validation/browser` 下 `npm install` + `npx playwright install chromium`，只需一次 | 浏览器用例 |
+| node + Playwright chromium | **只装在本地开发机**：`scripts/validation/browser` 下 `npm install` + `npx playwright install chromium`，只需一次 | 浏览器用例从本地发起、直连 EIP（2.5）；服务器不需要 node/playwright |
+| 安全组规则（仅远端真机） | 对本机出口 IP `/32` 开放 FE 端口与 dashboard 端口 | 本地 Playwright 直连真实地址（2.5）；验证结束撤销 |
 | `govulncheck` | 在 `PATH` 中 | 安全审计步骤；本机实测安装在 `~/go/bin`，需要 `PATH=$HOME/go/bin:$PATH` |
 | python3 | ≥ 3.10 | 脚本纯标准库，不引入 pytest 等依赖 |
 
@@ -38,7 +40,7 @@ PATH=$HOME/go/bin:$PATH python3 scripts/validation/suite/run_suite.py
 | 开关 | 作用 |
 | --- | --- |
 | `--fast` | 复用已有 `bin/`：build 步骤加 `--skip-build --skip-platform`，gate 只跑 `--only e2e` |
-| `--with-browser` | 跑 Playwright 全部 spec |
+| `--with-browser` | 在**本机**跑 Playwright 全部 spec（仅适用于集群与 Playwright 同机的情况）；远端 Linux 真机不要开，改走 2.5 |
 | `--with-benchmark` | 跑 `perf/run_benchmark.py` |
 | `--with-gotest` | build 步骤额外跑 `make gotest`（默认套件已经由 `redis8-gate` 跑过一次 gotest，只有 `--fast` 才需要它） |
 | `--skip <step>` / `--only <step>` | 按步骤裁剪（可重复） |
@@ -77,6 +79,18 @@ python3 scripts/validation/env/teardown_cluster.py --cluster <cluster.json>
 - 套件汇总：**skipped 不降级**，任一 failed → 套件 failed（退出 1），blocked → 退出 2，否则 0。
 - 已知固定 skip：`pitr-cancel-in-truncate`（S17 取消语义未定稿，`run_pitr.py` 自带 skip）。因此 `pitr` 步骤在套件里显示 `skipped`，但 11 个 case passed。看到 `skipped` 先查 notes 里的原因，不要当成回归失败。
 
+### 2.5 浏览器验证：本地 Playwright 直连远端真实地址
+
+浏览器验证一律从本地开发机发起，像真实用户一样直连 `EIP:端口`；服务器只运行 codis-fe / dashboard，不装 node/playwright，也不做端口转发。步骤：
+
+1. 服务器上的集群用 `setup_cluster.py --fe`（或套件 `--keep-cluster`）拉起并保留，拿到 `cluster.json`；FE 与 dashboard 必须监听 `0.0.0.0`（或私网 IP），而不是只监听 `127.0.0.1`。
+2. 安全组对本机出口 IP 的 `/32` 开放 FE 端口与 dashboard 端口（TCP，入方向）。扩大访问范围前回显命令、记录规则 ID；验证结束按 ID 撤销。先 `curl -s https://ipinfo.io/what-is-my-ip` 取当前出口 IP（会变，不要复用历史 IP）。
+3. 本地复制一份 `cluster.json`，把 `fe.addr`、`dashboard.addr`（及 `port`）改成 `EIP:端口`（浏览器用例会直接调用 dashboard API，所以 dashboard 端口也要开放），其余字段原样保留。
+4. 本地运行：`cd scripts/validation/browser && CODIS_CLUSTER=<本地改写后的 cluster.json> npx playwright test --grep-invert migration`。
+5. 跑完在服务器 `teardown_cluster.py --cluster <cluster.json>`，然后撤销本次新增的安全组规则。
+
+限制（真机记录时按"问题清单"登记，不现场修）：`migration.spec.js` 会在 Playwright 所在机起一次性 codis-server 作为迁移源，远端 dashboard 无法访问本地源，**远端场景必须排除**（`--grep-invert migration`）；其它 spec 只依赖 FE/dashboard HTTP，直连即可。本地（macOS）验证的集群与 Playwright 同机，可用套件 `--with-browser`。
+
 ## 3. 验证模块 ↔ 脚本总表
 
 脚本路径相对 `scripts/validation/`；"默认证据"是脚本默认写入的证据文件（相对 `.runtime/realmachine/`；套件内统一改为 `<step>-<suite-run-id>.json`）。
@@ -85,7 +99,7 @@ python3 scripts/validation/env/teardown_cluster.py --cluster <cluster.json>
 | --- | --- | --- | --- | --- | --- |
 | 环境与集群生命周期 | 8 类环境字段采集（etcd 版本 / 健康 / 命名空间 / 拓扑锁探测）；本地单成员 etcd 或外部 etcd 拉起集群、proxy 在线注册 + CLUSTER NODES compat=all、`sync-action` + `resync-group` 收尾；按 pid/pidfile 停进程（etcd 本地模式一并停）并写 cleanup.json | `env/collect_env.py`、`env/setup_cluster.py`、`env/teardown_cluster.py` | — | `env-<run-id>.json`、`<run-id>/cluster.json`、`<run-id>/cleanup.json` | 多机部署布局；etcd 三成员运维（TLS / 鉴权轮换 / 备份） |
 | 构建与 CLI 契约 | `make build-all`、各二进制 `--version`、`--default-config` 与 `config/*.toml` 逐行一致、`--help` 无旧 coordinator 选项 token、`--filesystem` / `--zookeeper` 被拒、host 平台 no-redis 产物清单、可选 `make gotest` | `build/run_build_contract.py` | — | `build-contract-<run-id>.json`（套件内 `build-<suite-run-id>.json`） | 运行时行为、性能、交叉 C 工具链构建 |
-| Redis 8 功能 gate | `make build-all`（可 `--skip-build`）、`make gotest`、Redis 8 Codis Tcl 四组套件、e2e（semi-async + sync） | `redis8/run_functional_gate.py` | — | `redis8-gate-<run-id>.json` | 性能 gate；Linux fork/RDB、复制、部署包装 |
+| Redis 8 功能 gate | `make build-all`（可 `--skip-build`）、`make gotest`、Redis 8 Codis Tcl 五组套件（codis / codis_migration / codis_slotsrestore / codis_async_migration / codis_rdb_export）、e2e（semi-async + sync） | `redis8/run_functional_gate.py` | — | `redis8-gate-<run-id>.json` | 性能 gate；Linux fork/RDB、复制、部署包装 |
 | 安全依赖审计 | `govulncheck`、`go build`、`go test`、`npm audit`、Redis 3 移除断言、codis-server 版本 | `security/run_dependency_audit.py` | — | `security-audit-<run-id>.json` | 供应链以外的运行安全；AngularJS 1.8.3 high 为已知残留 |
 | 集群基础功能 | 8 case：precheck（dashboard 应答、各组 synced、1024 slot 已分配、proxy 在线）、拓扑视图、hash tag / 多库路由与 key 落点（master + replica）、单 slot 迁移、32 slot 范围迁移 + 持续负载零错误、rebalance、proxy 在线注册 + CLUSTER NODES all、proxy 删除 / 重上线（`--dashboard` 重启自动上线） | `cluster/run_cluster_functions.py` | — | `run_cluster_functions-<run-id>.json` | coordinator 故障注入（属 A6）；ACL / QPS / PITR / RDB / 迁移（各有脚本） |
 | proxy 能力 | 7 case：CLUSTER NODES all / self / disabled、CLUSTER 其它子命令拒绝、CLIENT LIST、Stream 单 key / 同 tag 多 key / 跨 tag CROSSSLOT 与 BLOCK 拒绝、热 key 缓存 + 跨 proxy 广播失效、AUTH 防暴破锁定 / 解锁 | `proxy/run_proxy_functions.py` | — | `run_proxy_functions-<run-id>.json` | ACL、QPS 限流、slot 路由（各自脚本） |
@@ -96,7 +110,7 @@ python3 scripts/validation/env/teardown_cluster.py --cluster <cluster.json>
 | 数据迁移控制台 | 8 case：precheck 与 `validation-*` 残留清理、参数拒绝、standalone → codis（scan / rdb / sync）、codis → standalone scan、cluster-mode → codis scan、任务生命周期（stop / remove / log / 并发上限 2） | `migration/run_migration.py` | `browser/tests/migration.spec.js`（列表反映任务终态） | `run_migration-<run-id>.json` | FE 表单交互（浏览器用例只验证列表反映任务）；大数据量、增量同步失败恢复 |
 | codis-ha | 4 case：precheck（各组 synced、有副本）、进程启动并发现 dashboard、SIGKILL master 后副本提升、停 ha 后恢复拓扑为副本 | `ha/run_ha.py` | — | `run_ha-<run-id>.json` | 多副本选择策略；dashboard 的 proxy/server 修复路径；coordinator 故障注入 |
 | 性能基线 | 4 case：precheck、直连 master、经 proxy、汇总（吞吐与 p99 比值），**只记录不判阈值** | `perf/run_benchmark.py` | — | `run_benchmark-<run-id>.json`（另有 `run_benchmark-<run-id>/` 日志目录） | 阈值判定与正式 Linux 基线；长稳 / 容量 |
-| FE 浏览器 | 6 个 spec 共 14 用例：`fe-smoke.spec.js`（5 页：overview / security / analysis / recovery / migration 加载无 console error 或 HTTP ≥ 400） + acl 2 + qps 1 + pitr 3 + rdb 2 + migration 1 | `browser/tests/*.spec.js`（`helpers.js` 解析 `CODIS_CLUSTER`） | 同左，共 14 用例 | `browser-<run-id>.json`（套件内） | 需要真实集群与 FE；会真实改 ACL / 限流 / 建任务，只能对一次性验证集群跑 |
+| FE 浏览器 | 6 个 spec 共 14 用例：`fe-smoke.spec.js`（5 页：overview / security / analysis / recovery / migration 加载无 console error 或 HTTP ≥ 400） + acl 2 + qps 1 + pitr 3 + rdb 2 + migration 1。**一律从本地用 Playwright 发起、直连 EIP:端口**（见 2.5），服务器内不运行 | `browser/tests/*.spec.js`（`helpers.js` 解析 `CODIS_CLUSTER`） | 同左，共 14 用例 | `browser-<run-id>.json`（套件内）或本地 Playwright 报告 | 需要真实集群与 FE；会真实改 ACL / 限流 / 建任务，只能对一次性验证集群跑；远端场景排除 `migration.spec.js`（2.5） |
 | 一键套件 | 按固定顺序编排上述步骤，产出单一 JSON + Markdown 报告 | `suite/run_suite.py` | 经 `--with-browser` 触发 | `suite-<run-id>.json` / `suite-<run-id>.md` | 编排本身不做断言；模块级故障注入与正式切换裁决仍在各能力脚本 / A6 记录 |
 
 ## 4. 一键套件说明
@@ -123,7 +137,7 @@ python3 scripts/validation/env/teardown_cluster.py --cluster <cluster.json>
 
 - `build` 先跑，`redis8-gate` 复用它的产物（套件给 gate 传 `--skip-build`）；`security` 不依赖集群，放在 setup 之前。
 - 场景步骤按"改拓扑的在前、改配置的居中、破坏性的最后"排：`cluster` 会做 slot 迁移 / rebalance，`proxy` 会改 TOML 重启 proxy，`acl` / `qps` / `pitr` / `rdb` 各自在 `finally` 复位状态，`migration` 会起临时 Redis。
-- `browser` 在 `ha` 之前：Playwright 用例会在一次性集群里真实种数据再删掉。
+- `browser` 在 `ha` 之前：Playwright 用例会在一次性集群里真实种数据再删掉。该步骤只在集群与 Playwright 同机时开启；远端 Linux 真机的浏览器验证按 2.5 从本地直连真实地址单独发起，套件里用 `--skip browser`。
 - `ha` 最后，因为它会 SIGKILL 一个 Group Master 并恢复拓扑。
 - 迁移 / rebalance 会把接收组标 `out_of_sync`，只有显式 resync 才清除；`run_ha.py` 的 precheck 要求各组 synced。所以套件在 `ha` 前按需执行一次 `codis-admin --resync-group --all`（仅当检测到 `out_of_sync` 时），并记录到 `pre_steps` 与 notes。
 
@@ -222,7 +236,7 @@ python3 scripts/validation/env/teardown_cluster.py --cluster <cluster.json>
 
 | 能力 | 结果 |
 | --- | --- |
-| Redis 8 内核接入（codis 模式、slot、同步 / 异步迁移、slotsrestore） | 已通过（功能）：`make gotest`、4 组 Tcl、e2e semi-async / sync、跨版本 3→8 成功 / 8→3 可观测失败（源 key 保留）、fork/RDB、复制断连恢复 PASS |
+| Redis 8 内核接入（codis 模式、slot、同步 / 异步迁移、slotsrestore） | 已通过（功能）：`make gotest`、5 组 Tcl、e2e semi-async / sync、跨版本 3→8 成功 / 8→3 可观测失败（源 key 保留）、fork/RDB、复制断连恢复 PASS |
 | RDB HTTP 导出 + 限速 | 已通过：Tcl `codis_rdb_export` 13 项 PASS；dashboard remote fetch PASS |
 | RDB Analysis | 已通过：RDB v13 解析修复后 PASS |
 | Codis ACL | 已通过：多账号、db 绑定、管理命令拒绝、revision 切换、`--acl-sync`；Playwright 新增 / 删除用户 |
@@ -277,9 +291,58 @@ python3 scripts/validation/env/teardown_cluster.py --cluster <cluster.json>
 - 实测差异 / 遗留：`redis8-gate` 的 `build-all` 因套件传 `--skip-build` 而 skipped（预期）；`pitr` 因 S17 固定 skip 而整步显示 skipped；browser / benchmark 未开启；macOS 不走 Linux 的 cgo/jemalloc 构建，也没有 Linux 的 fork/RDB 与复制行为。
 - 结论：脚本流程全部跑通，**Linux 真机结论待记录**。
 
+### 6.5 LINUX-2026-11-28-host1（阶段一：Linux 单机套件，浏览器待本地直连）
+
+- 环境：华为云 cn-east-3 / AZ cn-east-3a，3 台按需 ECS `s7.xlarge.2`（4C/8G，Ubuntu 22.04.5，kernel 5.15.0-186，x86_64），EIP 按流量 300 Mbit/s 独享、随实例释放；本次只用 host1（`<host1-eip>`，私网 <host1-private-ip>），host2/host3 留给多机阶段。Go 1.27.4、gcc 11.4、tcl 8.6、python 3.10.12、govulncheck v1.10.0、etcd 3.7.4（OBS 包 `etcd-v3.7.4-linux-amd64.tar.gz`，sha256 `a0d47d07…` 与 GitHub 官方 v3.7.4 资产一致）。系统源 / Go proxy / npm 均为阿里云镜像（npm 为 `registry.npmmirror.com`）。
+- 执行时 HEAD：`347748e0`（`git bundle` 上云，`rev-parse` 一致；`make build-all` 后工作树变脏，见问题 6）。
+- 命令：`make build-all`（107s，jemalloc 启用，`codis-server v=8.6.3 sha=347748e0:0`）→ `PATH=$HOME/go/bin:$PATH python3 scripts/validation/suite/run_suite.py --skip browser --with-benchmark`，退出码 1，总耗时 231.5s（build 69.6s / gate 42.6s / benchmark 0.7s）。
+- 结果（passed=92 failed=2 blocked=0 skipped=3）：
+
+| 步骤 | 结果 | passed/failed/blocked/skipped | 耗时(s) |
+| --- | --- | --- | --- |
+| env-host | passed | 0/0/0/0 | 0.3 |
+| build | passed | 7/0/0/1 | 69.6 |
+| redis8-gate | skipped（3 个真实 case 全部 passed，见问题 1） | 3/0/0/1 | 42.6 |
+| security | **failed**（npm-audit，见问题 2/4） | 5/1/0/0 | 33.1 |
+| setup / env-cluster | passed | — | 15.0 |
+| cluster | passed | 8/0/0/0 | 9.5 |
+| proxy | passed | 7/0/0/0 | 6.0 |
+| acl | passed | 18/0/0/0 | 7.0 |
+| qps | passed | 11/0/0/0 | 2.8 |
+| pitr | **failed**（pitr-lock-until-remove，见问题 3；1 固定 skip） | 10/1/0/1 | 13.3 |
+| rdb | passed | 7/0/0/0 | 1.0 |
+| migration | passed | 8/0/0/0 | 17.5 |
+| browser | skipped（按规则从本地直连发起，阶段二） | — | — |
+| benchmark | passed | 4/0/0/0 | 0.7 |
+| ha | passed | 4/0/0/0 | 12.2 |
+| teardown | passed | 0/0/0/0 | 0.9 |
+
+- benchmark（loopback，`-n 100000 -c 50 -P 16`，只记录）：GET direct 1,428,571 rps / p99 1.079 ms，proxy 699,301 rps / p99 2.383 ms（比 0.490）；SET direct 552,486 rps / p99 2.079 ms，proxy 421,941 rps / p99 3.463 ms（比 0.764）。
+- 证据路径（本地，不入库）：`.runtime/codis-val-1128/host1/`（`linux-20261128-host1-suite.{json,md,log}`、16 个步骤证据、`linux-20261128-host1-issues/`、`build-all.log`、`build-dirty-tree.txt`、`facts/`）。
+- **问题清单（阶段一只记录，统一修复后在此追加修复记录）**：
+  1. 【脚本】`redis8/run_functional_gate.py --skip-build` 时 `build-all` 为 skipped → exit 2 → 套件把整步标成 skipped，3 个真实 case 全 passed 却读作"跳过"。应与 `build/run_build_contract.py` 一致：操作者主动跳过不降级。
+  2. 【脚本】`security/run_dependency_audit.py` 的 npm-audit 失败摘取只取 registry JSON 的 `summary/detail`，为空时显示 `<unknown>`，丢掉 npm stderr。
+  3. 【脚本/产品语义】`pitr/run_pitr.py` 的 `pitr-lock-until-remove`：cancel 终态 `cancelled` 后 server 处于 shutdown、尚未被重启（`restart_kicked=null`）时立即断言 PING，2/2 失败；cleanup 阶段才拉起。属 S17（cancel 窗口语义未定稿）同一竞态，断言应等待重启或按 S17 处理，不能静默失败。
+  4. 【环境】`registry.npmmirror.com` 未实现 audit 端点（`-/npm/v1/security/audits/quick` → 404 NOT_IMPLEMENTED），security 的 `npm-audit` 必然失败。audit 应显式走官方 registry，不可达时 blocked 而非 failed。
+  5. 【环境】服务器残留 `scripts/validation/browser/node_modules` 与被中断的 `playwright install chromium` 进程（来自被中断的上一个子代理），违反"服务器不装 node/playwright"；已 kill 进程，node_modules 待清理。
+  6. 【仓库卫生】`make build-all` 原地 configure in-tree jemalloc，污染工作树：15 个 `M third_party/jemalloc-go/jemalloc-5.2.1/**`（`configure~`、`jemalloc_internal_defs.h`、`private_namespace*.h` 等）+ `D third_party/jemalloc-go/je_zone_darwin.c`。构建产物未被 .gitignore 覆盖；darwin 专用源被构建脚本删除需查明。
+  7. 【环境】安全组只放本机 /32 的 22 端口，FE/dashboard 端口未开放（阶段二按 2.5 开放并记录规则 ID）。
+  8. 【脚本】`env/setup_cluster.py` 把 dashboard `admin_addr`、FE `--listen`、proxy `proxy_addr`/`admin_addr` 全部写成 `127.0.0.1`（产品默认配置是 `0.0.0.0:18080` / `0.0.0.0:19000`），`ss -ltnp` 无任何 0.0.0.0 监听，本地直连 `EIP:端口` 5s 超时——与 §7 规则 7 冲突，是阶段二的阻塞项。
+  9. 【文档】`redis8_validation_zh.md` 只写"gate 的 build-all case 记 skipped"，未写整步会降级为 skipped（随问题 1 修复后更正）。
+  10. 【真实用户访问】在当前产物下本地无法像真实用户访问 `EIP:端口`（问题 7 + 8 叠加）；不得用端口转发（规则），只能先修 8。
+- 结论：Linux 单机功能面基本通过（cluster/proxy/ACL/QPS/RDB/迁移/HA/构建契约全绿），2 个失败均为脚本/环境问题而非产品回归（问题 2–4）；浏览器验证待阶段二。
+- **修复记录（2026-11-28，统一修复后本地 macOS 验证，Linux 复验见下一条记录）**：
+  - 问题 1：`redis8/run_functional_gate.py` 操作者主动跳过（`--skip-build`、`--only` 未选组）不再降级退出码，顶层 status=passed 并写 note。
+  - 问题 2/4：`security/run_dependency_audit.py` 的 npm audit 显式走官方 registry；错误信息包含 npm stderr 与 JSON code/message；官方源不可达或镜像未实现 audit 端点 → blocked（不再是 failed / `<unknown>`）。
+  - 问题 3：`pitr/run_pitr.py` 的 `pitr-lock-until-remove` 在 cancel 终态后等待 master 被 `pitr_restart_command` 拉起（≤120s）再断言；超时才 fail 并标明 S17 窗口。
+  - 问题 5：host1 残留 node_modules 与 playwright 进程已清理。
+  - 问题 6：根因是 Linux 专有的 `jemalloc-config` 目标原地 configure 覆盖 15 个已跟踪生成物，且 `third_party/jemalloc-go/help.mk` 的 `unlink` 顺带删除已跟踪的 `je_zone_darwin.c`（Linux 上该文件必须不存在，否则 `zone.c` 直接 `#error`）。修法：`help.mk` 按 `C_SRCS` 条件化删除，`Makefile` 新增 `jemalloc-source-restore` 在 cgo 编译完成后 `git checkout --` 还原这三个路径（`build-all`、`build-platform-artifact`、`build-no-redis-platform` 均挂载）；host1 复验构建后除待提交改动外零污染，`codis-server --version` 仍为 `malloc=jemalloc-5.3.0`，`go tool nm` 见 34 个 `je_malloc` 符号。
+  - 问题 8：`env/setup_cluster.py` 新增 `--listen`（默认 `127.0.0.1`）、`--dashboard-port`、`--fe-port`；dashboard/FE/proxy 的监听地址随之配置，cluster.json 记录 `listen`；`vlib.connect_addr` 在连接侧把 `0.0.0.0` 解析为 `127.0.0.1`；`--listen 0.0.0.0 --dashboard-port 38080 --fe-port 38090` 本地验证 `*:38080/*:38090` 监听、FE 200；默认参数行为不变（browser 14 用例通过）。
+  - 问题 7/9/10：7 与 10 在阶段二按 2.5 开放安全组后验证；9 随问题 1 修复更正文档。
+
 ### 6.5 下次 Linux 真机记录
 
-（等用户提供机器后，按 6.1 模板追加；至少记录：发行版与内核、CPU / 内存、Go 版本、etcd 部署形态与版本、HEAD、`run_suite.py` 参数与整份步骤表、证据路径、与 LOCAL 冒烟的差异。）
+（按 6.1 模板追加；至少记录：机器与网络（EIP/私网/安全组）、发行版与内核、CPU / 内存、Go / Node 版本、etcd 来源与 sha256、HEAD、`run_suite.py` 参数与整份步骤表、本地 Playwright 驱动远端 FE 的结果（2.5）、证据路径、与 LOCAL 冒烟的差异、问题清单。规则：真机过程中出现的问题先记录到本节，再统一修复。）
 
 ## 7. 维护规则
 
@@ -289,6 +352,7 @@ python3 scripts/validation/env/teardown_cluster.py --cluster <cluster.json>
 4. 每次真机运行后在第 6 节追加一条记录，不要改写历史记录；状态与遗留变化写进新记录。
 5. 修改 `setup_cluster.py` 的 `cluster.json` 字段要同步 `env/teardown_cluster.py` 与 `env/collect_env.py`，否则拆除与采集会读到旧字段。
 6. 改 case id 要谨慎：详细文档与 ENV 记录会引用 case id；改名时同步所有引用。
+7. 浏览器用例**不得在服务器内运行，也不走 SSH 端口转发**：新增 spec 必须保证本地 Playwright 直连 `EIP:端口` 可跑通（只依赖 FE/dashboard 的 HTTP 端口，安全组对本机 `/32` 开放）；若 spec 需要一个 dashboard 可达的一次性实例（如迁移源），必须提供远端地址参数或在远端场景显式排除，并在 2.5 登记。验证集群脚本必须支持 FE/dashboard 监听 `0.0.0.0`，否则真实用户无法访问。
 
 ## 8. 与 `doc/redis8_validation_zh.md` 验证 Gate 的关系
 

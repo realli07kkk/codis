@@ -32,7 +32,7 @@ TARGET_REDIS_MAKE_ARGS := $($(TARGET_REDIS_MAKE_ARGS_VAR))
 GO_BUILD_ENV = GOOS=$(TARGET_OS) GOARCH=$(TARGET_ARCH) CGO_ENABLED=$(TARGET_CGO_ENABLED) $(if $(TARGET_CC),CC="$(TARGET_CC)")
 REDIS_BUILD_ENV = $(if $(TARGET_CC),CC="$(TARGET_CC)") $(if $(TARGET_CXX),CXX="$(TARGET_CXX)") $(TARGET_REDIS_MAKE_ARGS)
 
-.PHONY: build-all host-build-all build-host codis-deps jemalloc-config validate-target-platform check-target-platforms check-target-platform default-configs build-platforms release-platforms build-platform build-platform-artifact build-no-redis-platform codis-dashboard codis-proxy codis-admin codis-ha codis-fe codis-shake codis-server codis-server-redis8 clean-gotest clean distclean gotest gobench lint demo
+.PHONY: build-all host-build-all build-host codis-deps jemalloc-config jemalloc-source-restore validate-target-platform check-target-platforms check-target-platform default-configs build-platforms release-platforms build-platform build-platform-artifact build-no-redis-platform codis-dashboard codis-proxy codis-admin codis-ha codis-fe codis-shake codis-server codis-server-redis8 clean-gotest clean distclean gotest gobench lint demo
 
 build-all: host-build-all
 
@@ -57,6 +57,23 @@ codis-deps:
 
 jemalloc-config:
 	@$(MAKE) --no-print-directory -C third_party/jemalloc-go -f config.mk config
+
+# jemalloc is configured in-tree because cgo resolves <jemalloc/jemalloc.h>
+# through the tracked `jemalloc` symlink (jemalloc.go: `-I.`). The tracked
+# headers under jemalloc-5.2.1/include are macOS-generated, so the Linux config
+# step rewrites them and, on non-Darwin hosts, drops the tracked
+# je_zone_darwin.c link (see third_party/jemalloc-go/help.mk). Put the tracked
+# files back once the cgo_jemalloc builds are done so `git status` stays clean;
+# the next build regenerates them from scratch anyway.
+JEMALLOC_GENERATED_TRACKED := \
+	third_party/jemalloc-go/jemalloc-5.2.1/include \
+	third_party/jemalloc-go/jemalloc-5.2.1/configure~ \
+	third_party/jemalloc-go/je_zone_darwin.c
+
+jemalloc-source-restore:
+	@if git rev-parse --git-dir >/dev/null 2>&1; then \
+		git checkout -- $(JEMALLOC_GENERATED_TRACKED); \
+	fi
 
 validate-target-platform:
 	@if [ -z "$(TARGET_OS)" ] || [ -z "$(TARGET_ARCH)" ]; then \
@@ -159,6 +176,7 @@ build-platform-artifact: codis-deps
 			exit 2; \
 		}; \
 	done
+	@$(MAKE) --no-print-directory jemalloc-source-restore
 
 build-no-redis-platform: codis-deps
 	@$(MAKE) --no-print-directory check-target-platform TARGET_OS=$(TARGET_OS) TARGET_ARCH=$(TARGET_ARCH)
@@ -178,6 +196,7 @@ build-no-redis-platform: codis-deps
 		fi
 	@rm -rf $(NO_REDIS_DIR)/assets; cp -rf cmd/fe/assets $(NO_REDIS_DIR)/
 	@cp -f config/dashboard.toml config/proxy.toml config/redis.conf config/sentinel.conf $(NO_REDIS_DIR)/
+	@$(MAKE) --no-print-directory jemalloc-source-restore
 
 codis-dashboard: codis-deps
 	go build $(VERSION_LDFLAGS) -o bin/codis-dashboard ./cmd/dashboard
@@ -186,6 +205,7 @@ codis-dashboard: codis-deps
 codis-proxy: codis-deps $(JEMALLOC_CONFIG_DEP)
 	go build -tags "cgo_jemalloc" $(VERSION_LDFLAGS) -o bin/codis-proxy ./cmd/proxy
 	@./bin/codis-proxy --default-config > config/proxy.toml
+	@$(MAKE) --no-print-directory jemalloc-source-restore
 
 codis-admin: codis-deps
 	go build $(VERSION_LDFLAGS) -o bin/codis-admin ./cmd/admin

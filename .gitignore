@@ -20,3 +20,10 @@ makefile
 redis-6.2.22/
 
 .runtime/
+
+# `make jemalloc-config` runs autotools in-tree on Linux. The vendored
+# jemalloc-5.2.1/.gitignore already covers configure, Makefile, config.*, lib/
+# and the generated headers; the generated headers are tracked here at
+# macOS-generated content, so they cannot be ignored and are restored by
+# `make jemalloc-source-restore` after the build instead.
+/third_party/jemalloc-go/jemalloc-5.2.1/configure~

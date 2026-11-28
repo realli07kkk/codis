@@ -3,7 +3,9 @@
 
 Cases: govulncheck, go-build, go-test, npm-audit, redis3-removed,
 server-version. Result is one Evidence JSON document; exit code follows the
-evidence status (0 passed, 1 failed, 2 blocked/skipped).
+evidence status (0 passed, 1 failed, 2 blocked/skipped). ``npm audit`` always
+queries the official registry explicitly and reports an unreachable registry or
+a mirror without the audit endpoint as ``blocked``, not ``failed``.
 """
 
 import argparse
@@ -29,6 +31,8 @@ GOVULNCHECK_HINT = (
     "go install golang.org/x/vuln/cmd/govulncheck@latest"
 )
 
+NPM_REGISTRY = "https://registry.npmjs.org"
+
 NETWORK_ERROR_CODES = (
     "ENOTFOUND",
     "EAI_AGAIN",
@@ -38,6 +42,45 @@ NETWORK_ERROR_CODES = (
     "ENETUNREACH",
     "ERR_SOCKET_TIMEOUT",
 )
+
+
+def _npm_text(value):
+    return "" if value is None else str(value).strip()
+
+
+def _npm_error_kind(code, message, stderr):
+    """Classify an npm audit error: ``network``, ``not_implemented`` or ``other``.
+
+    The official registry is the only one that implements the audit endpoint;
+    mirrors answer 404 / NOT_IMPLEMENTED. Both are environment problems (case
+    ``blocked``), never a vulnerability finding.
+    """
+    text = " ".join([code, message, stderr]).upper()
+    if code.upper() in NETWORK_ERROR_CODES or any(
+        token in text for token in NETWORK_ERROR_CODES
+    ):
+        return "network"
+    lowered = text.lower()
+    if (
+        "NOT_IMPLEMENTED" in text
+        or code.upper() in ("NOT_IMPLEMENTED", "E404")
+        or "not implemented" in lowered
+    ):
+        return "not_implemented"
+    return "other"
+
+
+def _npm_error_detail(code, message, stderr, stdout=""):
+    """Build a failure/blocked message without ever printing ``<unknown>``."""
+    parts = [
+        "code={}".format(code or "absent"),
+        "message={}".format(message or "absent"),
+    ]
+    if stderr:
+        parts.append("stderr={}".format(stderr[-2000:]))
+    if stdout:
+        parts.append("stdout={}".format(stdout[-1000:]))
+    return "; ".join(parts)
 
 
 def build_parser():
@@ -133,10 +176,12 @@ def case_go_test(evidence, repo, log_dir, skip):
 
 
 def case_npm_audit(evidence, repo, log_dir, skip):
-    with evidence.case("npm-audit", "npm audit --json (cmd/fe/assets)") as case:
+    title = "npm audit --json --registry={} (cmd/fe/assets)".format(NPM_REGISTRY)
+    with evidence.case("npm-audit", title) as case:
         assets = repo / "cmd" / "fe" / "assets"
         log_path = log_dir / "npm-audit.log"
-        case.set(command="npm audit --json", cwd=str(assets), log=str(log_path))
+        command = "npm audit --json --registry={}".format(NPM_REGISTRY)
+        case.set(command=command, cwd=str(assets), log=str(log_path), registry=NPM_REGISTRY)
         if skip:
             case.skip("--skip-npm")
             return
@@ -151,7 +196,7 @@ def case_npm_audit(evidence, repo, log_dir, skip):
         result = record(
             case,
             vlib.run(
-                [npm, "audit", "--json"],
+                [npm, "audit", "--json", "--registry={}".format(NPM_REGISTRY)],
                 cwd=assets,
                 timeout=NPM_AUDIT_TIMEOUT,
                 check=False,
@@ -160,23 +205,49 @@ def case_npm_audit(evidence, repo, log_dir, skip):
             ),
             log_path,
         )
+        stderr = (result["stderr"] or "").strip()
+        if stderr:
+            case.set(npm_stderr=stderr[-2000:])
         try:
             report = json.loads(result["stdout"])
         except ValueError:
             case.fail(
-                "npm audit did not return JSON (exit {}): {}".format(
-                    result["returncode"], (result["stderr"] or result["stdout"]).strip()[:1000]
+                "npm audit did not return JSON (exit {}); {}".format(
+                    result["returncode"],
+                    _npm_error_detail(
+                        "",
+                        "npm audit stdout is not JSON",
+                        stderr,
+                        stdout=(result["stdout"] or "").strip(),
+                    ),
                 )
             )
             return
         error = report.get("error") if isinstance(report, dict) else None
         if error:
-            code = str(error.get("code") or "")
-            summary = str(error.get("summary") or error)
-            if code in NETWORK_ERROR_CODES:
-                case.blocked("npm audit cannot reach the registry: {}".format(summary))
+            code = _npm_text(error.get("code"))
+            message = _npm_text(
+                error.get("message")
+                or error.get("summary")
+                or error.get("detail")
+                or report.get("message")
+                or (report.get("body") or {}).get("error")
+            )
+            if not code and report.get("statusCode"):
+                code = "HTTP{}".format(report["statusCode"])
+            case.set(
+                npm_error={"code": code, "message": message},
+                npm_response_status=report.get("statusCode"),
+                npm_stderr=stderr[-2000:],
+            )
+            kind = _npm_error_kind(code, message, stderr)
+            detail = _npm_error_detail(code, message, stderr)
+            if kind == "network":
+                case.blocked("官方 npm registry 不可达，无法审计: {}".format(detail))
+            elif kind == "not_implemented":
+                case.blocked("镜像未实现 audit 端点: {}".format(detail))
             else:
-                case.fail("npm audit error {}: {}".format(code or "<unknown>", summary))
+                case.fail("npm audit failed: {}".format(detail))
             return
         vulnerabilities = {}
         if isinstance(report, dict):

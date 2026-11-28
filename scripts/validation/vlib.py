@@ -299,6 +299,21 @@ def split_addr(addr):
     return host, int(port)
 
 
+def connect_addr(addr):
+    """Return a client address for ``addr``; wildcard binds become loopback.
+
+    ``0.0.0.0:port`` / ``::`` are listener addresses, not usable as connect
+    targets on every platform, so callers that talk to a dashboard or proxy
+    admin listener pass the recorded address through this helper first.
+    """
+    host, port = split_addr(addr)
+    if host in ("0.0.0.0", "::", "[::]"):
+        host = "127.0.0.1"
+    if ":" in host:
+        return "[{}]:{}".format(host, port)
+    return "{}:{}".format(host, port)
+
+
 def free_port():
     """Reserve and release a loopback port, returning the number."""
     last_error = None
@@ -1168,7 +1183,8 @@ def topom_url(cluster, path):
     (pkg/topom/topom_api.go); every other route carries ``/{xauth}``.
     """
     dashboard = cluster.get("dashboard") or {}
-    url = "http://{}/{}".format(dashboard["addr"], path.lstrip("/")).format(xauth=cluster["xauth"])
+    addr = connect_addr(dashboard["addr"])
+    url = "http://{}/{}".format(addr, path.lstrip("/")).format(xauth=cluster["xauth"])
     return url
 
 
@@ -1284,6 +1300,7 @@ def wait_groups_synced(cluster, timeout=90, interval=0.5):
 
 def proxy_stats(admin_addr, timeout=5):
     """Return ``GET http://<admin>/proxy/stats`` (xauth-free route)."""
+    admin_addr = connect_addr(admin_addr)
     status, data = http_json("GET", "http://{}/proxy/stats".format(admin_addr), timeout=timeout)
     if status != 200 or not isinstance(data, dict):
         raise ValidationError("GET /proxy/stats on {} returned HTTP {}: {}".format(admin_addr, status, cause_text(data)))
@@ -1292,6 +1309,7 @@ def proxy_stats(admin_addr, timeout=5):
 
 def wait_proxy_online(admin_addr, timeout=120):
     """Wait until the proxy reports ``online=true`` and return its stats."""
+    admin_addr = connect_addr(admin_addr)
     deadline = time.time() + timeout
     last = None
     while time.time() < deadline:
@@ -1310,7 +1328,8 @@ def proxy_start_command(cluster, index, repo=None):
     """Return the argv that starts proxy ``index`` as setup_cluster.py did."""
     proxy = cluster["proxies"][index]
     bin_dir = Path(cluster.get("bin_dir") or (Path(repo) / "bin"))
-    command = [str(bin_dir / "codis-proxy"), "-c", proxy["conf"], "--dashboard={}".format(cluster["dashboard"]["addr"])]
+    dashboard = connect_addr(cluster["dashboard"]["addr"])
+    command = [str(bin_dir / "codis-proxy"), "-c", proxy["conf"], "--dashboard={}".format(dashboard)]
     # The proxy takes --dashboard (auto online) together with --etcd-config
     # (connection file); a bare --etcd is a mutually exclusive discovery source.
     etcd_config = (cluster.get("coordinator") or {}).get("config_file")
@@ -1368,8 +1387,8 @@ def restart_proxy(cluster, cluster_path, index, repo, note=None, timeout=60):
     proxy["pid"] = proc.pid
     _STARTED_PROXIES[proc.pid] = proc
     save_cluster(cluster, cluster_path)
-    wait_tcp(proxy["admin_addr"], timeout=timeout)
-    wait_tcp(proxy["addr"], timeout=timeout)
+    wait_tcp(connect_addr(proxy["admin_addr"]), timeout=timeout)
+    wait_tcp(connect_addr(proxy["addr"]), timeout=timeout)
     wait_proxy_online(proxy["admin_addr"], timeout=timeout)
     return {"pid": proc.pid, "command": " ".join(command), "log": str(log_path)}
 
@@ -1506,6 +1525,7 @@ def render_dashboard_conf(
     coordinator_addr,
     product,
     workdir,
+    listen="127.0.0.1",
     pitr_enabled=True,
     pitr_restart_command=None,
     rdb_workspace=None,
@@ -1519,6 +1539,8 @@ def render_dashboard_conf(
     ``coordinator_addr`` is the comma separated etcd client URL list; it is only
     the address fallback because credentials and TLS material belong to the
     ``--etcd-config`` connection file (see doc/tutorial_zh.md §2.1).
+    ``listen`` sets the dashboard ``admin_addr`` bind address (``0.0.0.0``
+    exposes it beyond loopback for real-client validation).
     """
     workdir = Path(workdir)
     workspace = Path(rdb_workspace) if rdb_workspace else workdir / "rdb-analysis"
@@ -1528,7 +1550,9 @@ def render_dashboard_conf(
         "coordinator_addr = {}".format(_toml_string(_endpoints_text(coordinator_addr))),
         "product_name = {}".format(_toml_string(product)),
         'product_auth = ""',
-        "admin_addr = {}".format(_toml_string("127.0.0.1:{}".format(int(admin_port)))),
+        "admin_addr = {}".format(
+            _toml_string("{}:{}".format(listen, int(admin_port)))
+        ),
         'migration_method = "semi-async"',
         "migration_parallel_slots = 1",
         "migration_async_maxbulks = 200",
@@ -1574,6 +1598,7 @@ def render_proxy_conf(
     admin_port,
     proxy_port,
     product,
+    listen="127.0.0.1",
     acl_enabled=True,
     session_auth=None,
     etcd_register_online=None,
@@ -1588,7 +1613,8 @@ def render_proxy_conf(
     given (``all`` requires registration, see pkg/proxy/config.go). The
     ``hot_key_cache`` and ``bruteforce`` mappings accept the ``hot_key_cache_*``
     / ``session_auth_bruteforce_*`` TOML keys without their prefix, e.g.
-    ``{"enabled": True, "keys": ["hk:v1"]}``.
+    ``{"enabled": True, "keys": ["hk:v1"]}``. ``listen`` sets both the admin
+    and the data-plane bind addresses.
     """
     lines = [
         "product_name = {}".format(_toml_string(product)),
@@ -1600,9 +1626,13 @@ def render_proxy_conf(
             lines.append("session_auth_bruteforce_{} = {}".format(key, _toml_scalar(value)))
     lines.extend(
         [
-            "admin_addr = {}".format(_toml_string("127.0.0.1:{}".format(int(admin_port)))),
+            "admin_addr = {}".format(
+                _toml_string("{}:{}".format(listen, int(admin_port)))
+            ),
             'proto_type = "tcp4"',
-            "proxy_addr = {}".format(_toml_string("127.0.0.1:{}".format(int(proxy_port)))),
+            "proxy_addr = {}".format(
+                _toml_string("{}:{}".format(listen, int(proxy_port)))
+            ),
             'proxy_datacenter = "validation"',
             "codis_acl_enabled = {}".format(_toml_bool(acl_enabled)),
         ]

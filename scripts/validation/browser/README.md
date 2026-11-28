@@ -27,6 +27,7 @@ scripts/validation/browser/
 
 ## 前置条件
 
+* 运行位置：**一律在本地开发机运行**（远端 Linux 真机也由本地 Playwright 直连 `EIP:端口`，不在服务器内安装/运行，不走 SSH 端口转发；远端需 FE/dashboard 监听 `0.0.0.0` 且安全组对本机 `/32` 开放这两个端口，见 [手册 2.5](../../../doc/validation/functional_regression_zh.md)）。
 * Node.js 20+ 与 npm（Playwright 1.65.1 要求 Node 20+）。
 * 一套带 FE 的运行中验证集群，例如：
 
