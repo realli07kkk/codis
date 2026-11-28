@@ -340,6 +340,21 @@ python3 scripts/validation/env/teardown_cluster.py --cluster <cluster.json>
   - 问题 8：`env/setup_cluster.py` 新增 `--listen`（默认 `127.0.0.1`）、`--dashboard-port`、`--fe-port`；dashboard/FE/proxy 的监听地址随之配置，cluster.json 记录 `listen`；`vlib.connect_addr` 在连接侧把 `0.0.0.0` 解析为 `127.0.0.1`；`--listen 0.0.0.0 --dashboard-port 38080 --fe-port 38090` 本地验证 `*:38080/*:38090` 监听、FE 200；默认参数行为不变（browser 14 用例通过）。
   - 问题 7/9/10：7 与 10 在阶段二按 2.5 开放安全组后验证；9 随问题 1 修复更正文档。
 
+### 6.6 LINUX-2026-11-28-host1（阶段二：复验修复 + 真实用户场景浏览器验证）
+
+- 环境：同 6.5（host1）。执行时 HEAD：`92d01859`（含 6.5 修复记录的提交）。`make build-all` 后 `git status --porcelain` 为空（问题 6 修复生效），`codis-server v=8.6.3 sha=92d01859:0 malloc=jemalloc-5.3.0`。
+- 套件（`run_suite.py --skip browser --with-benchmark`）：总耗时 225.9s，passed=92 failed=2 blocked=0 skipped=3。`redis8-gate` **passed**（3/0/0/1，问题 1 生效）、`security` **passed**（6/0/0/0，npm audit 走官方 registry；AngularJS 1.8.3 high 为已知残留）、`pitr` **failed**（见问题 11），其余与 6.5 一致全绿。
+- 真实用户场景：`setup_cluster.py --product codis-val-real --groups 2 --replicas 1 --proxies 2 --fe --listen 0.0.0.0 --dashboard-port 18080 --fe-port 8080` → `ss -ltnp` 显示 `*:8080`（codis-fe）与 `*:18080`（dashboard，`admin_addr = "0.0.0.0:18080"`）。安全组新增 TCP 8080 / 18080 ← `<operator-egress-ip>/32`（规则 ID 见本地证据；验证后已撤销，复查仅剩 22 规则）。本地直连：`http://<host1-eip>:8080/` → 200；`http://<host1-eip>:18080/api/topom/xping/<xauth>` → `OK`。
+- 本地 Playwright 直连（`CODIS_CLUSTER=<fe.url/dashboard.addr 改为 EIP 的 cluster.json> npx playwright test --grep-invert migration --reporter=list`）：`Running 12 tests`，8 passed / 2 failed / 1 skipped / 1 did not run（35s）。通过：acl 2、fe-smoke 4 页、pitr 非法 ts、qps 0→3→0。失败：`pitr.spec.js:169`（marker window）与 `rdb-analysis.spec.js:224`（remote fetch）→ `spawnSync <cluster-repo>/bin/redis-cli ENOENT`，补本地 redis-cli 后仍 `Could not connect to Redis at 127.0.0.1:<server port>`；`rdb-analysis.spec.js:177`（upload）skip：无本机 RDB 样本。
+- 证据（本地，不入库）：`.runtime/codis-val-1128/host1/linux-20261128-host1-suite2.*`、`linux-20261128-host1-suite2-issues/`、`.runtime/codis-val-1128/real/`（cluster.remote/local.json、playwright.log、ss、curl、SG 建撤回显）。
+- **问题清单（阶段二，待统一修复）**：
+  11. 【脚本/竞态】`pitr/run_pitr.py` 的 `pitr-cancel-before`：cancel 落地时 job 已进入 `shutdown` 步骤（`shutdown ran before the cancel landed`），断言失败并级联 `pitr-lock-until-remove`（`produced no job to lock`）；同命令换集群复现全过（11 passed）。事实：cancel 与异步步骤推进存在时间窗；推断：断言把"cancel 一定早于 shutdown"当作前提。修法方向：cancel 的语义只断言终态 `cancelled` 与 server 最终可用，把到达的步骤列表作为数据记录；`pitr-lock-until-remove` 自建 job，不依赖前一个 case。
+  12. 【浏览器用例】`pitr.spec.js`（marker window）与 `rdb-analysis.spec.js`（remote fetch）依赖服务器侧 `cluster.repo/bin/redis-cli` 与 `127.0.0.1:<server port>` 直连，本地直连模式必然失败（`helpers.js:173` 用 `cluster.repo` 拼 redis-cli 绝对路径；cluster.json 的 servers/proxies 是 127.0.0.1）。修法方向：这类用例打 `@serverOnly` 标签，远端模式（`cluster.listen == 0.0.0.0` 或 `CODIS_REMOTE=1`）显式 skip 并写明原因，本地直连只跑 FE/dashboard HTTP 可完成的用例。
+  13. 【浏览器用例/命令】`--grep-invert migration` 把 `fe-smoke.spec.js` 的"migration page"用例一并排除（标题含 migration），实跑 12 而非 13。修法方向：用标签（`@serverOnly`）而不是标题关键字排除；手册 2.5 命令同步更正。
+  14. 【浏览器用例/证据】命令行 `--reporter=list` 覆盖了 playwright.config 的 json reporter，`test-results/results.json` 未生成。修法方向：远端运行用 `--reporter=list,json`（或 `PLAYWRIGHT_JSON_OUTPUT_NAME`），套件的 browser 步骤读取该文件。
+  15. 【浏览器用例】`rdb-analysis.spec.js` upload 用例在远端模式因无本机 RDB 样本而静默 skip；修法方向：提供一个仓库内的小样本 RDB（或 `CODIS_RDB_FILE` 指引）并在文档写明。
+- 结论：真实用户场景（本地直连 EIP:端口）**已打通**，FE 与 dashboard API 流程类用例可从本地验证；依赖服务器侧工具的 3 个用例需按 12–15 调整后才能在本地直连模式下给出明确结论。
+
 ### 6.5 下次 Linux 真机记录
 
 （按 6.1 模板追加；至少记录：机器与网络（EIP/私网/安全组）、发行版与内核、CPU / 内存、Go / Node 版本、etcd 来源与 sha256、HEAD、`run_suite.py` 参数与整份步骤表、本地 Playwright 驱动远端 FE 的结果（2.5）、证据路径、与 LOCAL 冒烟的差异、问题清单。规则：真机过程中出现的问题先记录到本节，再统一修复。）
