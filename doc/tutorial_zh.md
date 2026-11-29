@@ -22,14 +22,14 @@ ZooKeeper、Consul、filesystem coordinator 与 Jodis 发现机制的最后支�
 > * codis-proxy 对 zk 强依赖
 > * 同步迁移性能差，不支持大key迁移
 ### codis 3.x
-> * codis-3.2 是历史 release，早期 codis-server 曾基于 redis-3.2.8；当前主线已移除 Redis 3 支持，改用内嵌 Redis 8
-> * 支持 slot 同步迁移、异步迁移和并发迁移，迁移支持范围见 [Redis 8 Codis Server 扩展](redis8_codis_server_zh.md)
+> * codis-3.2 是历史 release，早期 codis-server 曾基于 redis-3.2.8；当前主线已移除 Redis 3 支持，改用内嵌 Valkey 9.2.1
+> * 支持 slot 同步迁移、异步迁移和并发迁移，迁移支持范围见 [Valkey 9.2 Codis Server 扩展](valkey_codis_server_zh.md)
 > * 相比 2.0：重构了整个集群组件通信方式，codis-proxy 与 zookeeper 实现了解耦，废弃了codis-config 等
 > * 元数据存储当前只使用外部 etcd 3.7.x；历史版本曾支持 zookeeper/filesystem/consul 等（仅旧线 ≤ `c635ade0…`）
 > * 对 codis-proxy 进行了大量性能优化,通过控制GC频率、减少对象创建、内存预分配、引入 `cgo`、`jemalloc` 等，使其吞吐还是延迟，都已达到 codis 项目中最佳
 > * proxy 实现 select 命令，支持多 DB
 > * proxy 支持读写分离、优先读同 IP/同 DC 下副本功能
-> * 基于 redis-sentinel 实现主备自动切换
+> * 基于 valkey-sentinel 实现主备自动切换
 > * 实现动态 pipeline 缓存区（减少内存分配以及所引起的 GC 问题）
 > * proxy 支持通过 HTTP 请求实时获取 runtime metrics，便于监控、运维
 > * 支持通过 influxdb 和 statsd 采集 proxy metrics
@@ -39,7 +39,7 @@ ZooKeeper、Consul、filesystem coordinator 与 Jodis 发现机制的最后支�
 
 Codis 3.x 由以下组件组成：
 
-* **Codis Server**：基于内嵌 Redis 8（`extern/redis-8.6.3`）开发。增加了额外的数据结构，以支持 slot 有关的操作以及数据迁移指令。具体的修改可以参考文档 [Redis 8 Codis Server 扩展](redis8_codis_server_zh.md)。
+* **Codis Server**：基于内嵌 Valkey 9.2.1（`extern/valkey-9.2.1`）开发。增加了额外的数据结构，以支持 slot 有关的操作以及数据迁移指令。具体的修改可以参考文档 [Valkey 9.2 Codis Server 扩展](valkey_codis_server_zh.md)。
 
 * **Codis Proxy**：客户端连接的 Redis 代理服务, 实现了 Redis 协议。 除部分命令不支持以外([不支持的命令列表](unsupported_cmds.md))，表现的和原生的 Redis 没有区别（就像 Twemproxy）。
 
@@ -69,7 +69,7 @@ Codis 3.x 由以下组件组成：
 
 ## 0. 下载与编译
 
-在当前仓库的检出目录构建。当前主线使用 Go modules，`go.mod` 声明 `go 1.26.1` 和 `toolchain go1.27.4`。构建内嵌 Redis 8 还需要 C/C++ 和 autotools，安装命令见 [构建与发布指南](build_and_release_zh.md#依赖工具链)。
+在当前仓库的检出目录构建。当前主线使用 Go modules，`go.mod` 声明 `go 1.26.1` 和 `toolchain go1.27.4`。构建内嵌 Valkey 9.2.1 还需要 C/C++、autotools 与 `python3`，安装命令见 [构建与发布指南](build_and_release_zh.md#依赖工具链)。
 
 ```bash
 go version
@@ -129,11 +129,11 @@ EOF
   > "$demo_dir/dashboard.log" 2>&1 &
 dashboard_pid=$!
 
-./bin/codis-server config/redis.conf --dir "$demo_dir/redis-a" \
+./bin/codis-server config/valkey.conf --dir "$demo_dir/redis-a" \
   --pidfile "$demo_dir/redis-a.pid" > "$demo_dir/redis-a.log" 2>&1 &
 server_a_pid=$!
 
-./bin/codis-server config/redis.conf --dir "$demo_dir/redis-b" --port 6479 \
+./bin/codis-server config/valkey.conf --dir "$demo_dir/redis-b" --port 6479 \
   --pidfile "$demo_dir/redis-b.pid" > "$demo_dir/redis-b.log" 2>&1 &
 server_b_pid=$!
 
@@ -148,15 +148,15 @@ fe_pid=$!
 
 `--dashboard` 让 proxy 通过 Dashboard 上线，`--etcd-config` 只提供 etcd 连接选项，两者可以同用：proxy 上线拿到 token 后在后台做在线注册，etcd 不可达不会阻塞上线。`codis-fe` 走动态来源，扫描 `/codis3` 下的 product 并读取其中的 `topom` 得到 Dashboard 地址。
 
-`config/redis.conf` 由 `make` 生成，包含 `codis-enabled yes`。Redis 的标准输出写入示例中的 `$demo_dir/redis-*.log`。使用 `admin/codis-server-admin.sh start` 时，当前默认配置的标准输出写到 `log/codis-server.out`，脚本的 stop 路径仍依赖 `/tmp/redis_6379.pid`，要使用该路径需显式配置 Redis 的 `pidfile`。
+`config/valkey.conf` 由 `make` 生成，包含 `codis-enabled yes`。codis-server 的标准输出写入示例中的 `$demo_dir/redis-*.log`。使用 `admin/codis-server-admin.sh start` 时，当前默认配置的标准输出写到 `log/codis-server.out`，脚本的 stop 路径仍依赖 `/tmp/valkey_6379.pid`，要使用该路径需显式配置服务端的 `pidfile`。
 
 等 Dashboard 与两台 codis-server 就绪后再执行后续命令（示例最多等待约 30 秒）：
 
 ```bash
 for i in $(seq 1 60); do
   ./bin/codis-admin --dashboard=127.0.0.1:18080 --slots-status >/dev/null 2>&1 \
-    && ./bin/redis-cli -h 127.0.0.1 -p 6379 PING >/dev/null 2>&1 \
-    && ./bin/redis-cli -h 127.0.0.1 -p 6479 PING >/dev/null 2>&1 && break
+    && ./bin/valkey-cli -h 127.0.0.1 -p 6379 PING >/dev/null 2>&1 \
+    && ./bin/valkey-cli -h 127.0.0.1 -p 6479 PING >/dev/null 2>&1 && break
   sleep 0.5
 done
 ```
@@ -179,11 +179,11 @@ done
 再用业务端口验证两个 group 都承载数据。先用 `SLOTSHASHKEY` 找两个落在不同 group 的 key（slot 归属可从 `--slots-status` 查到），预期两次 `SET` 返回 `OK`、两次 `GET` 读回 `ok`；`GET` 之后再从该 key 所属 group 的 server 端口直连读取，确认数据落在预期后端，另一台返回空。
 
 ```bash
-./bin/redis-cli -h 127.0.0.1 -p 19000 SLOTSHASHKEY codis-demo:key-a codis-demo:key-b
-./bin/redis-cli -h 127.0.0.1 -p 19000 SET codis-demo:key-a ok
-./bin/redis-cli -h 127.0.0.1 -p 19000 SET codis-demo:key-b ok
-./bin/redis-cli -h 127.0.0.1 -p 19000 GET codis-demo:key-a
-./bin/redis-cli -h 127.0.0.1 -p 19000 GET codis-demo:key-b
+./bin/valkey-cli -h 127.0.0.1 -p 19000 SLOTSHASHKEY codis-demo:key-a codis-demo:key-b
+./bin/valkey-cli -h 127.0.0.1 -p 19000 SET codis-demo:key-a ok
+./bin/valkey-cli -h 127.0.0.1 -p 19000 SET codis-demo:key-b ok
+./bin/valkey-cli -h 127.0.0.1 -p 19000 GET codis-demo:key-a
+./bin/valkey-cli -h 127.0.0.1 -p 19000 GET codis-demo:key-b
 ```
 
 ### 1.4 停止本地集群
@@ -201,7 +201,7 @@ etcdctl del --prefix /codis3/codis-demo/
 
 ## 通过 Ansible 部署集群
 
-`ansible/` 中的 playbook 示例已按 etcd 新线调整：`ansible/group_vars/all` 的 `etcd_endpoints` 为连接地址，凭据/mTLS 通过 `--etcd-config` 连接文件提供（见 playbook 模板注释）。用当前主线部署前，先按 `config/redis.conf` 更新 Server 模板，确保 `codis-enabled yes`，并按本次部署的实例地址与 etcd 连接参数调整 `ansible/group_vars/all` 与 `ansible/hosts`。从 playbook 所在目录执行。
+`ansible/` 中的 playbook 示例已按 etcd 新线调整：`ansible/group_vars/all` 的 `etcd_endpoints` 为连接地址，凭据/mTLS 通过 `--etcd-config` 连接文件提供（见 playbook 模板注释）。用当前主线部署前，先按 `config/valkey.conf` 更新 Server 模板，确保 `codis-enabled yes`，并按本次部署的实例地址与 etcd 连接参数调整 `ansible/group_vars/all` 与 `ansible/hosts`。从 playbook 所在目录执行。
 
 ```bash
 cd ansible
@@ -278,10 +278,10 @@ TOML 新增 `etcd_register_online`（默认 `false`）：proxy 被 Dashboard 纳
 ### 2.4 Codis Server
 
 ```bash
-./bin/codis-server config/redis.conf
+./bin/codis-server config/valkey.conf
 ```
 
-自备配置也需要包含 `codis-enabled yes`。配置、slot 模型和迁移命令见 [Codis Server 扩展](redis8_codis_server_zh.md)。codis-server 不依赖 etcd。
+自备配置也需要包含 `codis-enabled yes`。配置、slot 模型和迁移命令见 [Valkey 9.2 Codis Server 扩展](valkey_codis_server_zh.md)。codis-server 不依赖 etcd。
 
 ### 2.5 Codis FE（可选组件）
 

@@ -18,6 +18,7 @@ Codis Proxy returns a Redis error for rejected commands. With the default
 |                  | SCAN             |
 |                  |                  |
 |   Strings        | BITOP            |
+|                  | MSETEX (argv[1] is numkeys, not a key) |
 |                  | MSETNX           |
 |                  |                  |
 |   Lists          | BLPOP            |
@@ -32,6 +33,7 @@ Codis Proxy returns a Redis error for rejected commands. With the default
 |                  |                  |
 |   Transactions   | DISCARD          |
 |                  | EXEC             |
+|                  | EXEC IFEQ/IFNE/NX/XX (conditional EXEC) |
 |                  | MULTI            |
 |                  | UNWATCH          |
 |                  | WATCH            |
@@ -66,6 +68,11 @@ Codis Proxy returns a Redis error for rejected commands. With the default
 |                  | READONLY         |
 |                  | READWRITE        |
 |                  | RESTORE-ASKING   |
+|                  | CLUSTER MIGRATESLOTS |
+|                  | CLUSTER GETSLOTMIGRATIONS |
+|                  | CLUSTER CANCELSLOTMIGRATIONS |
+|                  | CLUSTER FLUSHSLOT |
+|                  | CLUSTERSCAN      |
 |                  |                  |
 |   Codis Slot     | SLOTSCHECK       |
 |                  | SLOTSDEL         |
@@ -124,6 +131,35 @@ are supported when all stream keys in one request share the same hash tag/key.
 `XGROUP HELP`, `XINFO HELP`, and unknown Stream subcommands are rejected by
 proxy instead of being forwarded to an arbitrary backend slot.
 
+Valkey 9.2 commands are supported as a constrained proxy-routing subset. Every
+command below takes its single key as `argv[1]`, so the proxy routes it with the
+default hash-key index to the shard that owns the key: `INCREX` and `DELIFEQ`
+(strings), the Path Hash write commands `PHSET`, `PHMSET`, `PHDEL`, `PHPATHDEL`,
+and the Path Hash read commands `PHGET`, `PHMGET`, `PHGETALL`, `PHPATHCOUNT`,
+`PHPATHEXISTS`, `PHPREFIXES`, `PHSCAN`, `PHPATHSCAN`. The cursor-based `PHSCAN`
+and `PHPATHSCAN` stay on the primary like `HSCAN` / `SSCAN` / `ZSCAN`; the other
+read commands may go to a replica. Path Hash payloads use the Valkey syntax
+`PHSET key path FIELDS n field value ...`.
+
+`MSETEX` is rejected on purpose: its `argv[1]` is `numkeys`, so the generic
+unknown-command routing would hash that number and send a multi-key write to a
+single shard. Same-slot validation or splitting is a P4 item. General rule: when
+a Valkey command's `argv[1]` is not a key it must be handled explicitly and
+never left to the unknown-command pass-through.
+
+## Not routed yet
+
+|   Command Type   |   Command Name   |
+|:----------------:|:---------------- |
+|   Hashes         | HGETDEL (P4)     |
+|                  |                  |
+|   Strings        | DELEX (P4)       |
+|                  |                  |
+
+Neither command has an entry in the proxy command table, so it currently takes
+the generic unknown-command path (single key at `argv[1]`) without explicit
+routing or migration-path assertions. Treat both as unsupported until P4 adds
+the routing entry and tests.
 
 ## Commands that require colocated keys
 

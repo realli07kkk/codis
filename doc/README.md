@@ -20,9 +20,10 @@ Codis 是基于代理的高性能 Redis 集群方案。本目录是项目的全�
 
 ## Codis Server（内嵌引擎）
 
+- [valkey_codis_server_zh.md](valkey_codis_server_zh.md)：**当前引擎的行为与运维文档**：内嵌 Valkey 9.2.1（`extern/valkey-9.2.1/`）的配置面、1024 slot 模型、tag 索引、25 条 `SLOTS*` 命令、同步/异步迁移、ACL、RDB HTTP 导出、线程约束、与 Redis 8 的差异清单与运维提示
 - [valkey9_codis_server_contract_zh.md](valkey9_codis_server_contract_zh.md)：Valkey 9.2.1 引擎替换实施契约（基线与范围、决策 D1–D15、补丁移植矩阵、proxy 新命令接入、实施顺序、验收表 A0–A9、未兼容清单）
 - [valkey9_implementation_record_zh.md](valkey9_implementation_record_zh.md)：Valkey 9.2 引擎替换实施记录（各阶段提交、验证命令与结果、偏差、验收表状态）
-- [redis8_codis_server_zh.md](redis8_codis_server_zh.md)：内嵌 Redis 8 codis-server 扩展（codis-enabled、slot 模型、tag 索引、同步/异步迁移、RDB HTTP 导出、线程模型）；切换到 Valkey 9.2 期间作为行为契约基准，P3 改写为 valkey9_codis_server_zh.md
+- [redis8_codis_server_zh.md](redis8_codis_server_zh.md)：内嵌 Redis 8 codis-server 扩展（遗留基线：切换期行为基准，Linux 验收后随 Redis 8 树删除）
 - [rdb_analysis_zh.md](rdb_analysis_zh.md)：Dashboard RDB 分析（本地/远程拉取、RDB 解析器 fork）
 
 ## 历史背景
@@ -56,7 +57,7 @@ Codis 是基于代理的高性能 Redis 集群方案。本目录是项目的全�
 
 ## 性能
 
-- [benchmark.md](benchmark.md)：2015–2016 年的历史基准测试（图表源文件在 [bench1/](bench1/)、[bench2/](bench2/)）。当前 Redis 8 Linux 性能基线见[真机验证索引](validation/README.md)
+- [benchmark.md](benchmark.md)：2015–2016 年的历史基准测试（图表源文件在 [bench1/](bench1/)、[bench2/](bench2/)）。现有 Linux 性能基线为 Redis 8 切换期数据，见[真机验证索引](validation/README.md)
 
 ## 仓库内的其他 README
 

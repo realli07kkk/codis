@@ -10,7 +10,7 @@ The ZooKeeper, Consul and filesystem coordinators and the Jodis discovery mechan
 
 ## Components
 
-- **Codis Server** embeds Redis 8.6.3. Codis mode enables 1024 slots and the slot migration commands.
+- **Codis Server** embeds Valkey 9.2.1. Codis mode enables 1024 slots and the slot migration commands.
 - **Codis Proxy** serves the Redis protocol and applies routing updates from the Dashboard.
 - **Codis Dashboard** manages topology, slot migrations, and configuration. It stores its metadata in etcd 3.7.x.
 - **Codis Admin** runs management commands and supports coordinator operations such as reading and removing a stale Dashboard lock.
@@ -81,11 +81,11 @@ EOF
   > "$demo_dir/dashboard.log" 2>&1 &
 dashboard_pid=$!
 
-./bin/codis-server config/redis.conf --dir "$demo_dir/redis-a" \
+./bin/codis-server config/valkey.conf --dir "$demo_dir/redis-a" \
   --pidfile "$demo_dir/redis-a.pid" > "$demo_dir/redis-a.log" 2>&1 &
 server_a_pid=$!
 
-./bin/codis-server config/redis.conf --dir "$demo_dir/redis-b" --port 6479 \
+./bin/codis-server config/valkey.conf --dir "$demo_dir/redis-b" --port 6479 \
   --pidfile "$demo_dir/redis-b.pid" > "$demo_dir/redis-b.log" 2>&1 &
 server_b_pid=$!
 
@@ -100,15 +100,15 @@ fe_pid=$!
 
 `--dashboard` brings the proxy online through the Dashboard, while `--etcd-config` only supplies the etcd connection options; both can be combined. Once the proxy is online and knows its token it registers in the background, so an unreachable etcd never blocks going online. `codis-fe` uses the dynamic source: it enumerates the products under `/codis3` and reads each `topom` for the Dashboard address.
 
-The generated `config/redis.conf` includes `codis-enabled yes`. The example writes the server logs to `$demo_dir/redis-*.log`. If you use `admin/codis-server-admin.sh start` with the default config, the server's standard output is captured in `log/codis-server.out`. The script's stop command expects `/tmp/redis_6379.pid`, which requires an explicit `pidfile` setting.
+The generated `config/valkey.conf` includes `codis-enabled yes`. The example writes the server logs to `$demo_dir/redis-*.log`. If you use `admin/codis-server-admin.sh start` with the default config, the server's standard output is captured in `log/codis-server.out`. The script's stop command expects `/tmp/valkey_6379.pid`, which requires an explicit `pidfile` setting.
 
 Wait for the Dashboard and both codis-server instances to become ready before running the next commands (the loop gives up after about 30 seconds):
 
 ```bash
 for i in $(seq 1 60); do
   ./bin/codis-admin --dashboard=127.0.0.1:18080 --slots-status >/dev/null 2>&1 \
-    && ./bin/redis-cli -h 127.0.0.1 -p 6379 PING >/dev/null 2>&1 \
-    && ./bin/redis-cli -h 127.0.0.1 -p 6479 PING >/dev/null 2>&1 && break
+    && ./bin/valkey-cli -h 127.0.0.1 -p 6379 PING >/dev/null 2>&1 \
+    && ./bin/valkey-cli -h 127.0.0.1 -p 6479 PING >/dev/null 2>&1 && break
   sleep 0.5
 done
 ```
@@ -131,11 +131,11 @@ The Dashboard processes slot actions in the background after you confirm Rebalan
 Then verify that both groups serve data. Use `SLOTSHASHKEY` to find two keys that map to different groups (their group can be read from `--slots-status`), then confirm both `SET` calls return `OK` and both `GET` calls return `ok`; finally read the keys directly from the owning group's server port to confirm the placement — the other server returns nothing.
 
 ```bash
-./bin/redis-cli -h 127.0.0.1 -p 19000 SLOTSHASHKEY codis-demo:key-a codis-demo:key-b
-./bin/redis-cli -h 127.0.0.1 -p 19000 SET codis-demo:key-a ok
-./bin/redis-cli -h 127.0.0.1 -p 19000 SET codis-demo:key-b ok
-./bin/redis-cli -h 127.0.0.1 -p 19000 GET codis-demo:key-a
-./bin/redis-cli -h 127.0.0.1 -p 19000 GET codis-demo:key-b
+./bin/valkey-cli -h 127.0.0.1 -p 19000 SLOTSHASHKEY codis-demo:key-a codis-demo:key-b
+./bin/valkey-cli -h 127.0.0.1 -p 19000 SET codis-demo:key-a ok
+./bin/valkey-cli -h 127.0.0.1 -p 19000 SET codis-demo:key-b ok
+./bin/valkey-cli -h 127.0.0.1 -p 19000 GET codis-demo:key-a
+./bin/valkey-cli -h 127.0.0.1 -p 19000 GET codis-demo:key-b
 ```
 
 ### Stop the demo
@@ -219,10 +219,10 @@ The TOML gains `etcd_register_online` (default `false`): after the Dashboard add
 ### Codis Server
 
 ```bash
-./bin/codis-server config/redis.conf
+./bin/codis-server config/valkey.conf
 ```
 
-Your own configuration must also include `codis-enabled yes`. codis-server does not depend on etcd.
+Your own configuration must also include `codis-enabled yes`. See the [Valkey 9.2 Codis Server extension](valkey_codis_server_zh.md) for the configuration surface, slot model and migration commands. codis-server does not depend on etcd.
 
 ### Codis FE (optional)
 
@@ -260,7 +260,7 @@ If a proxy exited abnormally and cannot be removed normally, confirm the process
 
 ### Deploy with Ansible
 
-The playbook in `ansible/` has been adapted to the etcd-based line: set the etcd endpoints in `ansible/group_vars/all` (`etcd_endpoints`); credentials and mTLS are supplied through an `--etcd-config` connection file (see the playbook templates). For current builds, update the Server template using the generated `config/redis.conf` and ensure it includes `codis-enabled yes`. Set addresses and the etcd connection options in `ansible/group_vars/all` and inventory in `ansible/hosts` before running the playbook.
+The playbook in `ansible/` has been adapted to the etcd-based line: set the etcd endpoints in `ansible/group_vars/all` (`etcd_endpoints`); credentials and mTLS are supplied through an `--etcd-config` connection file (see the playbook templates). For current builds, update the Server template using the generated `config/valkey.conf` and ensure it includes `codis-enabled yes`. Set addresses and the etcd connection options in `ansible/group_vars/all` and inventory in `ansible/hosts` before running the playbook.
 
 ```bash
 cd ansible
@@ -303,4 +303,4 @@ Redis Sentinel can perform backend failover. The Dashboard and proxies follow th
 
 ## Upgrading from Codis 2.x (old line only)
 
-The historical Codis 2.x metadata upgrade reads the Codis 1.x ZooKeeper tree with `--config-dump -1`, which the new line removed, so that flow only applies to tools built from `c635ade0424a1448fb251f32b88d64ca7cf9a555`. The new line does not migrate existing metadata and makes no promise about in-place upgrades or cutover; create a new cluster as described above and move data with the [data migration console](data_migration_zh.md). The historical steps remain in the [Chinese tutorial](tutorial_zh.md#5-从codis-2x-升级仅旧线). For current Redis 8 deployments, see the [validation and cutover guide](redis8_validation_zh.md).
+The historical Codis 2.x metadata upgrade reads the Codis 1.x ZooKeeper tree with `--config-dump -1`, which the new line removed, so that flow only applies to tools built from `c635ade0424a1448fb251f32b88d64ca7cf9a555`. The new line does not migrate existing metadata and makes no promise about in-place upgrades or cutover; create a new cluster as described above and move data with the [data migration console](data_migration_zh.md). The historical steps remain in the [Chinese tutorial](tutorial_zh.md#5-从codis-2x-升级仅旧线). For the current Valkey 9.2.1 engine, see the [Valkey 9.2 Codis Server extension](valkey_codis_server_zh.md) and the [validation index](validation/README.md).

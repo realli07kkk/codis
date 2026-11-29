@@ -291,6 +291,14 @@
 
 说明：`ActionMigrating` 复检失败时 `models` 无持久化"失败"状态，槽位停留在 `ActionMigrating` 且不发出迁移命令；`make gotest` 在沙箱因禁止绑定 loopback 无法整套通过，各包测试已分别运行。
 
+## P3 文档（文档提交）
+
+- 新增 `doc/valkey_codis_server_zh.md`（当前引擎的行为/运维文档：配置面、slot 模型、tag 索引、25 条命令真实签名、同步/异步迁移语义、ACL、RDB HTTP 导出、IO 线程钉定、与 Redis 8 的差异清单、运维提示、已知限制），`doc/README.md` 索引切换并把 `redis8_codis_server_zh.md` 标为切换期基线；后者仅加一行表头注记。
+- `AGENTS.md`：内嵌引擎改为 Valkey 9.2.1（`extern/valkey-9.2.1/`），构建增加 `python3` 要求，Redis 8 树与 `make codis-server-redis8` 标注为 Linux 验收前保留的 legacy 基线。
+- `doc/unsupported_cmds.md`（14 条新命令已支持、`MSETEX` 显式拒绝、`HGETDEL`/`DELEX` 仍不支持）、`tutorial_zh/en.md`（产物名）、`capability_boundaries_zh.md`（Valkey 9.2.1；验证状态只写 macOS 预检、Linux 待验证；列出已知缺口）、`build_and_release_zh.md`（工具链含 python3、两个构建目标、默认 gate）、`architecture_zh.md`（代码地图指向 Valkey 树与 Codis 源文件）、`doc/validation/README.md`（Valkey 引擎行：macOS 预检、A0–A8 待登记）、`codis_acl_zh.md`（配置文件名一行）。
+- 顺带按契约 §7 从 proxy stream 表删除 `XCFGSET`、`XIDMPRECORD`（Valkey 9.2.1 无此命令；`XACKDEL`/`XDELEX` 仍存在，保留）。
+- 文档与代码的差异以代码为准并已标注：standalone 守卫实际覆盖 22/25（`SLOTSHASHKEY`、`SLOTSRESTORE`、`SLOTSMGRT-EXEC-WRAPPER` 不报 `codis mode is disabled`）；`PHSCAN`/`PHPATHSCAN` 为 `FlagMasterOnly`。
+
 ## 验收表状态
 
 | 编号 | 状态 | 说明 |
