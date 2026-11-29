@@ -56,10 +56,11 @@ const (
 	minVersion       = 1
 	maxVersion       = 13
 	minVersionValkey = 80
-	maxVersionValkey = 80
+	maxVersionValkey = 81
 )
 
 const (
+	opCodeUpdate       = 242 /* Inline RESP replication command (Valkey 9.2 forkless sync) */
 	opCodeSlotImport   = 243 /* Slot import state. */
 	opCodeSlotInfo     = 244 /* Foreign slot info, safe to ignore. */
 	opCodeFunction     = 245 /* function library data */
@@ -103,7 +104,8 @@ const (
 	typeHashListPackWithHfe   // since rdb 12 (redis 7.4)
 	typeStreamListPacks4      // since rdb 13 (redis 8.6, IDMP metadata)
 
-	typeHash2 = typeHashWithHfeRc // Hash with field-level expiration (Valkey 9+)
+	typeHash2    = typeHashWithHfeRc         // Hash with field-level expiration (Valkey 9+)
+	typePathHash = typeHashListPackWithHfeRc // Path hash, Valkey 9.2 (reuses the Redis 7.4 rc code)
 )
 
 const (
@@ -372,8 +374,32 @@ func (dec *Decoder) readObject(flag byte, base *model.BaseObject) (model.RedisOb
 			Hash:             hash,
 			FieldExpirations: expire,
 		}, nil
-	case typeHashListPackWithHfe, typeHashListPackWithHfeRc:
-		m, e, extra, err := dec.readListPackHashEx(func() bool { return flag == typeHashListPackWithHfeRc }())
+	case typePathHash:
+		if dec.valkey {
+			// Valkey 9.2: path_count, then per path: path, field_count, field/value pairs.
+			paths, err := dec.readPathHashMap()
+			if err != nil {
+				return nil, err
+			}
+			base.Encoding = model.PathHashEncoding
+			return &model.PathHashObject{
+				BaseObject: base,
+				Paths:      paths,
+			}, nil
+		}
+		// Redis 7.4 rc stores hash field TTLs in a listpack under the same code.
+		m, e, extra, err := dec.readListPackHashEx(true)
+		if err != nil {
+			return nil, err
+		}
+		base.Extra = extra
+		return &model.HashObject{
+			BaseObject:       base,
+			Hash:             m,
+			FieldExpirations: e,
+		}, nil
+	case typeHashListPackWithHfe:
+		m, e, extra, err := dec.readListPackHashEx(false)
 		if err != nil {
 			return nil, err
 		}
@@ -507,6 +533,12 @@ func (dec *Decoder) parse(cb func(object model.RedisObject) bool) error {
 				}
 			}
 			continue
+		} else if b == opCodeUpdate {
+			// Valkey 9.2 forkless sync stores an inline RESP command that mutates
+			// the dataset. A static analyzer does not replay commands, so skipping
+			// it and still reporting a successful parse would report counts that
+			// never matched the dataset on disk. Reject the file instead.
+			return errors.New("rdb: opcode UPDATE (dataset mutation) is not supported by static analysis")
 		} else if b == opCodeSlotInfo {
 			// Redis cluster RDB and Valkey 9+: slot metadata, safe to skip.
 			var err error

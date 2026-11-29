@@ -4,6 +4,7 @@
 package topom
 
 import (
+	"bytes"
 	stdcontext "context"
 	"encoding/base64"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/CodisLabs/codis/pkg/models"
 	"github.com/CodisLabs/codis/pkg/utils/assert"
 )
 
@@ -86,6 +88,39 @@ func TestRDBAnalysisManagerParsesWorkspaceFile(t *testing.T) {
 	assert.Must(t, done.TypeSummary[0].Name == "string")
 	assert.Must(t, len(done.TopBigKeys) == 2)
 	assert.Must(t, done.FlameGraph != nil)
+}
+
+// TestRDBAnalysisManagerParsesValkey92RDB feeds the mixed-type Valkey 9.2
+// fixture (VALKEY081) through the dashboard analysis pipeline: every type must
+// be counted and a path hash must not abort the parse (acceptance A5).
+func TestRDBAnalysisManagerParsesValkey92RDB(t *testing.T) {
+	cfg := NewDefaultConfig()
+	cfg.RDBAnalysisWorkspace = t.TempDir()
+	manager := NewRDBAnalysisManager(cfg)
+	defer manager.Close()
+
+	data, err := os.ReadFile(filepath.Join("..", "..", "third_party", "rdb", "core", "testdata", "valkey92.rdb"))
+	assert.MustNoError(t, err)
+	assert.Must(t, bytes.HasPrefix(data, []byte("VALKEY")))
+	assert.MustNoError(t, os.WriteFile(filepath.Join(cfg.RDBAnalysisWorkspace, "valkey92.rdb"), data, 0644))
+
+	job, err := manager.StartWorkspace("valkey92.rdb", RDBAnalysisOptions{TopN: 20})
+	assert.MustNoError(t, err)
+	done := waitRDBAnalysisJob(t, func() (*RDBAnalysisJob, error) {
+		return manager.Get(job.ID)
+	})
+	assert.Must(t, done.Status == RDBAnalysisStatusDone)
+	assert.Must(t, done.ObjectsRead == 15)
+
+	types := map[string]int64{}
+	for _, summary := range done.TypeSummary {
+		types[summary.Name] = summary.KeyCount
+	}
+	for typ, want := range map[string]int64{
+		"string": 3, "list": 2, "zset": 2, "hash": 3, "set": 3, "pathhash": 1, "stream": 1,
+	} {
+		assert.Must(t, types[typ] == want)
+	}
 }
 
 func TestRDBAnalysisManagerUploadGeneratesUUIDV7JobID(t *testing.T) {
@@ -321,8 +356,7 @@ func TestApiRDBAnalysisRemoteFetchRequiresXAuthBeforeOutbound(t *testing.T) {
 	defer server.Close()
 
 	addr := remoteFetchAddr(server)
-	assert.MustNoError(t, topom.CreateGroup(102))
-	assert.MustNoError(t, topom.GroupAddServer(102, "", addr))
+	seedGroupWithAddr(t, topom, 102, addr)
 
 	client := NewApiClient(topom.model.AdminAddr)
 	_, err := client.StartRDBAnalysisRemoteFetch(addr, RDBAnalysisOptions{})
@@ -356,6 +390,14 @@ func TestApiRDBAnalysisRemoteFetchRejectsInvalidServerAddr(t *testing.T) {
 	assert.Must(t, hits == 0)
 }
 
+// seedGroupWithAddr registers addr as the only server of group gid directly in
+// the store. The RDB remote-fetch tests model an HTTP export endpoint as a group
+// server, so they must bypass the Valkey admission handshake.
+func seedGroupWithAddr(t *testing.T, s *Topom, gid int, addr string) {
+	t.Helper()
+	contextCreateGroup(t, s, &models.Group{Id: gid, Servers: []*models.GroupServer{{Addr: addr}}})
+}
+
 func openRemoteFetchTopom(t *testing.T) *Topom {
 	t.Helper()
 	cfg := *config
@@ -387,8 +429,7 @@ func TestApiRDBAnalysisRemoteFetchStartsJob(t *testing.T) {
 	defer server.Close()
 
 	addr := remoteFetchAddr(server)
-	assert.MustNoError(t, topom.CreateGroup(100))
-	assert.MustNoError(t, topom.GroupAddServer(100, "", addr))
+	seedGroupWithAddr(t, topom, 100, addr)
 
 	client := newApiClient(topom)
 	id, err := client.StartRDBAnalysisRemoteFetch(addr, RDBAnalysisOptions{TopN: 5})
@@ -421,8 +462,7 @@ func TestApiRDBAnalysisRemoteFetchCleansUpWhenAnalysisLimitReached(t *testing.T)
 	defer server.Close()
 
 	addr := remoteFetchAddr(server)
-	assert.MustNoError(t, topom.CreateGroup(101))
-	assert.MustNoError(t, topom.GroupAddServer(101, "", addr))
+	seedGroupWithAddr(t, topom, 101, addr)
 
 	client := newApiClient(topom)
 	_, err := client.StartRDBAnalysisRemoteFetch(addr, RDBAnalysisOptions{})
@@ -453,8 +493,7 @@ func TestApiRDBAnalysisRemoteFetchRejectsFetchConcurrencyLimit(t *testing.T) {
 	defer server.Close()
 
 	addr := remoteFetchAddr(server)
-	assert.MustNoError(t, topom.CreateGroup(103))
-	assert.MustNoError(t, topom.GroupAddServer(103, "", addr))
+	seedGroupWithAddr(t, topom, 103, addr)
 
 	client := newApiClient(topom)
 	type result struct {

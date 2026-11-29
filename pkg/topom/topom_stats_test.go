@@ -204,7 +204,9 @@ func (s *fakeServer) defaultResponse(r *redis.Resp, multi *int) (*redis.Resp, bo
 		if len(r.Array) == 2 && strings.ToUpper(string(r.Array[1].Value)) == "KEYSPACE" {
 			return redis.NewBulkBytes([]byte("# Keyspace\r\n")), true
 		}
-		return redis.NewBulkBytes([]byte("#Fake Codis Server\r\nloading:0\r\nmaster_link_status:up\r\n")), true
+		return redis.NewBulkBytes([]byte("#Fake Codis Server\r\n" +
+			"server_name:valkey\r\nvalkey_version:9.2.1\r\nredis_version:7.2.4\r\n" +
+			"loading:0\r\nmaster_link_status:up\r\n")), true
 	case "MULTI":
 		assert.Must(s.t, *multi == 0)
 		(*multi)++

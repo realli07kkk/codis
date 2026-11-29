@@ -226,17 +226,20 @@ func TestSlotActionPrepared(x *testing.T) {
 	defer t.Close()
 
 	const gid1, gid2 = 200, 300
-	const server1 = "server1:port"
-	const server2 = "server2:port"
+
+	server1 := newFakeServer(x)
+	defer server1.Close()
+	server2 := newFakeServer(x)
+	defer server2.Close()
 
 	g1 := &models.Group{Id: gid1}
 	g1.Servers = []*models.GroupServer{
-		&models.GroupServer{Addr: server1},
+		&models.GroupServer{Addr: server1.Addr},
 	}
 	contextCreateGroup(x, t, g1)
 	g2 := &models.Group{Id: gid2}
 	g2.Servers = []*models.GroupServer{
-		&models.GroupServer{Addr: server2},
+		&models.GroupServer{Addr: server2.Addr},
 	}
 	contextCreateGroup(x, t, g2)
 
@@ -283,7 +286,7 @@ func TestSlotActionPrepared(x *testing.T) {
 
 	s := slots[sid]
 	assert.Must(x, s.Locked == false)
-	assert.Must(x, s.BackendAddr == server2 && s.MigrateFrom == server1)
+	assert.Must(x, s.BackendAddr == server2.Addr && s.MigrateFrom == server1.Addr)
 }
 
 func TestSlotActionMigrating(x *testing.T) {

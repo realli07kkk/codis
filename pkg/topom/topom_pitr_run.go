@@ -173,7 +173,7 @@ func (m *PitrManager) stepPrereq(ctx stdcontext.Context, job *PitrJob, deps Pitr
 // stepFeasibility confirms, before touching the server, that the truncate
 // timestamp actually falls inside the last AOF segment file's #TS: range and
 // that there is enough free disk for the snapshot. This front-loads the
-// majority of redis-check-aof's pre-ftruncate failures (ts not in last file,
+// majority of valkey-check-aof's pre-ftruncate failures (ts not in last file,
 // ts before all records, bad annotation) so they never reach the SHUTDOWN step.
 // Runs while the server is still UP; a failure touches nothing.
 func (m *PitrManager) stepFeasibility(ctx stdcontext.Context, job *PitrJob, deps PitrDeps) error {
@@ -184,10 +184,10 @@ func (m *PitrManager) stepFeasibility(ctx stdcontext.Context, job *PitrJob, deps
 	if len(segments) == 0 {
 		return errors.Errorf("feasibility: aof manifest %s has no segments", job.AofManifest)
 	}
-	// The "last segment" per redis-check-aof is the last INCR if any exist,
+	// The "last segment" per valkey-check-aof is the last INCR if any exist,
 	// otherwise the single BASE. We iterate in manifest order; the manifest
 	// lists BASE first then INCRs in seq order, so the last entry is the last
-	// file redis-check-aof will consider truncatable.
+	// file valkey-check-aof will consider truncatable.
 	lastFile := segments[len(segments)-1]
 	lastPath := filepath.Join(job.AofDir, lastFile)
 
@@ -199,7 +199,7 @@ func (m *PitrManager) stepFeasibility(ctx stdcontext.Context, job *PitrJob, deps
 		return errors.Errorf("feasibility: last aof segment %s has no #TS: annotations", lastFile)
 	}
 	// The truncate point must lie within the last file's range. A ts earlier
-	// than minTs means redis-check-aof would report "nothing before ts" on an
+	// than minTs means valkey-check-aof would report "nothing before ts" on an
 	// earlier file (and refuse, since it only truncates the last file); a ts
 	// later than maxTs is in the future / beyond recorded history.
 	if job.TruncateTs < minTs || job.TruncateTs > maxTs {
@@ -401,7 +401,7 @@ func (m *PitrManager) stepSnapshot(ctx stdcontext.Context, job *PitrJob, deps Pi
 		_ = os.RemoveAll(snapshotDir)
 		return errors.Trace(err)
 	}
-	// Copy only the last segment file (redis-check-aof only ftruncates it).
+	// Copy only the last segment file (valkey-check-aof only ftruncates it).
 	if err := copyFile(filepath.Join(job.AofDir, job.LastSegmentFile), filepath.Join(snapshotDir, job.LastSegmentFile)); err != nil {
 		_ = os.RemoveAll(snapshotDir)
 		return errors.Trace(err)
@@ -414,15 +414,15 @@ func (m *PitrManager) stepSnapshot(ctx stdcontext.Context, job *PitrJob, deps Pi
 	return nil
 }
 
-// stepTruncate runs `redis-check-aof --truncate-to-timestamp <ts> <manifest>`,
-// then re-stats the AOF dir and compares to PreStatSnapshot. Redis 8.6.3 treats
+// stepTruncate runs `valkey-check-aof --truncate-to-timestamp <ts> <manifest>`,
+// then re-stats the AOF dir and compares to PreStatSnapshot. Valkey 9.2 treats
 // --fix and --truncate-to-timestamp as mutually exclusive modes; timestamp mode
 // itself performs the in-place ftruncate. Passing --fix makes the tool exit with
 // its usage message and no truncation. A non-zero exit OR a detected drift in
 // any non-last file leaves the job failed with a restore-from-snapshot pointer.
 func (m *PitrManager) stepTruncate(ctx stdcontext.Context, job *PitrJob, deps PitrDeps) error {
 	// Use CommandContext so a cancel (Cancel/Remove/Close) actually kills the
-	// redis-check-aof child instead of leaving it running to ftruncate the AOF
+	// valkey-check-aof child instead of leaving it running to ftruncate the AOF
 	// after the job is reported cancelled.
 	cmd := exec.CommandContext(ctx, m.redisCheckBin,
 		"--truncate-to-timestamp", strconv.FormatInt(job.TruncateTs, 10),
@@ -435,14 +435,14 @@ func (m *PitrManager) stepTruncate(ctx stdcontext.Context, job *PitrJob, deps Pi
 		// path. Otherwise the server is DOWN and the AOF may be in an unknown
 		// state; do NOT auto-restart: surface the snapshot dir to restore.
 		if ctx.Err() != nil {
-			return errors.Errorf("redis-check-aof cancelled (AOF state uncertain, server is down)\nsnapshot kept at %s: %v", job.SnapshotDir, ctx.Err())
+			return errors.Errorf("%s cancelled (AOF state uncertain, server is down)\nsnapshot kept at %s: %v", m.redisCheckBin, job.SnapshotDir, ctx.Err())
 		}
-		return errors.Errorf("redis-check-aof failed (server is down): %v\noutput: %s\nrestore from snapshot %s then restart",
-			err, truncateOutput(out), job.SnapshotDir)
+		return errors.Errorf("%s failed (server is down): %v\noutput: %s\nrestore from snapshot %s then restart",
+			m.redisCheckBin, err, truncateOutput(out), job.SnapshotDir)
 	}
 
 	// Post-truncate drift check: re-stat the AOF dir and compare. Only the last
-	// segment file should have changed (redis-check-aof only ftruncates it). Any
+	// segment file should have changed (valkey-check-aof only ftruncates it). Any
 	// other file changing means the tool's behavior diverged from our model
 	// (version drift / bug) — treat as uncertain, keep the snapshot, alert.
 	postStat, err := statPitrAofDir(job.AofDir)
@@ -468,7 +468,7 @@ func (m *PitrManager) stepTruncate(ctx stdcontext.Context, job *PitrJob, deps Pi
 		}
 	}
 	// Reverse compare: every file present before truncate. A pre-existing file
-	// missing after truncate (deletion) is also drift — redis-check-aof must
+	// missing after truncate (deletion) is also drift — valkey-check-aof must
 	// never delete any AOF file.
 	for name := range preStat {
 		if _, ok := postStat[name]; !ok {
@@ -478,7 +478,7 @@ func (m *PitrManager) stepTruncate(ctx stdcontext.Context, job *PitrJob, deps Pi
 	return nil
 }
 
-// truncateOutput trims redis-check-aof output to a reasonable size for the job
+// truncateOutput trims valkey-check-aof output to a reasonable size for the job
 // error message.
 func truncateOutput(out []byte) string {
 	const max = 512

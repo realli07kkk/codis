@@ -29,6 +29,8 @@ func SizeOfObject(obj model.RedisObject) int {
 		size += sizeOfZSetObject(o)
 	case *model.StreamObject:
 		size += sizeOfStreamObject(o)
+	case *model.PathHashObject:
+		size += sizeOfPathHashObject(o)
 	}
 	return size
 }

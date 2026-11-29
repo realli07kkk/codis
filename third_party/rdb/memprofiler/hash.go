@@ -22,6 +22,21 @@ func hashtableOverhead(size int) int {
 	return 4 + 7*sizeOfLong() + 4*sizeOfPointer() + nextPower(size)*sizeOfPointer()*3/2
 }
 
+func sizeOfPathHashObject(obj *model.PathHashObject) int {
+	// One radix-tree node reference per path plus one hash payload per path.
+	size := len(obj.Paths) * sizeOfPointer()
+	for path, fields := range obj.Paths {
+		size += sizeOfString(path)
+		size += hashtableOverhead(len(fields))
+		for k, v := range fields {
+			size += hashTableEntryOverhead()
+			size += sizeOfString(k)
+			size += sizeOfString(unsafeBytes2Str(v))
+		}
+	}
+	return size
+}
+
 func sizeOfHashObject(obj *model.HashObject) int {
 	if obj.GetEncoding() == model.ZipListEncoding {
 		extra := obj.Extra.(*model.ZiplistDetail)

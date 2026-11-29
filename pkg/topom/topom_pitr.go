@@ -65,7 +65,7 @@ type PitrStep struct {
 }
 
 // pitrFileStat is the pre/post truncate snapshot of a single AOF directory
-// entry, used to detect redis-check-aof behavior drift (any non-last file
+// entry, used to detect valkey-check-aof behavior drift (any non-last file
 // changing after truncate means our model of the tool no longer holds).
 type pitrFileStat struct {
 	Size  int64
@@ -261,7 +261,7 @@ func (m *PitrManager) Enabled() bool {
 	return m.enabled
 }
 
-// RedisCheckAofBin reports the resolved absolute path to redis-check-aof.
+// RedisCheckAofBin reports the resolved absolute path to valkey-check-aof.
 func (m *PitrManager) RedisCheckAofBin() string {
 	return m.redisCheckBin
 }
@@ -281,7 +281,7 @@ func (m *PitrManager) Create(productName, serverAddr string, truncateTs int64, d
 		m.mu.Unlock()
 		return nil, errors.New("pitr is disabled")
 	}
-	// Verify redis-check-aof is present and executable before accepting the
+	// Verify valkey-check-aof is present and executable before accepting the
 	// job. Failing here (synchronously, before any side effect) is far better
 	// than failing mid-state-machine after SHUTDOWN. We check it is a regular
 	// file with an executable bit — a non-executable file would otherwise be
@@ -289,11 +289,11 @@ func (m *PitrManager) Create(productName, serverAddr string, truncateTs int64, d
 	// already shut down.
 	if m.redisCheckBin == "" {
 		m.mu.Unlock()
-		return nil, errors.New("pitr redis-check-aof binary not configured")
+		return nil, errors.New("pitr valkey-check-aof binary not configured")
 	}
 	if !pitrBinExecutable(m.redisCheckBin) {
 		m.mu.Unlock()
-		return nil, errors.Errorf("pitr redis-check-aof binary not found or not executable: %s", m.redisCheckBin)
+		return nil, errors.Errorf("pitr valkey-check-aof binary not found or not executable: %s", m.redisCheckBin)
 	}
 	if err := m.checkConcurrentLimitLocked(); err != nil {
 		m.mu.Unlock()

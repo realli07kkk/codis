@@ -253,6 +253,14 @@ func TestGroupAddServerSyncsStoredACL(x *testing.T) {
 	assert.MustNoError(x, err)
 
 	server := redistest.NewServer(x, func(args []string) *redistest.Resp {
+		switch {
+		case strings.EqualFold(args[0], "INFO"):
+			return redistest.Bulk("# Server\r\nserver_name:valkey\r\nvalkey_version:9.2.1\r\nredis_version:7.2.4\r\n")
+		case strings.EqualFold(args[0], "SLOTSINFO"):
+			// The shared admission check now validates the SLOTSINFO reply
+			// shape, so answer with one well-formed [slot, size] entry.
+			return redistest.Array(redistest.Array(redistest.Int("0"), redistest.Int("0")))
+		}
 		return redistest.OK()
 	})
 

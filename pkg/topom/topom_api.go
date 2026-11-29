@@ -492,18 +492,8 @@ func (s *apiServer) GroupAddServer(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	dc := req.PathValue("datacenter")
-	c, err := redis.NewClientWithAuthIdentity(addr, s.topom.Config().BackendAuthIdentity(), time.Second)
-	if err != nil {
-		log.WarnErrorf(err, "create redis client to %s failed", addr)
-		s.writeError(w, err)
-		return
-	}
-	defer c.Close()
-	if _, err := c.SlotsInfo(); err != nil {
-		log.WarnErrorf(err, "redis %s check slots-info failed", addr)
-		s.writeError(w, err)
-		return
-	}
+	// GroupAddServer runs the shared Valkey codis-server admission check, so the
+	// REST entry needs no second, separately implemented probe here.
 	if err := s.topom.GroupAddServer(gid, dc, addr); err != nil {
 		s.writeError(w, err)
 		return

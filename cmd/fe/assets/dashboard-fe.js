@@ -449,6 +449,10 @@ dashboard.factory('ClusterStore', ['Api', '$q', '$rootScope', function (Api, $q,
                 var maxMemory = numeric(stats.maxmemory);
                 var keyCount = dbKeys(stats);
                 var master = stats.master_addr ? stats.master_addr + ':' + (stats.master_link_status || 'unknown') : 'NO:ONE';
+                var valkeyVersion = stats.valkey_version || (wrapper && wrapper.valkey_version) || '';
+                var redisVersion = stats.redis_version || (wrapper && wrapper.redis_version) || '';
+                var version = valkeyVersion || redisVersion;
+                var engine = version ? (valkeyVersion || stats.server_name === 'valkey' ? 'Valkey ' : 'Redis ') + version : '';
                 var normalized = angular.extend({}, server, {
                     name: server.server,
                     status: serverStatus(wrapper),
@@ -456,6 +460,8 @@ dashboard.factory('ClusterStore', ['Api', '$q', '$rootScope', function (Api, $q,
                     maxMemory: maxMemory,
                     keys: keyCount,
                     master: master,
+                    version: version,
+                    engine: engine,
                     runId: stats.run_id || '',
                     isPrimary: index === 0,
                     masterHealthy: index === 0 ? master === 'NO:ONE' : master === model.servers[0].server + ':up',
