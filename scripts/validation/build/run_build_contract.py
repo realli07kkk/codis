@@ -48,7 +48,8 @@ VERSION_BINARIES = (
     "codis-ha",
     "codis-shake",
     "codis-server",
-    "redis-check-aof",
+    "valkey-cli",
+    "valkey-check-aof",
 )
 
 HELP_BINARIES = (
@@ -88,7 +89,15 @@ PLATFORM_BINARIES = (
 PLATFORM_FILES = ("dashboard.toml", "proxy.toml")
 PLATFORM_DIRS = ("assets",)
 
-REDIS8_MARKER = "v=8."
+VALKEY_VERSION = "9.2.1"
+
+# Every server-side artifact must report the Valkey engine version; the tool
+# names are asserted too so a leftover redis-* copy cannot pass silently.
+VERSION_MARKERS = (
+    ("codis-server", ("Valkey", "v={}".format(VALKEY_VERSION))),
+    ("valkey-check-aof", ("valkey-check-aof", "v={}".format(VALKEY_VERSION))),
+    ("valkey-cli", ("valkey-cli", VALKEY_VERSION)),
+)
 
 CASES = (
     "build-all",
@@ -289,11 +298,23 @@ def case_binaries_version(evidence, repo, workdir):
         if not first_lines:
             case.fail("no binary supports --version")
             return
-        server_line = first_lines.get("codis-server")
-        if server_line is None:
-            case.fail("codis-server --version did not work, cannot assert Redis 8")
-        elif REDIS8_MARKER not in server_line:
-            case.fail("codis-server is not Redis 8: {!r}".format(server_line))
+        problems = []
+        for name, markers in VERSION_MARKERS:
+            line = first_lines.get(name)
+            if line is None:
+                problems.append("{} --version did not work".format(name))
+                continue
+            missing = [marker for marker in markers if marker not in line]
+            if missing:
+                problems.append(
+                    "{} is not Valkey {}: {!r} (missing {})".format(
+                        name, VALKEY_VERSION, line, ", ".join(missing)
+                    )
+                )
+            else:
+                case.step("{} reports Valkey {}".format(name, VALKEY_VERSION), first_line=line)
+        if problems:
+            case.fail("; ".join(problems))
 
 
 def case_default_config(evidence, repo, workdir, case_id, binary, config_relpath):

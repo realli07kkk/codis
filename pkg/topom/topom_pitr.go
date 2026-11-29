@@ -232,7 +232,7 @@ type pitrServerLock struct {
 func NewPitrManager(config *Config) *PitrManager {
 	redisCheckBin := config.PitrRedisCheckAofBin
 	if redisCheckBin == "" {
-		redisCheckBin = "bin/redis-check-aof"
+		redisCheckBin = "bin/valkey-check-aof"
 	}
 	if abs, err := filepath.Abs(redisCheckBin); err == nil {
 		redisCheckBin = abs

@@ -65,9 +65,9 @@ rdb_analysis_remote_fetch_max_concurrent = 1
 
 # Set configs for PITR (point-in-time recovery) jobs.
 # pitr_enabled default false; enable only on a dashboard that shares a
-# filesystem with the target Redis 8 Codis Servers and can run redis-check-aof.
+# filesystem with the target Valkey 9.2 Codis Servers and can run valkey-check-aof.
 pitr_enabled = false
-pitr_redis_check_aof_bin = "bin/redis-check-aof"
+pitr_redis_check_aof_bin = "bin/valkey-check-aof"
 pitr_max_concurrent_jobs = 1
 pitr_job_timeout = "30m"
 pitr_restart_command = ""
