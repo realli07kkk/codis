@@ -28,8 +28,8 @@ REQUIRED_BINARIES = [
     "codis-proxy",
     "codis-server",
     "codis-fe",
-    "redis-cli",
-    "redis-check-aof",
+    "valkey-cli",
+    "valkey-check-aof",
 ]
 
 SLOT_COUNT = 1024
@@ -199,7 +199,7 @@ def write_pitr_restart_script(path, repo, masters, default_probe="127.0.0.1"):
         "# the one that stopped answering PING.",
         "set -u",
         "REPO={}".format(_sh_quote(str(repo))),
-        'CLI="$REPO/bin/redis-cli"',
+        'CLI="$REPO/bin/valkey-cli"',
         'SRV="$REPO/bin/codis-server"',
         'cd "$REPO" || exit 1',
         "",

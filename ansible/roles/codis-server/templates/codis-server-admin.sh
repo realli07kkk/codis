@@ -14,7 +14,7 @@ CODIS_SERVER_PID_FILE={{ codis_server_workdir }}/redis_{{ codis_server_port }}.p
 CODIS_SERVER_LOG_FILE={{ codis_server_workdir }}/redis_{{ codis_server_port }}.log
 CODIS_SERVER_DAEMON_FILE=$CODIS_LOG_DIR/codis-server.out
 
-CODIS_SERVER_CONF_FILE=$CODIS_CONF_DIR/redis.conf
+CODIS_SERVER_CONF_FILE=$CODIS_CONF_DIR/valkey.conf
 
 echo $CODIS_SERVER_CONF_FILE
 

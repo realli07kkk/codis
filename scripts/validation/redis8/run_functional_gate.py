@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
-"""Orchestrate the Redis 8 functional gates on a real machine.
+"""Orchestrate the Codis functional gates on a real machine.
 
-Cases: build-all, gotest, tcl-codis and e2e-local. Every case is recorded in one
-Evidence JSON file; the exit code follows the evidence status (0 passed, 1
-failed, 2 blocked), except that a case skipped through ``--skip-build`` or a
-group left out by ``--only`` does not downgrade a run without failures or
-blockers.
+Cases: build-all, gotest, gate-artifacts, tcl-codis and e2e-local. Every case is
+recorded in one Evidence JSON file; the exit code follows the evidence status
+(0 passed, 1 failed, 2 blocked), except that a case skipped through
+``--skip-build`` or a group left out by ``--only`` does not downgrade a run
+without failures or blockers.
+
+Two gates are available: ``valkey`` (default) drives bin/codis-server with
+bin/valkey-cli / bin/valkey-benchmark and config/valkey.conf; ``redis8`` is the
+legacy baseline built by ``make codis-server-redis8`` (bin/codis-server-redis8,
+bin/redis-cli-redis8, bin/redis-benchmark-redis8, config/redis8.conf) whose Codis
+Tcl suites live under extern/redis-8.6.3.
 """
 
 import argparse
@@ -20,6 +26,29 @@ import vlib
 
 REPO_FEATURE = "redis8-functional-gate"
 SCOPE = "functional gates only; performance and formal cutover verdict are out of scope"
+
+GATES = {
+    "valkey": {
+        "label": "Valkey 9.2.1 (default)",
+        "server": "bin/codis-server",
+        "cli": "bin/valkey-cli",
+        "benchmark": "bin/valkey-benchmark",
+        "server_conf": "config/valkey.conf",
+        "tcl_root": None,
+        "build_argv": ["make", "build-all"],
+    },
+    "redis8": {
+        "label": "Redis 8.6.3 legacy baseline (explicit only)",
+        "server": "bin/codis-server-redis8",
+        "cli": "bin/redis-cli-redis8",
+        "benchmark": "bin/redis-benchmark-redis8",
+        "server_conf": "config/redis8.conf",
+        "tcl_root": "extern/redis-8.6.3",
+        "build_argv": ["make", "codis-server-redis8"],
+    },
+}
+GATE_CHOICES = tuple(sorted(GATES))
+DEFAULT_GATE = "valkey"
 
 GROUPS = ("build", "gotest", "tcl", "e2e")
 
@@ -44,9 +73,30 @@ TCL_INSTALL_HINT = (
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        description="Run the Redis 8 Codis functional gates and write Evidence JSON."
+        description="Run the Codis functional gates and write Evidence JSON.",
+        epilog=(
+            "gates: --gate valkey (default) drives bin/codis-server (Valkey 9.2.1) "
+            "with bin/valkey-cli and config/valkey.conf; --gate redis8 (alias "
+            "--baseline redis8) drives the legacy `make codis-server-redis8` "
+            "artifacts (bin/codis-server-redis8, bin/redis-cli-redis8, "
+            "config/redis8.conf) and the Codis Tcl suites under extern/redis-8.6.3."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--repo", help="repository root (default: auto-detected)")
+    parser.add_argument(
+        "--gate",
+        choices=GATE_CHOICES,
+        default=DEFAULT_GATE,
+        help="backend gate (default: valkey; redis8 is the explicit legacy baseline)",
+    )
+    parser.add_argument(
+        "--baseline",
+        dest="gate",
+        choices=("redis8",),
+        default=argparse.SUPPRESS,
+        help="alias of --gate redis8 (legacy Redis 8.6.3 baseline)",
+    )
     parser.add_argument(
         "--output",
         help="evidence path (default: <repo>/.runtime/realmachine/redis8-gate-<run-id>.json)",
@@ -57,7 +107,7 @@ def build_parser():
         choices=("all",) + GROUPS,
         help="run only these groups (repeatable); default: all",
     )
-    parser.add_argument("--skip-build", action="store_true", help="do not run make build-all")
+    parser.add_argument("--skip-build", action="store_true", help="do not run the gate's build target")
     parser.add_argument(
         "--etcd-bin",
         help="etcd 3.7.x binary for the e2e cluster (default: $ETCD_BIN, PATH, .runtime/tools)",
@@ -96,14 +146,39 @@ def record(case, result, log_path):
     return result
 
 
-def run_tcl(evidence, repo, log_path):
-    with evidence.case("tcl-codis", "Redis 8 Codis Tcl suites") as case:
+def check_artifacts(evidence, repo, gate):
+    """Assert the selected gate's binaries and config exist before e2e runs."""
+    spec = GATES[gate]
+    names = [spec["server"], spec["cli"], spec["benchmark"], spec["server_conf"]]
+    if spec["tcl_root"]:
+        names.append(spec["tcl_root"] + "/runtest")
+    with evidence.case("gate-artifacts", "gate artifacts exist ({})".format(gate)) as case:
+        case.set(gate=gate, artifacts=names)
+        missing = [name for name in names if not (repo / name).is_file()]
+        if missing:
+            case.fail(
+                "missing {} artifacts: {} (build them with `{}`)".format(
+                    gate, ", ".join(missing), spec["build_target"]
+                )
+            )
+
+
+def run_tcl(evidence, repo, log_path, gate):
+    spec = GATES[gate]
+    with evidence.case("tcl-codis", "Codis Tcl suites ({})".format(gate)) as case:
+        case.set(gate=gate, tcl_root=spec["tcl_root"])
+        if not spec["tcl_root"]:
+            case.skip(
+                "no Codis Tcl suites in extern/valkey-9.2.1; they live in the legacy "
+                "Redis 8.6.3 tree (--gate redis8)"
+            )
+            return
         tclsh = shutil.which("tclsh")
         case.set(tclsh=tclsh)
         if not tclsh:
             case.blocked(TCL_INSTALL_HINT)
             return
-        redis_root = repo / "extern" / "redis-8.6.3"
+        redis_root = repo / spec["tcl_root"]
         if not (redis_root / "runtest").is_file():
             case.blocked("{} is missing; unpack the Redis 8 sources first".format(redis_root / "runtest"))
             return
@@ -132,8 +207,11 @@ def run_tcl(evidence, repo, log_path):
             case.fail("runtest output does not contain 'All tests passed' (see {})".format(log_path))
 
 
-def run_e2e(evidence, repo, workdir, keep_temp, etcd_bin=None):
-    with evidence.case("e2e-local", "Codis cluster e2e on a single-member etcd (scripts/redis8_local_validation.py)") as case:
+def run_e2e(evidence, repo, workdir, keep_temp, gate, etcd_bin=None):
+    with evidence.case(
+        "e2e-local",
+        "Codis cluster e2e on a single-member etcd ({} gate via scripts/redis8_local_validation.py)".format(gate),
+    ) as case:
         script = repo / "scripts" / "redis8_local_validation.py"
         if not script.is_file():
             case.blocked("{} is missing".format(script))
@@ -145,6 +223,8 @@ def run_e2e(evidence, repo, workdir, keep_temp, etcd_bin=None):
             "scripts/redis8_local_validation.py",
             "--only",
             "e2e",
+            "--gate",
+            gate,
             "--output",
             str(evidence_path),
         ]
@@ -174,9 +254,9 @@ def final_exit_code(evidence):
 
     ``--skip-build`` and the groups left out by ``--only`` are explicit
     operator choices (the suite always passes ``--skip-build`` because the
-    build step already ran ``make build-all``), so a green run must not report
-    exit 2 the way vlib's default "any skipped case -> 2" rule would. Failed
-    or blocked cases keep their usual non-zero exit code.
+    build step already ran the gate's build target), so a green run must not
+    report exit 2 the way vlib's default "any skipped case -> 2" rule would.
+    Failed or blocked cases keep their usual non-zero exit code.
     """
     states = [case.status for case in evidence.cases]
     if any(state == "failed" for state in states) or any(state == "blocked" for state in states):
@@ -213,6 +293,14 @@ def main(argv=None):
     bin_version = vlib.read_text(bin_dir / "version").strip().replace("\n", "; ")
     evidence.note("bin/version: {}".format(bin_version or "<missing>"))
     evidence.note("log directory: {}".format(workdir))
+    evidence.note("gate: {} — {}".format(args.gate, GATES[args.gate]["label"]))
+    evidence.note(
+        "gate artifacts: {}".format(
+            ", ".join(
+                [GATES[args.gate][key] for key in ("server", "cli", "benchmark", "server_conf")]
+            )
+        )
+    )
 
     def run_all():
         workdir.mkdir(parents=True, exist_ok=True)
@@ -221,16 +309,17 @@ def main(argv=None):
         vlib.log("selected groups: {}".format(", ".join(sorted(selected))))
 
         if "build" in selected:
-            with evidence.case("build-all", "make build-all") as case:
+            spec = GATES[args.gate]
+            with evidence.case("build-all", " ".join(spec["build_argv"])) as case:
                 log_path = workdir / "build-all.log"
                 if args.skip_build:
-                    case.set(command="make build-all", log=str(log_path))
+                    case.set(command=" ".join(spec["build_argv"]), log=str(log_path))
                     case.skip("--skip-build")
                 else:
                     result = record(
                         case,
                         vlib.run(
-                            ["make", "build-all"],
+                            spec["build_argv"],
                             cwd=repo,
                             timeout=BUILD_TIMEOUT,
                             check=False,
@@ -240,8 +329,10 @@ def main(argv=None):
                     )
                     if result["returncode"] != 0:
                         case.fail(
-                            "make build-all exited {}: {}".format(
-                                result["returncode"], result["stderr"].strip()[:1000]
+                            "{} exited {}: {}".format(
+                                " ".join(spec["build_argv"]),
+                                result["returncode"],
+                                result["stderr"].strip()[:1000],
                             )
                         )
 
@@ -267,10 +358,12 @@ def main(argv=None):
                     )
 
         if "tcl" in selected:
-            run_tcl(evidence, repo, workdir / "tcl-codis.log")
+            run_tcl(evidence, repo, workdir / "tcl-codis.log", args.gate)
+
+        check_artifacts(evidence, repo, args.gate)
 
         if "e2e" in selected:
-            run_e2e(evidence, repo, workdir, args.keep_temp, args.etcd_bin)
+            run_e2e(evidence, repo, workdir, args.keep_temp, args.gate, args.etcd_bin)
 
         return final_exit_code(evidence)
 

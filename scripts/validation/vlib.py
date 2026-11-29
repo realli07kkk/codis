@@ -390,7 +390,7 @@ class Resp(object):
 
     Supports ``+`` (simple string), ``-`` (error), ``:`` (integer), ``$`` (bulk
     string) and ``*`` (array). Used for QPS bursts and ACL probes so that the
-    hot loop never forks ``redis-cli``.
+    hot loop never forks ``valkey-cli``.
     """
 
     def __init__(self, host, port, timeout=5):
@@ -474,7 +474,7 @@ class Resp(object):
 
 
 class CliOutput(str):
-    """``redis-cli`` stdout that still carries the process result.
+    """``valkey-cli`` stdout that still carries the process result.
 
     It is a ``str`` so callers can compare/``.strip()`` it directly, while
     ``.returncode``/``.stderr``/``.result`` expose the underlying ``run()``
@@ -490,10 +490,10 @@ class CliOutput(str):
 
 
 def redis_cli(bin_dir, addr, *args, db=None, user=None, password=None, timeout=15, check=True):
-    """Invoke ``<repo>/bin/redis-cli`` and return its stdout as ``CliOutput``."""
+    """Invoke ``<repo>/bin/valkey-cli`` and return its stdout as ``CliOutput``."""
     bin_dir = Path(bin_dir)
     host, port = split_addr(addr)
-    command = [str(bin_dir / "redis-cli"), "-h", host, "-p", str(port), "--raw"]
+    command = [str(bin_dir / "valkey-cli"), "-h", host, "-p", str(port), "--raw"]
     if user is not None or password is not None:
         command.append("--no-auth-warning")
         if user is not None:
@@ -1578,7 +1578,7 @@ def render_dashboard_conf(
         'rdb_analysis_remote_fetch_timeout = "30m"',
         "rdb_analysis_remote_fetch_max_concurrent = 1",
         "pitr_enabled = {}".format(_toml_bool(pitr_enabled)),
-        'pitr_redis_check_aof_bin = "bin/redis-check-aof"',
+        'pitr_redis_check_aof_bin = "bin/valkey-check-aof"',
         "pitr_max_concurrent_jobs = 1",
         'pitr_job_timeout = "30m"',
         "pitr_restart_command = {}".format(_toml_string(pitr_restart_command or "")),

@@ -14,7 +14,7 @@
 | `make codis-dashboard` | 只构建 dashboard，并用新二进制重写 `config/dashboard.toml` |
 | `make codis-proxy` | 只构建 proxy（带 `cgo_jemalloc`），并重写 `config/proxy.toml`；Linux 上会先跑 `jemalloc-config` |
 | `make codis-shake` | 构建数据迁移 worker `bin/codis-shake` |
-| `make codis-server` | 构建内嵌 Redis 8，产出 `bin/codis-server` 与 `redis-*` helper，并重写 `config/redis.conf`、`config/sentinel.conf` |
+| `make codis-server` | 构建内嵌 Redis 8，产出 `bin/codis-server` 与 `valkey-*` helper，并重写 `config/valkey.conf`、`config/sentinel.conf` |
 | `make codis-server-redis8` | 以 `codis-server` 为前提，额外产出 `bin/*-redis8` 与 `config/redis8.conf`、`config/sentinel8.conf` |
 | `make build-platforms` / `make release-platforms` | 按 `TARGET_PLATFORMS` 矩阵构建平台产物到 `bin/<os>-<arch>/` |
 | `make build-no-redis-platform` | 只构建 Go 入口与 FE assets 到 `bin/<os>-<arch>-no-redis/`，不含 Redis Server |
@@ -24,7 +24,7 @@
 几个容易踩到的行为：
 
 - `make codis-proxy` 和 `make codis-dashboard` 会顺带刷新对应默认配置文件，配置文件格式属于对外契约，不要随手改动。
-- `make codis-server` 生成 `config/redis.conf` 时会在 `databases` 行后注入 `codis-enabled yes`（1024 slot 模式）和 `codis-migration-auth-user` / `codis-migration-auth-pass` 空占位，并校验注入结果；`config/sentinel.conf` 由 Redis 8 的 `sentinel.conf` 注释掉 `sentinel` 行后生成。这两份文件是生成物，改配置模板请改 `extern/redis-8.6.3` 下的原始文件。
+- `make codis-server` 生成 `config/valkey.conf` 时会在 `databases` 行后注入 `codis-enabled yes`（1024 slot 模式）和 `codis-migration-auth-user` / `codis-migration-auth-pass` 空占位，并校验注入结果；`config/sentinel.conf` 由 Valkey 9.2.1 的 `sentinel.conf` 注释掉 `sentinel` 行后生成。这两份文件是生成物，改配置模板请改 `extern/valkey-9.2.1` 下的原始文件。
 - Go 单组件 target 依赖 `codis-deps`，创建 `bin/`、`config/`、`scripts/tmp/` 并用 `version` 脚本生成 `bin/version` 与 `bin/version.ldflags`。`codis-server` target 直接构建内嵌 Redis。
 
 绕过 make 直接构建单个组件也能跑通，代价是不会刷新默认配置，适合快速验证：
@@ -45,9 +45,9 @@ go build -tags cgo_jemalloc -o bin/codis-proxy ./cmd/proxy
 - **jemalloc 走本地 replace。** `pkg/utils/unsafe2` 在 `cgo_jemalloc` build tag 下 import `github.com/spinlock/jemalloc-go`，`go.mod` 用 `replace github.com/spinlock/jemalloc-go => ./third_party/jemalloc-go` 指向本地副本；相关修改改 `third_party/jemalloc-go`，不要改 vendor 副本或 module cache 里的文件。Linux 上构建 proxy 前会先执行 `make -C third_party/jemalloc-go -f config.mk config` 生成 jemalloc 配置。
 - **RDB 解析同样是本地 fork。** `replace github.com/hdt3213/rdb => ./third_party/rdb` 引入了 Redis 8 RDB version 13 与 stream IDMP 解析，升级该库时要连同本地补丁一起考虑。
 
-## 编译 codis-server（内嵌 Redis 8）
+## 编译 codis-server（内嵌 Valkey 9.2.1）
 
-`make codis-server` 进入 `extern/redis-8.6.3` 用 `make -j4` 构建上游 Redis 8，然后拷贝 `redis-server`、`redis-benchmark`、`redis-cli`、`redis-sentinel`、`redis-check-aof`、`redis-check-rdb` 到 `bin/`。
+`make codis-server` 进入 `extern/valkey-9.2.1` 用 `make -j4` 构建上游 Valkey 9.2.1，然后拷贝 `valkey-server`、`valkey-benchmark`、`valkey-cli`、`valkey-sentinel`、`valkey-check-aof`、`valkey-check-rdb` 到 `bin/`。旧的 Redis 8.6.3 基线仍由 `make codis-server-redis8` 从 `extern/redis-8.6.3` 构建。
 
 ### 依赖工具链
 
@@ -125,7 +125,7 @@ make build-no-redis-platform TARGET_OS=darwin TARGET_ARCH=arm64
 
 ## 真机验证脚本
 
-[`../scripts/validation/build/run_build_contract.py`](../scripts/validation/build/run_build_contract.py) 校验本文提到的构建目标与 CLI 契约，共 8 个 case：`build-all`（`make build-all`）、`binaries-version`（每个产物 `--version`，并断言 `codis-server` 是 Redis 8）、`default-config-dashboard` / `default-config-proxy`（`--default-config` 输出与 `config/dashboard.toml`、`config/proxy.toml` 逐行一致）、`help-no-legacy-coordinator`（各组件 `--help` 不出现旧 coordinator 选项 token）、`legacy-option-rejected`（`--filesystem` / `--zookeeper` 在解析阶段被拒并给出旧线 SHA）、`platform-no-redis-host`（host 平台 `make build-no-redis-platform` 的产物清单）、`gotest`（可选，需 `--with-gotest`）。它只做 host 平台：跨平台产物仍依赖目标工具链（`ALLOW_CROSS_FULL_BUILD=1` + `PLATFORM_CC_<os>_<arch>`），不覆盖运行期行为、性能与交叉 C 工具链构建。
+[`../scripts/validation/build/run_build_contract.py`](../scripts/validation/build/run_build_contract.py) 校验本文提到的构建目标与 CLI 契约，共 8 个 case：`build-all`（`make build-all`）、`binaries-version`（每个产物 `--version`，并断言 `codis-server` 是 Valkey 9.2.1）、`default-config-dashboard` / `default-config-proxy`（`--default-config` 输出与 `config/dashboard.toml`、`config/proxy.toml` 逐行一致）、`help-no-legacy-coordinator`（各组件 `--help` 不出现旧 coordinator 选项 token）、`legacy-option-rejected`（`--filesystem` / `--zookeeper` 在解析阶段被拒并给出旧线 SHA）、`platform-no-redis-host`（host 平台 `make build-no-redis-platform` 的产物清单）、`gotest`（可选，需 `--with-gotest`）。它只做 host 平台：跨平台产物仍依赖目标工具链（`ALLOW_CROSS_FULL_BUILD=1` + `PLATFORM_CC_<os>_<arch>`），不覆盖运行期行为、性能与交叉 C 工具链构建。
 
 实测差异：`codis-admin` 不支持 `--version`，脚本按实测把它归入 `unsupported_version_flag` 列表，不判失败。性能基线由 [`../scripts/validation/perf/run_benchmark.py`](../scripts/validation/perf/run_benchmark.py) 只记录直连与经 proxy 的吞吐 / p99，不判阈值，两者都不能替代真机基线。
 

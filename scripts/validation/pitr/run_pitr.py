@@ -580,7 +580,7 @@ def case_precheck(evidence, ctx):
             problems.append("cluster.json features.pitr is false")
         if not features.get("aof"):
             problems.append("cluster.json features.aof is false")
-        checker = ctx.bin_dir / "redis-check-aof"
+        checker = ctx.bin_dir / "valkey-check-aof"
         case.set(redis_check_aof=str(checker), redis_check_aof_exists=checker.is_file())
         if not checker.is_file():
             problems.append("{} is missing".format(checker))
@@ -1164,7 +1164,7 @@ def case_lock_until_remove(evidence, ctx):
 
 def case_cancel_in_truncate(evidence, ctx):
     with evidence.case(
-        "pitr-cancel-in-truncate", "cancel while redis-check-aof truncates"
+        "pitr-cancel-in-truncate", "cancel while valkey-check-aof truncates"
     ) as case:
         case.skip(
             "S17 (cancel-during-truncate semantics) is not finalized: today the job "

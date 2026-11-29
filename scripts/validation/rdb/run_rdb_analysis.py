@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Real-machine validation of RDB Analysis (remote fetch / upload / workspace).
 
-Covers the Redis 8 Codis Server RDB HTTP export and the three dashboard inputs
+Covers the Valkey 9.2 Codis Server RDB HTTP export and the three dashboard inputs
 that feed the same parser: ``remote-http:`` (dashboard pulls ``GET
 /codis/rdb/latest`` from a server in the current product), ``upload:`` (browser
 style multipart upload) and ``workspace:`` (a path under
@@ -46,6 +46,11 @@ DEFAULT_OPTIONS = {
 WORKSPACE_RE = re.compile(r'^\s*rdb_analysis_workspace\s*=\s*"([^"]*)"', re.M)
 REMOTE_ENABLED_RE = re.compile(r"^\s*rdb_analysis_remote_fetch_enabled\s*=\s*true\s*$", re.M)
 REMOTE_AUTH_RE = re.compile(r'^\s*rdb_analysis_remote_fetch_auth\s*=\s*"([^"]*)"', re.M)
+# Valkey writes the RDB header as "VALKEY" + a 3-digit RDB version, e.g.
+# "VALKEY081" for RDB version 8. The legacy Redis 8.6.3 baseline
+# (``make codis-server-redis8``, "REDIS0013") is a different binary that this
+# script never starts, so only the Valkey header is accepted.
+RDB_MAGIC_RE = re.compile(r"VALKEY\d{3}")
 
 
 # ---------------------------------------------------------------------------
@@ -564,7 +569,7 @@ def case_export_direct(evidence, ctx):
             with_auth={
                 "http_status": status,
                 "bytes": len(body),
-                "magic": body[:5].decode("utf-8", "replace"),
+                "magic": body[:9].decode("utf-8", "replace"),
                 "content_disposition": lower.get("content-disposition"),
                 "mtime": lower.get("x-codis-rdb-mtime"),
                 "content_length": lower.get("content-length"),
@@ -580,8 +585,9 @@ def case_export_direct(evidence, ctx):
         )
         require(status == 200, "export with the correct auth header returned {}".format(status))
         require(
-            body[:5] == b"REDIS",
-            "exported body does not start with REDIS: {!r}".format(body[:16]),
+            RDB_MAGIC_RE.fullmatch(body[:9].decode("utf-8", "replace")),
+            "exported body does not start with the Valkey RDB header (VALKEY + 3-digit "
+            "version, e.g. VALKEY081): {!r}".format(body[:16]),
         )
         require("content-disposition" in lower, "export response has no Content-Disposition header")
         require("x-codis-rdb-mtime" in lower, "export response has no X-Codis-RDB-Mtime header")

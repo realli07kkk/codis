@@ -1,6 +1,6 @@
 # PITR 数据闪回
 
-Dashboard 支持编排单台 Redis 8 Codis Server 的 AOF 时间点截断恢复（PITR / 数据闪回）：把 keyspace 恢复到指定 unix 秒时间点，用于误删、误改、误 `FLUSH` 后的快速回滚。该能力默认关闭，复用 Redis 8 原生的 `aof-timestamp-enabled` 和 `redis-check-aof --truncate-to-timestamp`，不修改 Redis C 源码。
+Dashboard 支持编排单台 Redis 8 Codis Server 的 AOF 时间点截断恢复（PITR / 数据闪回）：把 keyspace 恢复到指定 unix 秒时间点，用于误删、误改、误 `FLUSH` 后的快速回滚。该能力默认关闭，复用 Redis 8 原生的 `aof-timestamp-enabled` 和 `valkey-check-aof --truncate-to-timestamp`，不修改 Redis C 源码。
 
 ## 配置
 
@@ -8,13 +8,13 @@ dashboard 配置项：
 
 ```toml
 pitr_enabled = false
-pitr_redis_check_aof_bin = "bin/redis-check-aof"
+pitr_redis_check_aof_bin = "bin/valkey-check-aof"
 pitr_max_concurrent_jobs = 1
 pitr_job_timeout = "30m"
 pitr_restart_command = ""
 ```
 
-Redis 8 Codis Server 的 `redis.conf` 由运维预先开启：
+Redis 8 Codis Server 的 `valkey.conf` 由运维预先开启：
 
 ```text
 appendonly yes
@@ -24,11 +24,11 @@ aof-timestamp-enabled yes
 配置含义：
 
 - `pitr_enabled`：PITR 总开关，默认 `false`。为 `false` 时所有 `/pitr/*` 接口都返回 `pitr is disabled`，不创建任何 job；修改后需要重启 dashboard。
-- `pitr_redis_check_aof_bin`：dashboard 主机上的 `redis-check-aof` 路径，相对路径会转成绝对路径。create 阶段会检查文件存在且可执行，缺失或不可执行时同步拒绝，不会等到停服后才失败。
+- `pitr_redis_check_aof_bin`：dashboard 主机上的 `valkey-check-aof` 路径，相对路径会转成绝对路径。create 阶段会检查文件存在且可执行，缺失或不可执行时同步拒绝，不会等到停服后才失败。
 - `pitr_max_concurrent_jobs`：dashboard 进程内同时运行的 PITR job 上限，小于等于 0 时按 1 处理。不同 server 的 job 可并行。
 - `pitr_job_timeout`：restart 轮询和 `INFO` 中 `loading` 等待的单步超时预算，小于等于 0 时按 30 分钟处理。
-- `pitr_restart_command`：可选的 `sh -c` 命令，仅用于同机部署时“踢一脚”进程管理器，例如重启 systemd unit。命令失败只记日志，不会中断后续轮询。dashboard 不 fork `redis-server`；无论是否配置该命令，restart 步骤都会轮询 `INFO` 确认 server 上线。
-- `appendonly` / `aof-timestamp-enabled`：Redis 侧前提。dashboard 只校验、不自动开启这两个配置，也不会修改 `config/redis.conf` 的默认值。
+- `pitr_restart_command`：可选的 `sh -c` 命令，仅用于同机部署时“踢一脚”进程管理器，例如重启 systemd unit。命令失败只记日志，不会中断后续轮询。dashboard 不 fork `valkey-server`；无论是否配置该命令，restart 步骤都会轮询 `INFO` 确认 server 上线。
+- `appendonly` / `aof-timestamp-enabled`：Redis 侧前提。dashboard 只校验、不自动开启这两个配置，也不会修改 `config/valkey.conf` 的默认值。
 
 ## 前置条件
 
@@ -39,7 +39,7 @@ aof-timestamp-enabled yes
 | 时间戳 | `aof-timestamp-enabled yes`，AOF 中存在 `#TS:` 注释。 | prereq 失败，server 未被触碰。 |
 | 时间范围 | `truncate_ts` 落在最后一个 AOF segment 的 `#TS:` 范围内。 | feasibility 失败，server 仍在线。 |
 | 磁盘 | snapshot 与 AOF 目录同文件系统，可用空间不小于最后一个 segment 文件大小。 | feasibility 失败，server 仍在线。 |
-| 工具 | dashboard 主机可执行 `redis-check-aof`，版本应与目标 Redis 一致。 | create 阶段拒绝。 |
+| 工具 | dashboard 主机可执行 `valkey-check-aof`，版本应与目标 Redis 一致。 | create 阶段拒绝。 |
 | 文件系统 | dashboard 进程对目标 server 的 AOF 目录有直接读写权限。 | 首版不支持跨机文件操作，无法执行。 |
 | 进程管理 | Redis 由 systemd/supervisor 等外部进程管理器接管；生产环境应使用 `Restart=no` 或 `Restart=on-failure`。 | `Restart=always` 会在 `SHUTDOWN NOSAVE` 后立即拉起实例，与停服窗口竞争。 |
 | 访问控制 | API 要求 `xauth`，且 `pitr_enabled=true`。 | 请求被拒绝。 |
@@ -66,8 +66,8 @@ PITR job 只存在于 dashboard 进程内存：UUID v7 id、目标 server、`tru
 | feasibility（`checking_feasibility`） | 读 MP-AOF manifest 定位最后一个 segment，扫描 `#TS:` 得到 `[min,max]`；best-effort 检查可用空间。 | `truncate_ts` 必须在范围内；失败时 server 仍在线，绝大多数截断错误在停服前被拦截。 |
 | shutdown（`shutting_down`） | 发送 `SHUTDOWN NOSAVE`（避免退出时写 RDB 覆盖数据），然后用全新连接 `PING` 探活。 | 只有探活确认不可达才继续；仍能 PING 通则 `failed`，绝不进入 snapshot/truncate。 |
 | snapshot（`snapshotting`） | 把 manifest 和最后一个 segment 复制到与 AOF 目录同级的 `.pitr-snapshot-<jobid>/`，并记录 AOF 目录所有文件的 size+mtime。 | 只拷真实写入面，不做全目录 `cp -r`；失败时清理半成品，AOF 未被截断。 |
-| truncate（`truncating`） | 执行 `redis-check-aof --truncate-to-timestamp <ts> <manifest>`（不附加 `--fix`）；退出后重扫 AOF 目录做 pre/post stat diff。 | 非 0 退出 → `failed` 并给出从 snapshot 恢复的指引；最后一个文件以外的文件变化 → 归“不确定”类 `failed`（model drift）。 |
-| restart（`restarting`） | 可选执行 `pitr_restart_command`，随后始终轮询 `INFO`。 | 不 fork redis-server；轮询超时 → `failed`。 |
+| truncate（`truncating`） | 执行 `valkey-check-aof --truncate-to-timestamp <ts> <manifest>`（不附加 `--fix`）；退出后重扫 AOF 目录做 pre/post stat diff。 | 非 0 退出 → `failed` 并给出从 snapshot 恢复的指引；最后一个文件以外的文件变化 → 归“不确定”类 `failed`（model drift）。 |
+| restart（`restarting`） | 可选执行 `pitr_restart_command`，随后始终轮询 `INFO`。 | 不 fork valkey-server；轮询超时 → `failed`。 |
 | wait-load（`waiting_load`） | 轮询 `INFO` 中的 `loading` 字段，直到它不再为 1。 | 超时 → `failed`；此时 AOF 已被正确截断，server 可能仍在 loading 或未起来。 |
 | resync（`resyncing_replicas`） | 对 group 内其余 server 发送 `SLAVEOF <host> <port>`。已指向同一地址的副本可以直接返回 `OK`。 | 副本同步方式和完成时机由 Redis 决定。单个副本命令失败记为 warning，job 仍可进入 `succeeded`。 |
 
@@ -78,13 +78,13 @@ PITR job 只存在于 dashboard 进程内存：UUID v7 id、目标 server、`tru
 ## 行为边界
 
 - 只做单 Redis 8 Codis Server 级恢复，不做跨 group 全局一致性恢复，也不做指定 key 子集恢复。
-- 不修改 Redis 8 C 源码，不新增 Redis 命令；复用原生 `aof-timestamp-enabled` 和 `redis-check-aof`。
+- 不修改 Redis 8 C 源码，不新增 Redis 命令；复用原生 `aof-timestamp-enabled` 和 `valkey-check-aof`。
 - 不自动开启 AOF 或 `aof-timestamp-enabled`，不管理 AOF 保留策略、轮转或备份；能恢复到多久取决于运维既有策略。
 - 不实现跨机 AOF 文件操作（scp/rsync/NFS/共享存储探测）；首版要求 dashboard 与目标 server 同机或共享文件系统。
 - 不编排 proxy 只读切换，不迁移 slot；恢复期间该 group 的写入失败由业务自行承担。
 - 不在业务 Redis 协议路径暴露 PITR 命令；只能通过 dashboard API、FE 或 `codis-admin` 触发。
 - 不把 job 或截断产物写入 coordinator；job 只在 dashboard 进程内，重启后消失。
-- 不 fork `redis-server`，不读 `CONFIG GET port/bind/*file` 拼启动命令；进程生命周期交给外部进程管理器。
+- 不 fork `valkey-server`，不读 `CONFIG GET port/bind/*file` 拼启动命令；进程生命周期交给外部进程管理器。
 - snapshot 只复制 manifest 和最后一个 segment 文件，不复制整个 AOF 目录。
 - truncate 失败后不自动重启：AOF 可能损坏，`down + 大声告警` 优于 `up + 悄悄错`。
 - 时间精度为秒级；亚秒级恢复不在支持范围。
@@ -102,7 +102,7 @@ PITR job 只存在于 dashboard 进程内存：UUID v7 id、目标 server、`tru
 | 其它有副作用步骤执行中或之后 | 可能是 `cancelled` 或 `failed`，取决于该步骤是否已记录失败 | 可能已停服、处于 loading 或仍在线；必须看 `steps`、`error` 和 `snapshot_dir`。 |
 | 已到终态后再 cancel | no-op，返回 `OK` | 不变。 |
 
-cancel 只是停止后续步骤并终止 `redis-check-aof` 子进程的信号，不是回滚。取消后必须查看 `steps`、`error` 和 `snapshot_dir`，确认 AOF 与服务状态，必要时从 snapshot 回退后再启动；不要假设 cancel 后 server 一定还在线。
+cancel 只是停止后续步骤并终止 `valkey-check-aof` 子进程的信号，不是回滚。取消后必须查看 `steps`、`error` 和 `snapshot_dir`，确认 AOF 与服务状态，必要时从 snapshot 回退后再启动；不要假设 cancel 后 server 一定还在线。
 
 **失败处置**：
 
@@ -126,9 +126,9 @@ cancel 只是停止后续步骤并终止 `redis-check-aof` 子进程的信号，
 - **S16：副本重同步未闭环**。`stepResync` 发送 `SLAVEOF` 后即进入收尾，同步进度与数据一致性需按运维手顺核对。
 - **S17：truncate 中取消的语义未定稿**。cancel 落在 truncate 期间时，当前结果是 `failed`（server down、snapshot 保留），而设计语义期望 `cancelled`；当前实现遵循“AOF 状态不确定绝不静默标 cancelled”。该语义仍需定稿。
 - **cancel 跨 step 的终态**。cancel 在 step 之间会终止为 `cancelled`；如果 cancel 落在会响应 ctx 的步骤中（如 truncate/restart/wait-load），该步骤以错误结束，job 为 `failed`；如果当前步骤正常完成，`runSteps` 会在下一步前以 `cancelled` 终止。如果 API 长时间停在某个非终态且 `steps` 中没有 failed，应按状态机未收尾处理。cancel 不是回滚。
-- **`--fix` 与 `--truncate-to-timestamp` 互斥**。Redis 8.6.3 的 `redis-check-aof` 不能同时接受这两个参数；同时传 `--fix` 会打印 usage 并退出，不会截断。实现只传 `--truncate-to-timestamp`，运维手工排障时也不要把两者合并。
+- **`--fix` 与 `--truncate-to-timestamp` 互斥**。Redis 8.6.3 的 `valkey-check-aof` 不能同时接受这两个参数；同时传 `--fix` 会打印 usage 并退出，不会截断。实现只传 `--truncate-to-timestamp`，运维手工排障时也不要把两者合并。
 - **`SHUTDOWN` 的返回值不可靠**。从客户端视角，`SHUTDOWN` 返回的 error 既可能是 server 拒绝命令（仍在线），也可能是 server 退出导致连接断开（已停）。实现忽略 error 类型，统一用新连接 `PING` 探活；只要还能 PING 通就判定 shutdown 失败，绝不 snapshot/truncate 一个仍在写的 AOF。
-- **snapshot 模型依赖 `redis-check-aof` 的写入面**。当前只快照 manifest 和最后一个 segment，前提是工具只对最后一个文件就地 `ftruncate`、不改更早文件、不重写 manifest。该前提已在 vendored Redis 8.6.3 上核对；升级 Redis 后需要重新核对。pre/post stat diff 会在非最后文件发生变化时把 job 判为“不确定”失败并告警。
+- **snapshot 模型依赖 `valkey-check-aof` 的写入面**。当前只快照 manifest 和最后一个 segment，前提是工具只对最后一个文件就地 `ftruncate`、不改更早文件、不重写 manifest。该前提已在 vendored Redis 8.6.3 上核对；升级 Redis 后需要重新核对。pre/post stat diff 会在非最后文件发生变化时把 job 判为“不确定”失败并告警。
 - **job 不持久化**。dashboard 重启会丢失 job 历史、步骤记录、per-server lock 和轮询状态；已停服的 server 不会因此自动恢复。高危操作期间不要重启 dashboard。
 - **snapshot 清理是 best-effort**。Remove 删除 snapshot 目录失败时只记录 warning，需要人工清理残留目录。
 - **单 server、秒级、依赖外部进程管理**。不做跨 group 全局恢复、指定 key 恢复、跨机文件操作、自动 AOF 开启、AOF 轮转/备份管理或 proxy 只读切换；恢复窗口内该 group 的写入失败不会被自动兜底。
@@ -139,6 +139,6 @@ cancel 只是停止后续步骤并终止 `redis-check-aof` 子进程的信号，
 - 浏览器：[`../scripts/validation/browser/tests/pitr.spec.js`](../scripts/validation/browser/tests/pitr.spec.js)，覆盖 ts=0 拒绝、成功任务 9 步、不存在 server、删除。
 - 证据：`run_pitr-<run-id>.json`（默认 `.runtime/realmachine/`），退出码 0 = passed、1 = failed、2 = 仅 blocked / skipped。
 - 实测差异：`pitr_enabled=false` 时 `/api/topom/pitr/*` 返回 HTTP 800 + `{"Cause":"pitr is disabled"}`，不是 503。
-- 实测差异：非 master / 不存在的 server 不是 create 阶段 800，而是 create 返回 200 + job_id，随后在 `validate` 步失败、`state=failed`；同步拒绝只有 `truncate_ts<=0`、锁冲突、并发上限、`redis-check-aof` 缺失。
+- 实测差异：非 master / 不存在的 server 不是 create 阶段 800，而是 create 返回 200 + job_id，随后在 `validate` 步失败、`state=failed`；同步拒绝只有 `truncate_ts<=0`、锁冲突、并发上限、`valkey-check-aof` 缺失。
 - 实测差异：`#TS:` 注解只在该秒有写入时产生，`truncate_ts=int(time.time())` 在空闲 ≥ 1s 后会落在最后 segment 区间之外；脚本用 before → marker → ts → after → marker 构造，或取区间 max。
 - 脚本总索引见 [`../scripts/validation/README.md`](../scripts/validation/README.md)。
