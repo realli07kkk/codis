@@ -2453,6 +2453,7 @@ struct valkeyServer {
     size_t codis_rdb_export_rate_limit;                    /* RDB HTTP export body bytes/sec, 0 means unlimited. */
     char *codis_migration_auth_user;                       /* AUTH username used by Codis slot migration. */
     char *codis_migration_auth_pass;                       /* AUTH password used by Codis slot migration. */
+    int *codis_async_migration_in_progress;                /* [server.dbnum] Codis async slot migration fencing flags. */
     int cluster_port;                                      /* Set the cluster port for a node. */
     mstime_t cluster_node_timeout;                         /* Cluster node timeout. */
     mstime_t cluster_ping_interval;                        /* A debug configuration for setting how often cluster nodes send ping messages. */
@@ -3885,6 +3886,31 @@ void codisTagIndexDelete(serverDb *db, sds key);
 void codisTagIndexRebuild(serverDb *db);
 unsigned long codisTagIndexLength(const serverDb *db);
 int codisTagIndexAssert(serverDb *db, sds *err);
+
+/* Upstream cluster.c helpers used by the Codis SLOTS* paths (cluster.c has no
+ * header prototypes for them). */
+void createDumpPayload(rio *payload, robj *o, robj *key, int dbid);
+int verifyDumpPayload(unsigned char *p, size_t len, uint16_t *rdbver_ptr);
+
+/* Codis SLOTS* commands (src/slots.c). Names, arities, flags, ACL categories
+ * and reply shapes come from src/commands/slots*.json, like the Redis 8 tree. */
+void slotscheckCommand(client *c);
+void slotsdelCommand(client *c);
+void slotsscanCommand(client *c);
+void slotsinfoCommand(client *c);
+void slotshashkeyCommand(client *c);
+void slotsmgrtoneCommand(client *c);
+void slotsmgrtslotCommand(client *c);
+void slotsmgrttagoneCommand(client *c);
+void slotsmgrttagslotCommand(client *c);
+void slotsrestoreCommand(client *c);
+void slotsmgrtExecWrapperCommand(client *c);
+void slotsmgrt_cleanup(void);
+
+/* Codis: true while the given DB is being migrated asynchronously, i.e. while
+ * SLOTSMGRT-EXEC-WRAPPER must fence write commands. The async family (batch 4)
+ * owns the setter; until then the per-DB flag array is all zeroes. */
+int codisAsyncMigrationInProgress(int dbid);
 
 /* kvstore wrappers */
 int getKVStoreIndexForKey(sds key);

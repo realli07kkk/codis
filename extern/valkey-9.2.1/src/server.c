@@ -3180,6 +3180,10 @@ void initServer(void) {
     }
     server.dbnum = server.cluster_enabled ? server.config_databases_cluster : server.config_databases;
     server.db = zcalloc(sizeof(serverDb *) * server.dbnum);
+    /* Codis: per-DB flags used by the sync/async migration fence query
+     * codisAsyncMigrationInProgress(). Allocated here, after server.db and
+     * server.dbnum are final, and never in initServerConfig(). */
+    server.codis_async_migration_in_progress = zcalloc(sizeof(int) * server.dbnum);
 
     /* Set object metadata size before creating any database key objects */
     if (server.forkless_infrastructure_enabled) {
