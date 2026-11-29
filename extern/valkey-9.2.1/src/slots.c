@@ -336,23 +336,77 @@ static void codisSlotCollectKeyCallback(void *privdata, void *entry, int didx) {
  * the RW/ACCESS/DELETE key specs of the Redis 8 tree. */
 #define CODIS_KEY_MIGRATE_PERM (CMD_KEY_RW | CMD_KEY_ACCESS | CMD_KEY_DELETE)
 
-/* Codis: the slot/tag commands act on keys the command arguments never name, so
- * the key half of processCommand()'s ACL check has to be repeated here
- * (ACLCheckAllPerm() in acl.c only walks the declared key specs). 'flags' is a
- * CMD_KEY_* access mask. On denial the same NOPERM reply processCommand()
- * produces is sent to the client and C_ERR returned, before anything is deleted
- * on this side or sent to the target. */
-static int codisCheckKeyPerm(client *c, robj *key, uint64_t flags) {
-    sds keyname = objectGetVal(key);
+/* Codis: the slot/tag commands act on keys the command arguments never name (a
+ * whole slot or a tag group), so the key half of processCommand()'s ACL check
+ * has to be repeated here. ACLUserCheckKeyPerm() cannot do that: it passes as
+ * soon as ANY selector allows the key, independently of the selector that
+ * granted the command, so a multi-selector user could stitch permission from
+ * different selectors (one grants the command and ~a:*, another only ~b:*) and
+ * delete or migrate a slot holding both a:* and b:* keys. Instead all affected
+ * keys are checked through ACLCheckAllUserCommandPerm(), which requires ONE
+ * selector to allow the command, the database and every key together: the
+ * executing command is copied shallowly with a single synthetic key spec that
+ * names all of them, so the per-selector walk in acl.c
+ * (ACLSelectorCheckCmd()/ACLSelectorCheckKey()) runs untouched.
+ *
+ * Returns an ACL_* code; *idxptr, when not NULL, receives 0 for a command, DB
+ * or channel failure or the 1-based position of the first key no single
+ * selector covers together with the command. */
+int codisAclCheckBulkCommand(client *c, robj **keys, int nkeys, int keyspec_flags, int *idxptr) {
+    struct serverCommand bulkcmd = *c->cmd;
+    keySpec spec = {
+        .flags = keyspec_flags,
+        .begin_search_type = KSPEC_BS_INDEX,
+        .bs.index.pos = 1,
+        .find_keys_type = KSPEC_FK_RANGE,
+        .fk.range.lastkey = -1,
+        .fk.range.keystep = 1,
+        .fk.range.limit = 0,
+    };
+    robj **bulk_argv = zmalloc(sizeof(robj *) * (nkeys + 1));
+    int idx = 0;
+    int retval;
 
-    if (ACLUserCheckKeyPerm(c->user, keyname, sdslen(keyname), flags, false) == ACL_OK) {
-        return C_OK;
-    }
-    sds msg = getAclErrorMessage(ACL_DENIED_KEY, c->user, c->cmd, keyname, 0);
+    bulk_argv[0] = c->argv[0];
+    for (int i = 0; i < nkeys; i++) bulk_argv[i + 1] = keys[i];
+
+    bulkcmd.key_specs = &spec;
+    bulkcmd.key_specs_num = 1;
+    /* The synthetic spec alone decides which argv entries are keys; the real
+     * command's routing getkeys callback must not interfere. */
+    bulkcmd.getkeys_proc = NULL;
+
+    int dbid = (c->flag.multi && c->cmd->proc != execCommand) ? c->mstate->transaction_db_id : c->db->id;
+    retval = ACLCheckAllUserCommandPerm(c->user, &bulkcmd, bulk_argv, nkeys + 1, dbid, &idx);
+    zfree(bulk_argv);
+    if (idxptr != NULL) *idxptr = idx;
+    return retval;
+}
+
+/* Codis: reply with the same NOPERM error text and ACL log entry
+ * processCommand() produces (server.c) for an ACL denial of the executing
+ * command, and return C_ERR. 'idx' is the bulk index returned by
+ * codisAclCheckBulkCommand(). */
+static int codisReplyAclDenial(client *c, int acl_retval, int idx, robj **keys, int nkeys) {
+    robj *errored = (idx > 0 && idx <= nkeys) ? keys[idx - 1] : c->argv[0];
+    sds msg = getAclErrorMessage(acl_retval, c->user, c->cmd, objectGetVal(errored), 0);
     addReplyErrorFormat(c, "-NOPERM %s", msg);
-    addACLLogEntry(c, ACL_DENIED_KEY, ACL_LOG_CTX_TOPLEVEL, 0, NULL, sdsdup(keyname));
+    /* addACLLogEntry() takes over 'object'; NULL lets it derive the command or
+     * DB object from c->cmd, exactly like processCommand(). */
+    addACLLogEntry(c, acl_retval, ACL_LOG_CTX_TOPLEVEL, 0, NULL,
+                   acl_retval == ACL_DENIED_KEY ? sdsdup(objectGetVal(errored)) : NULL);
     sdsfree(msg);
     return C_ERR;
+}
+
+/* Codis: single entry point for the migration and bulk-delete commands. All
+ * keys affected by the command are checked in one shot, before anything is
+ * deleted on this side or sent to the target. */
+static int codisCheckBulkPerm(client *c, robj **keys, int nkeys, uint64_t flags) {
+    int idx = 0;
+    int acl_retval = codisAclCheckBulkCommand(c, keys, nkeys, (int)flags, &idx);
+    if (acl_retval == ACL_OK) return C_OK;
+    return codisReplyAclDenial(c, acl_retval, idx, keys, nkeys);
 }
 
 void slotshashkeyCommand(client *c) {
@@ -485,16 +539,22 @@ void slotsdelCommand(client *c) {
         } while (cursor != 0);
     }
 
+    /* Codis: one selector must allow the command and every key of every
+     * requested slot together, or nothing is deleted at all. */
     listIter li;
     listNode *ln;
+    int nkeys = (int)listLength(keys);
+    robj **bulk = zmalloc(sizeof(robj *) * nkeys);
+    int nbulk = 0;
     listRewind(keys, &li);
-    while ((ln = listNext(&li)) != NULL) {
-        if (codisCheckKeyPerm(c, listNodeValue(ln), CODIS_KEY_MIGRATE_PERM) != C_OK) {
-            listRelease(keys);
-            zfree(slots);
-            return;
-        }
+    while ((ln = listNext(&li)) != NULL) bulk[nbulk++] = listNodeValue(ln);
+    if (codisCheckBulkPerm(c, bulk, nbulk, CODIS_KEY_MIGRATE_PERM) != C_OK) {
+        zfree(bulk);
+        listRelease(keys);
+        zfree(slots);
+        return;
     }
+    zfree(bulk);
 
     while ((ln = listFirst(keys)) != NULL) {
         robj *key = listNodeValue(ln);
@@ -905,7 +965,8 @@ static void codisSlotsmgrtRemoveKeys(client *c, robj **keys, int n) {
 static int codisSlotsmgrtOneKey(client *c, sds host, int port, int timeout, robj *key) {
     /* Codis: SLOTSMGRTONE declares its key, but SLOTSMGRTSLOT picks one from the
      * slot keyspace, which the command arguments never mention. */
-    if (codisCheckKeyPerm(c, key, CODIS_KEY_MIGRATE_PERM) != C_OK) return -1;
+    robj *one[1] = {key};
+    if (codisCheckBulkPerm(c, one, 1, CODIS_KEY_MIGRATE_PERM) != C_OK) return -1;
 
     codisSlotsmgrtSocket *pfd = codisSlotsmgrtGetSocket(c, host, port, timeout);
     if (pfd == NULL) return -1;
@@ -975,15 +1036,14 @@ static int codisSlotsmgrtTagCommand(client *c, sds host, int port, int timeout, 
     }
     listRelease(l);
 
-    /* Codis: a tag group is all-or-nothing. Check every member the command is
-     * about to move before opening a connection, so a single denied key aborts
-     * the whole group with nothing migrated on either side. */
+    /* Codis: a tag group is all-or-nothing. One selector must allow the command
+     * and every member the command is about to move together, checked before a
+     * connection is opened, so a single denied key aborts the whole group with
+     * nothing migrated on either side. */
     int ret = 0;
-    for (int i = 0; i < n; i++) {
-        if (codisCheckKeyPerm(c, keys[i], CODIS_KEY_MIGRATE_PERM) != C_OK) {
-            ret = -1;
-            goto cleanup;
-        }
+    if (codisCheckBulkPerm(c, keys, n, CODIS_KEY_MIGRATE_PERM) != C_OK) {
+        ret = -1;
+        goto cleanup;
     }
 
     if (n != 0) {
@@ -1088,47 +1148,45 @@ void slotsmgrttagoneCommand(client *c) {
  * without a relative TTL and every expiry follows it as an explicit PEXPIREAT
  * at its absolute unix time (the same command EXPIRE/PEXPIRE propagate).
  * Already-expired items are never propagated as data; the removal of a stale
- * local copy is propagated as DEL/UNLINK, like RESTORE's rewrite to DEL. */
+ * local copy is propagated as DEL/UNLINK, like RESTORE's rewrite to DEL.
+ *
+ * The commands are queued per item, in the original batch order -- the value
+ * first, then that item's PEXPIREAT, then the next item. Propagating all
+ * values first and all expiries afterwards would make a replica or an AOF
+ * replay apply an earlier item's PEXPIREAT to the value a later item wrote for
+ * the same key. Every alsoPropagate() call below lands in server.also_propagate
+ * and is flushed together, so the batch still reaches replicas and the AOF as
+ * one MULTI/EXEC transaction. */
 static void codisSlotsrestorePropagate(client *c, int n, int *written, int *expired_del,
                                        mstime_t *expireats) {
-    int nwritten = 0;
-    for (int i = 0; i < n; i++) nwritten += written[i];
+    robj *cmdname = createStringObject("SLOTSRESTORE", 12);
+    robj *zero = createStringObject("0", 1);
 
     /* The command's own (relative-TTL) propagation is replaced below. */
     preventCommandPropagation(c);
 
-    if (nwritten > 0) {
-        robj **argv = zmalloc(sizeof(robj *) * (1 + 3 * nwritten));
-        robj *cmdname = createStringObject("SLOTSRESTORE", 12);
-        robj *zero = createStringObject("0", 1);
-        int argc = 0;
-        argv[argc++] = cmdname;
-        for (int i = 0; i < n; i++) {
-            if (!written[i]) continue;
-            argv[argc++] = c->argv[i * 3 + 1]; /* key */
-            argv[argc++] = zero;                /* TTL: replayed by PEXPIREAT */
-            argv[argc++] = c->argv[i * 3 + 3]; /* payload */
+    for (int i = 0; i < n; i++) {
+        if (expired_del[i]) {
+            /* Already expired: propagate only the removal of the stale local
+             * copy, never data, and do it in this item's position. */
+            robj *aux = server.lazyfree_lazy_server_del ? shared.unlink : shared.del;
+            robj *argv[2] = {aux, c->argv[i * 3 + 1]};
+            alsoPropagate(c->db->id, argv, 2, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+            continue;
         }
-        alsoPropagate(c->db->id, argv, argc, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
-        decrRefCount(zero);
-        decrRefCount(cmdname);
-        zfree(argv);
+        if (!written[i]) continue;
+        robj *argv[4] = {cmdname, c->argv[i * 3 + 1], zero, c->argv[i * 3 + 3]};
+        alsoPropagate(c->db->id, argv, 4, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+        if (expireats[i] != 0) {
+            robj *when = createStringObjectFromLongLong(expireats[i]);
+            robj *pargv[3] = {shared.pexpireat, c->argv[i * 3 + 1], when};
+            alsoPropagate(c->db->id, pargv, 3, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+            decrRefCount(when);
+        }
     }
 
-    for (int i = 0; i < n; i++) {
-        if (!written[i] || expireats[i] == 0) continue;
-        robj *when = createStringObjectFromLongLong(expireats[i]);
-        robj *argv[3] = {shared.pexpireat, c->argv[i * 3 + 1], when};
-        alsoPropagate(c->db->id, argv, 3, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
-        decrRefCount(when);
-    }
-
-    for (int i = 0; i < n; i++) {
-        if (!expired_del[i]) continue;
-        robj *aux = server.lazyfree_lazy_server_del ? shared.unlink : shared.del;
-        robj *argv[2] = {aux, c->argv[i * 3 + 1]};
-        alsoPropagate(c->db->id, argv, 2, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
-    }
+    decrRefCount(zero);
+    decrRefCount(cmdname);
 }
 
 /* SLOTSRESTORE key ttlms payload [key ttlms payload ...] */
@@ -1260,20 +1318,29 @@ void slotsmgrtExecWrapperCommand(client *c) {
         return;
     }
 
-    if (lookupKeyWrite(c->db, c->argv[1]) == NULL) {
-        addReplyLongLong(c, 0);
-        addReplyError(c, "the specified key doesn't exist");
+    /* Codis: authorize before probing the routing key, so a denied caller can
+     * not use the status codes to learn whether the key exists, and the routing
+     * key itself is ACL-enforced (its declared VARIABLE_FLAGS key spec is
+     * skipped by getKeysFromCommandWithSpecs(), so processCommand() never
+     * checks it). One selector must allow the outer command and read access to
+     * the routing key together; with keys = &c->argv[1] the bulk index maps
+     * 1:1 onto c->argv. */
+    int acl_errpos = 0;
+    int acl_retval = codisAclCheckBulkCommand(c, &c->argv[1], 1, CMD_KEY_ACCESS, &acl_errpos);
+    if (acl_retval != ACL_OK) {
+        sds msg = getAclErrorMessage(acl_retval, c->user, c->cmd, objectGetVal(c->argv[acl_errpos]), 0);
+        addReplyLongLong(c, -1);
+        addReplyErrorFormat(c, "-NOPERM %s", msg);
+        addACLLogEntry(c, acl_retval, ACL_LOG_CTX_TOPLEVEL, acl_errpos, NULL, NULL);
+        sdsfree(msg);
         return;
     }
 
-    /* Codis: status 1 fences write commands while this DB is being migrated
-     * asynchronously. The setter belongs to the async family (later batch);
-     * until then the per-DB flag is always clear. */
-    if ((cmd->flags & CMD_WRITE) && codisAsyncMigrationInProgress(c->db->id) != 0) {
-        addReplyLongLong(c, 1);
-        addReplyError(c, "the specified key is being migrated");
-        return;
-    }
+    /* The rewrite below drops the old argv, so keep an own reference to the
+     * routing key across it: the status 0 probe has to run after both ACL
+     * checks but still against that key. */
+    robj *route_key = c->argv[1];
+    incrRefCount(route_key);
 
     robj **argv = zmalloc(sizeof(robj *) * wrapped_argc);
     for (int i = 0; i < wrapped_argc; i++) {
@@ -1285,13 +1352,13 @@ void slotsmgrtExecWrapperCommand(client *c) {
 
     /* Codis: processCommand() only authorized the wrapper's own arguments. Now
      * that the inner command vector is in place, run the same ACL check it runs
-     * for a real command -- command, keys and pub/sub channels -- before the
-     * inner command is executed. CMD_WRITE implies the @write category for every
+     * for a real command -- command, keys and pub/sub channels -- before any
+     * key lookup happens. CMD_WRITE implies the @write category for every
      * registered command (commands.def is generated with those implicit
      * categories, Redis 8's setImplicitACLCategories() equivalent), so a user
      * restricted with '-@write' is denied here just like a top-level write. */
-    int acl_errpos = 0;
-    int acl_retval = ACLCheckAllPerm(c, &acl_errpos);
+    acl_errpos = 0;
+    acl_retval = ACLCheckAllPerm(c, &acl_errpos);
     if (acl_retval != ACL_OK) {
         sds msg = getAclErrorMessage(acl_retval, c->user, c->cmd, objectGetVal(c->argv[acl_errpos]), 0);
         addReplyLongLong(c, -1);
@@ -1300,6 +1367,24 @@ void slotsmgrtExecWrapperCommand(client *c) {
         sdsfree(msg);
         /* Nothing ran, so nothing may be propagated: call() is the only thing
          * that propagates the rewritten vector and it is not reached. */
+        decrRefCount(route_key);
+        return;
+    }
+
+    if (lookupKeyWrite(c->db, route_key) == NULL) {
+        addReplyLongLong(c, 0);
+        addReplyError(c, "the specified key doesn't exist");
+        decrRefCount(route_key);
+        return;
+    }
+    decrRefCount(route_key);
+
+    /* Codis: status 1 fences write commands while this DB is being migrated
+     * asynchronously. The setter belongs to the async family (later batch);
+     * until then the per-DB flag is always clear. */
+    if ((cmd->flags & CMD_WRITE) && codisAsyncMigrationInProgress(c->db->id) != 0) {
+        addReplyLongLong(c, 1);
+        addReplyError(c, "the specified key is being migrated");
         return;
     }
 

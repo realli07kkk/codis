@@ -3912,6 +3912,15 @@ void slotsmgrt_cleanup(void);
  * owns the setter; until then the per-DB flag array is all zeroes. */
 int codisAsyncMigrationInProgress(int dbid);
 
+/* Codis: bulk ACL check for the commands that act on keys their arguments never
+ * name (SLOTSDEL, SLOTSMGRTONE/SLOT, SLOTSMGRTTAGONE/SLOT and, from batch 4,
+ * the async migration family). Requires one selector of c->user to allow the
+ * executing command, the current DB and every key in 'keys' with the given
+ * CMD_KEY_* access mask together; returns an ACL_* code and, via 'idxptr' when
+ * not NULL, 0 for a command/DB/channel failure or the 1-based position of the
+ * first offending key. Defined in slots.c. */
+int codisAclCheckBulkCommand(client *c, robj **keys, int nkeys, int keyspec_flags, int *idxptr);
+
 /* kvstore wrappers */
 int getKVStoreIndexForKey(sds key);
 int getKVStoreIndexUsingCachedSlot(sds key);
