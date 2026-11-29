@@ -27,7 +27,7 @@
 
 | 项 | 值 |
 |---|---|
-| 上游 | Valkey，本地仓库 `/Users/liyiming/gitcode/valkey` |
+| 上游 | Valkey，本地源码 checkout（tag `9.2.1`，commit `d1a55172`） |
 | tag / commit | `9.2.1` / `d1a551720f5feb1a2ff5b9a7b5e22520ae77eeef`（2026-11-26） |
 | `src/version.h` | `VALKEY_VERSION "9.2.1"`、`VALKEY_RELEASE_STAGE "ga"`、`REDIS_VERSION "7.2.4"`（兼容标识，永不超 7.2.x） |
 | vendor 位置 | `extern/valkey-9.2.1/`，`git archive 9.2.1` 导出，git-tracked，补丁直接改在树内（与 Redis 8 树同一原则，补丁在 `git status` 可见） |
