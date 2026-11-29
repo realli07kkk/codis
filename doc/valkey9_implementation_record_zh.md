@@ -25,7 +25,10 @@
 | macOS 预检构建 | 完成 | `make codis-server` exit 0；`bin/codis-server --version` → `Valkey server v=9.2.1 sha=<head>:1 malloc=libc bits=64`（`:1` 为 dirty 标记） |
 | **§3 批次 1：配置与数据结构** | 完成，提交 `fcf9c09e` | `config.c` +22、`server.h` +9。六个 `codis-*` 配置按 Redis 8 名称/默认值/flags 注册；互斥与 export-auth 校验在 `loadServerConfigFromString()`（`config.c:674-686`），文案逐字相同；`valkeyServer` 的 Codis 字段块 |
 | **§3 批次 2：slot 索引 D4 + tag 索引 D5** | 完成，提交 `b4c8f06a`（含审阅三处修正） | 见下节 |
-| **§3 批次 3：同步家族 11 条命令** | 完成，提交 `caf70d0b`（含审阅四处修正） | 见下节 |
+| **§3 批次 3：同步家族 11 条命令** | 完成，提交 `caf70d0b`（含审阅四处修正）+ 修复提交 `249dc294`（二审三处） | 见下节 |
+| **§3 批次 4：异步迁移家族 14 条命令** | 完成，提交 `07138c8d`（含审阅五处修正） | 见下节 |
+| **§3 批次 5：RDB HTTP 导出** | 完成，提交 `84e837d7`（含审阅四处修正）——**P1 代码面完成** | 见下节 |
+| **P2 Go 侧与工具链** | 完成，提交 `5fb7389e`（proxy）/ `7e0d91fc`（topom + fe + rdb 解析器）/ `f6d8e253`（shake）/ `2e15518b`（validation）+ 文档提交（含审阅四处修正） | 见「P2」节 |
 
 ### 批次 1 验证（macOS 预检）
 
@@ -97,7 +100,7 @@
 | `src/commands.def` | +290 | 由 `make codis-server` 经 `generate-command-code.py` 再生，未手改 |
 | `src/commands/slots*.json` | 11 个新文件 | 从 Redis 8 原样复制，**仅** `acl_categories` 补 `READ`/`WRITE` 与 `FAST`/`SLOW`（Valkey 生成器强制 `WRITE⇔@write`、`READONLY⇒@read`、`FAST⇔@fast` 否则 `@slow`）；名称/arity/flags/key_specs/reply schema 不变，`group` 仍为 `server` |
 
-异步家族 24 条（`SLOTSMGRT*-ASYNC*`、`SLOTSRESTORE-ASYNC*`）的 JSON 留给批次 4，避免 `commands.def` 引用未实现的函数。
+异步家族 14 条（`SLOTSMGRT*ONE-ASYNC`、`SLOTSMGRT*SLOT-ASYNC`、`SLOTSMGRT-ASYNC-*`、`SLOTSRESTORE-ASYNC*`）的 JSON 留给批次 4，避免 `commands.def` 引用未实现的函数。
 
 ### 批次 3 验证（macOS 预检，执行 agent 证据 + 主代理独立复验）
 
@@ -122,8 +125,97 @@
 | wrapper 内层 `call()` 跳过 ACL；`SLOTSDEL`/按 slot、tag 迁移可越过 key pattern | 内层用 `ACLCheckAllPerm()` + `getAclErrorMessage()` + `addACLLogEntry()`，拒绝回 `[-1, NOPERM…]`；批量命令先收集全部 key 逐个 `ACLUserCheckKeyPerm(…, CMD_KEY_RW|ACCESS|DELETE)`，任一拒绝则整体不动 | `~allowed:*` 用户：wrapper 内层 SET 越权 key → NOPERM 且未写；`MSET` 含越权 key → 整体拒；`SLOTSDEL` 混合 slot → NOPERM、DBSIZE 不变；`SLOTSMGRTTAGSLOT/SLOT` 含越权成员 → NOPERM、两端不动；`+@read -@write` 在外层拒；`-set` 在内层拒；`resetchannels` 用户包裹 `SPUBLISH` → NOPERM；拒绝时 `master_repl_offset` 增量为 0（主代理复验混合 slot / tag 组 / wrapper 三项一致） |
 | `SLOTSRESTORE` 传播相对 TTL，AOF 重放重新起算 | `codisSlotsrestorePropagate()`：`preventCommandPropagation()` 后传播 `SLOTSRESTORE (ttl 0)` + 逐 key `PEXPIREAT <绝对>`（上游 RESTORE 的 ABSTTL 等价）；批量写入前逐项按上游规则校验 TTL | `appendonly yes`：重放后 `PEXPIRETIME k1` 与重启前相同（delta 0），1 s 的 k2 重放后 `EXISTS`=0；`9223372036854775807` → `invalid expire time in 'slotsrestore' command` 且同批其他 key 未写；同步迁移目标端 `PTTL` 为剩余时间而非重置 |
 
+### 批次 3 二审修正（负责人二次静态审阅，修复提交）
+
+| 修正 | 实现 | 验证 |
+|---|---|---|
+| wrapper 在查 key 之后才授权，路由 key 存在性可被探测且路由 key 本身不受 ACL 约束 | 顺序改为：路由 key 作为 key access 经 `codisAclCheckBulkCommand()` 校验 → 内层 `ACLCheckAllPerm()` → 才 `lookupKeyWrite`（status 0）→ 围栏（status 1）→ 执行 | `denied:k` 存在与不存在均回 `[-1, NOPERM No permissions to access a key]`；`denied:k` + `PING` 同样 NOPERM；`allowed:k` 不存在回 `[0, …]`；`+@read -@write` 外层拒、`-set` 内层拒、`resetchannels` 包裹 `SPUBLISH` 拒（主代理复验前三项一致） |
+| 逐 key `ACLUserCheckKeyPerm()` 可跨 selector 拼出许可 | 新 `codisAclCheckBulkCommand(c, keys, nkeys, flags, idxptr)`：合成单 key spec 后调 `ACLCheckAllUserCommandPerm()`，要求**同一 selector**同时放行命令、DB 与全部受影响 key；同步批量命令全部改用，导出供批次 4 复用 | 拼接用户 `(~a:* +@all)(~b:* +@read)`：混合 slot 的 `SLOTSDEL`/`SLOTSMGRTTAGONE`/`TAGSLOT` → NOPERM 且数据不动，纯 `a:*` slot 放行；`db=0` selector 在 db 1 → NOPERM（主代理复验混合 slot / 纯 slot / tag 组三项一致） |
+| 重复 key 的 TTL 传播顺序：先写全部值再追加 `PEXPIREAT`，副本/重放会给永久值加过期 | `codisSlotsrestorePropagate()` 按批次顺序逐项传播"值 → 该项 `PEXPIREAT`"，仍在同一 MULTI/EXEC；已过期项的 `DEL` 也按原位置传播 | `SLOTSRESTORE k 60000 p1, k 0 p2` 与反序 `k2`：主库、副本、AOF 重放三处一致——`k` 为 p2 且 `PTTL -1`，`k2` 为 p1 且 `PTTL ≈60000`；`valkey-check-aof` valid（主代理复验主从两项一致） |
+
+### 批次 4 改动（异步家族 14 条：`SLOTSMGRTONE-ASYNC` / `SLOTSMGRTTAGONE-ASYNC` / `SLOTSMGRTSLOT-ASYNC` / `SLOTSMGRTTAGSLOT-ASYNC` 及 ONE/TAGONE 的 `-DUMP` 变体、`SLOTSRESTORE-ASYNC` / `-AUTH` / `-AUTH2` / `-SELECT` / `-ACK`、`SLOTSMGRT-ASYNC-STATUS` / `-FENCE` / `-CANCEL`）
+
+> 计数更正：Codis 命令 JSON 共 **25** 个（11 同步 + 14 异步），与文档"25 条 SLOTS* 命令"一致；契约此前写的"35 个"有误，已改。
+
+| 文件 | +/− | 内容 |
+|---|---|---|
+| `src/slots_async.c`（新） | 1517 行 | Redis 8 `slots_async.c` 移植：批次化迭代器（`OrderedIndex` tag 遍历）、per-DB 缓存出站 client、14 个命令处理函数、围栏谓词、ACK 状态机、清理/解链钩子 |
+| `src/commands/*async*.json`（新） | 14 | Redis 8 文件原样复制，仅 `acl_categories` 按生成器要求补 WRITE/READ/BLOCKING/FAST/SLOW |
+| `src/commands.def` | +355 | 再生 |
+| `src/server.h` | +74/−7 | `BLOCKED_SLOTSMGRT`；`CLIENT_SLOTSMGRT_ASYNC_*`；`batchedObjectIterator` / `slotsmgrtAsyncClient`；client 的 `slotsmgrt_flags` / `slotsmgrt_fenceq`；`server.slotsmgrt_cached_clients`（替换批次 3 的占位数组）；**key-aware** `codisAsyncMigrationInProgress(dbid, key)`；16 个原型 |
+| `src/server.c` | +9/−4 | `initServer()` 在 `server.db` 之后分配 per-DB 数组；`serverCron()` 1 秒块调用 `slotsmgrt_cleanup()` + `slotsmgrtAsyncCleanup()` |
+| `src/blocked.c` | +10 | `unblockClient()` 的 `BLOCKED_SLOTSMGRT` 分支 |
+| `src/io_threads.c` | +15 | `clientMustStayOnMainThread(c)`（单一谓词，批次 5 可扩展；当前 `c->slotsmgrt_flags != 0`），`trySendReadToIOThreads()` 与 `trySendWriteToIOThreads()` 都调用 |
+| `src/networking.c` | +24 | 三处必要钩子（与 Redis 8 相同）：client 初始化两个新字段；`freeClient()` 在 `unblockClient` 前解链；`closeClientOnOutputBufferLimitReached()` 对缓存 client 提前返回；`processInputBuffer()` 对带 `slotsmgrt_flags` 的 client 拒绝处理输入（结构性隔离） |
+| `src/slots.c` | +44/−40 | wrapper status-1 围栏改为 `codisAsyncMigrationInProgress(dbid, route_key)`；导出 `codisCheckBulkPerm` / `codisReplyAclDenial`；`codisSlotsrestorePropagate` 拆出逐项的 `codisSlotsrestorePropagateItem()` 供异步恢复复用 |
+| `src/Makefile` | +1 | `slots_async.o` |
+
+设计要点：出站连接用 `connCreate(connTypeOfCluster())` + `connBlockingConnect()`（批次 3 模式），出站 client 是真实 client（`createClient(conn)`，`authenticated=1`，`user=NULL` 同 Redis 8）；目标对每条 `SLOTSRESTORE-ASYNC` 的回复即 ACK，驱动 `sending_msgs` 记账；**源 key 只在 `slotsmgrtAsyncComplete`（全部消息 ACK、`sending_msgs==0`）时删除**，经 `dbSyncDelete` + 一条 `DEL` alsoPropagate，再以 `[migrated]` / `[migrated, remaining]` 通知围栏 client；任一非 0 errcode 则解链不删（CANCEL 语义）。围栏：仅当 key 在本批 key 集合中，或与本批某个 key 共享 tag CRC 时为真。
+
+### 批次 4 验证（macOS 预检，执行 agent 143 项检查 + 主代理独立复验）
+
+| 检查 | 结果 |
+|---|---|
+| 注册 | `COMMAND COUNT` 285 → 299，恰好 +14；`COMMAND LIST` 中 async 命令 14 条 |
+| ONE-ASYNC 全链路 | 4 key → `:4`，目标值一致，源仅在最终 ACK 后删除，源副本看到删除（主代理复验：源 201→197、目标 4、源副本 197，`SLOTSCHECK` 两端 OK） |
+| **ACK 中途失败** | 250 key 迁移中目标 `CLIENT PAUSE`：中途 STATUS `sending_msgs=42, keys=100`；目标被杀 → `-ERR interrupted: connection closed`、STATUS 置空、**源 252 个 key 全在（副本同）**；重启目标重跑 → 250 全部迁走 |
+| SLOT / TAG 变体 | TAGONE-ASYNC 组 3 个同批；SLOT-ASYNC `[5,15]`；TAGSLOT-ASYNC 排空 tag slot；`-DUMP` 变体不联网返回 delete+object 消息，payload 经 AUTH/SELECT 握手回灌（`[ACK,0,OK]`）后值与 TTL（≈5000 ms）一致；错 AUTH → `-1` 并断连；CANCEL 中途 → `1`、key 保留。主代理复验：SLOT-ASYNC（`from to` 区间）196 个迁走；TAGSLOT-ASYNC（`slot numkeys`）→ `[3,0]`；空闲 FENCE → `OK`、CANCEL → `1` |
+| status-1 围栏 | 在飞批次含 `kA` 与 `{t}` tag：`kA` → `[1,…]`、同 tag `{t}:other` → `[1,…]`、同 DB 无关 key → `[2,OK]`；完成后全部 `[2,…]`（主代理复验无关 key 放行一致） |
+| IO 线程（A3） | `io-threads 4` 下 `io_threads_active:1`，10k key slot 迁移结果一致、无崩溃、`SLOTSCHECK` OK |
+| ACL | `~allowed:*` 用户：混合 ONE-ASYNC / 含越权 key 的 SLOT-ASYNC → NOPERM 不动；多 selector 拼接用户 TAGSLOT-ASYNC → NOPERM |
+| 守卫 / 回归 | standalone 下 14 条异步命令均 `codis mode is disabled`（主代理复验 4 条一致）；批次 3 同步家族快速回归全绿 |
+
+### 批次 4 审阅修正（负责人静态审阅意见，已并入同一提交）
+
+| 修正 | 实现 | 验证 |
+|---|---|---|
+| 出站连接被包装成已认证、无 ACL 的普通 client，目标发来的数据进入通用命令分派 | 专用读处理器 `slotsmgrtAsyncReadHandler()` 只解析每条在途消息对应的一个 ACK 回复（`*3 SLOTSRESTORE-ASYNC-ACK errcode msg` / `+OK` / `-<code> msg`），非 ACK 数组、bulk/整数帧、垃圾、无在途消息时的多余字节均按非 0 errcode 语义中止（不删源、解链、释放连接）；`processInputBuffer()` 对带 `slotsmgrt_flags` 的 client 拒绝输入（即使处理器被换回）；回复行/bulk 上限 64 KB | 假目标回 `*3 SET foo bar` → 发起者收 `-ERR interrupted: illegal reply…`，源端 `foo` 未创建、key 全在、STATUS 置空、`CLIENT LIST` 无残留；**旧二进制会执行该帧（foo 被创建）**，新二进制拒绝；`+OK` 不足后断连 → 中止不删（主代理复验：源 3 key 原样、`foo`=0、连接释放） |
+| 握手与首批数据一起入队，`SELECT` 被拒时恢复仍可能在旧 DB 执行 | `slotsmgrtAsyncHandshake` 状态机 INIT→AUTH(/AUTH2)→SELECT→READY，READY 后才排队批次字节；握手失败在任何 restore 之前中止 | 目标 ACL 用户 `+@all -select`、源 db1 迁移 → `select failed: NOPERM…`，源 key 在，目标 db0 旧值保持，MONITOR 仅有 AUTH2/SELECT、无 `SLOTSRESTORE-ASYNC`；带 select 权限的用户 db1→db1 正常 |
+| 在线迁移在 restore 前先发独立 `delete`，连接中断或恢复失败时丢掉目标旧值 | 在线批次只发 `object`；`-DUMP` 变体保持 `delete`+`object` 输出 | 线上抓包 旧 `[SELECT, delete, object, …]` → 新 `[SELECT, object, …]`；`-DUMP` 输出结构不变；目标中途被杀后保留旧值、源 key 在 |
+| 异步 TTL 未做上界检查，`expire` 传播相对 TTL | 恢复与 `expire` 在相加前按同步路径规则校验（非整数 / 负数 / 溢出三种文案），恢复复用 `codisSlotsrestorePropagateItem()`，`expire>0` 传播 `PEXPIREAT <绝对>`，`expire 0` 传播 `PERSIST` | 目标+副本+AOF：`PTTL` 一致且重放不重置，清除后 `PTTL -1` 两端一致并经重启保持；三种非法值拒绝且 key 不动 |
+| 发起者先断开时队首 `FENCE` 等待者收到计数/数组 | 新 `CLIENT_SLOTSMGRT_ASYNC_INITIATOR` 位标记发起者；发起者收 `[migrated]` / `[migrated, remaining]`，`FENCE` 等待者收 `+OK`，已断开的等待者跳过 | 200 key 批次被 `CLIENT PAUSE 6000 WRITE` 卡住、发起者被 `CLIENT KILL` → FENCE 收 `+OK`；发起者在线 → `:200` 且 FENCE `+OK` |
+
+审阅修正附带：① 目标侧 `SLOTSRESTORE-ASYNC-SELECT` 现在按调用者的 `select` 权限校验（之前任何已认证迁移用户都能切库，这是让"允许恢复但拒绝切库"场景可表达的必要条件）；② 修复了 `ACLCheckAllUserCommandPerm` 包装对 NULL `idxptr` 的崩溃（其内部无条件写 `*idxptr`）；③ 测试中发现并修复了状态机 READY 落回 INIT 重发 SELECT 的问题，保留为回归用例。
+
+### 批次 5 改动（RDB HTTP 导出，`codis_rdb_export.c`）
+
+| 文件 | +/− | 内容 |
+|---|---|---|
+| `src/codis_rdb_export.c`（新） | 865 行 | Redis 8 `codis_rdb_export.c` 移植：请求形态识别、403/404/400 响应、TOCTOU 安全的文件打开、增量 fd 流式发送、令牌桶、限速暂停的时间事件恢复 |
+| `src/server.h` | +46 | `client.codis_rdb_export_probe`（UNDETERMINED→EXPORT/NOT_EXPORT）、`client.codis_rdb_export_state`、`READ_FLAGS_CODIS_RDB_EXPORT_CANDIDATE` / `_NOT_EXPORT` 两个读结果交接位、`codis_rdb_export_rate_tokens/_last_ms`、`CODIS_RDB_EXPORT_*` 与 3 个原型 |
+| `src/networking.c` | +79/−5 | client 初始化与 `freeClient` 清理；读路径钩子（`ioThreadReadQueryFromClient` / `processClientIOReadsDone` / `readQueryFromClient` / `parseInputBuffer` 内消费观测）；预取 slot 改用 `getKVStoreIndexForKey`（契约 §7 项） |
+| `src/io_threads.c` | +8/−3 | `clientMustStayOnMainThread()` 扩展：仅按主线程持有的导出状态判定 |
+| `src/server.c` | +3 | `initServer()` 令牌桶状态初始化 |
+| `src/config.c` | +13/−2 | `applyCodisRdbExportRateLimit()` 接入注册表（替换批次 1 的 NULL + 注释） |
+| `src/Makefile` | +1 | `codis_rdb_export.o` |
+
+`rdb.c` / `debug.c` 未挂钩（Redis 8 亦未挂；D10 的魔数 `VALKEY` 校验在 `codis_rdb_export.c` 内）。
+
+设计要点（D9/D10，审阅修正后）：**每个连接只判一次**——`client.codis_rdb_export_probe` 对真实连接初始化为 UNDETERMINED（fake/内部 client 直接 NOT_EXPORT），首个请求决定后不再变更；主线程入口与 IO 线程入口共用同一谓词 `codisRdbExportTryHandle()`（精确 `GET /codis/rdb/latest HTTP/1.0|1.1`，头部 ≤8 KB 到 `\r\n\r\n`，头部不完整时跨读累积）。RESP 消费在 `parseInputBuffer()` 内、`parseInlineBuffer/parseMultibulkBuffer` 推进 `qb_pos` 时即观测（在任何裁剪之前），一旦消费即判 NOT_EXPORT——因此被裁剪到只剩 bulk value 的后续缓冲区不会再被检查。IO worker 只置 `read_flags` 候选位，主线程在 read completion（`processClientIOReadsDone()`）消费后再设置导出状态；`clientMustStayOnMainThread()` 按主线程持有的导出状态钉住读写两条分派路径；导出 client 的回复 buffer 保持为空，不进入 `handleClientsWithPendingWrites`。流式输出字节与 Redis 8 一致（状态行、头部、`Content-Length`、`Connection: close`），`connWrite` 直写，按 `NET_MAX_WRITES_PER_EVENT` 分块，限速暂停用时间事件恢复；令牌桶公式与 Redis 8 相同（惰性补充），补充量先按桶内剩余容量饱和再做整数转换，`CONFIG SET` 重算并恢复在途导出。文件头按上游 9 字节布局完整校验（`VALKEY` + `%03d` 版本，即 `VALKEY081`；`VALKE`/截断/`VALKEY008`/`VALKEZ081`/`REDIS0011` 均 404；头合法但正文截断与 Redis 8 一样仍 200）。HTTP 导出发送的是磁盘上最新的 RDB 文件——无快照时 404。**dashboard 的远程拉取只下载已有快照；需要新快照时由调用方先执行 BGSAVE**（见 doc/rdb_analysis_zh.md）。
+
+### 批次 5 验证（macOS 预检，执行 agent + 主代理独立复验）
+
+| 检查 | 结果 |
+|---|---|
+| 基础导出 | 5000 key / 5 类型 / 带 TTL：`HTTP/1.1 200 OK` + `Content-Type/Length/Disposition/X-Codis-RDB-Mtime/Connection: close`，与 `codis-server-redis8` 的头部布局 diff 为空；`valkey-check-rdb` 通过；`cmp` 与 `BGSAVE` 产物逐字节一致，源/导出加载/BGSAVE 加载三处 `DEBUG DIGEST` 相同。主代理复验：无快照 → 404；BGSAVE 后 200、154985 字节、`cmp` IDENTICAL、check-rdb 通过；无/错认证 → 403；导出期间 RESP 正常 |
+| 限速 | 10.6 MB：无限 0.03 s，`1mb` 10.44 s；下载中途 `CONFIG SET 1mb→10mb` → 吞吐 1.05 MB/s → 7.5 MB/s，总 4.0 s；各变体字节一致 |
+| IO 线程（A6） | `io-threads 4` 下 `io_threads_active:1`、`io_threaded_reads_processed:580878`；导出 + RESP 流量（400 条，0 错）+ 异步迁移 `[2,0]` 并发 → 导出有效、`SLOTSCHECK` 两端 OK、无崩溃；`io-threads-always-active yes` 下导出仍完成且字节有效 |
+| 连接语义 | 中途断开 → 其他 client 不受影响；`CLIENT KILL ID` → `1`；3 次中止导出内存 25.06→25.12 MB 稳定；`CLIENT LIST` 无残留 |
+| 回归 | `codis-enabled no` + export no → 404 与 Redis 8 字节一致；`COMMAND COUNT` 299；批次 1–4 快速检查全绿 |
+
+### 批次 5 审阅修正（负责人静态审阅意见，已并入同一提交）
+
+| 修正 | 实现 | 验证 |
+|---|---|---|
+| HTTP 识别以 `qb_pos == 0` 为据，RESP 解析器裁掉已消费前缀后 bulk value 若形如 HTTP 会被导出处理器接管 | 连接级 probe 状态机 + 单一共享谓词；消费在解析循环内推进点观测（裁剪之前）；worker 侧仅置 `read_flags`，主线程在 read completion 应用 | 分片 HTTP（3 次写）→ 200 且正文一致；HTTP 形态的 RESP bulk value 单独到达 → `+OK`、`GET` 原样、导出计数不变；RESP 先于 HTTP 的连接按普通协议垃圾处理；**逐字节分片模糊测试 1186 用例/服务器（IO 线程关/开）0 失败**（主代理复验 bulk value 分片一致） |
+| IO worker 直接写 `ClientFlags` 位域 | 改用 `READ_FLAGS_CODIS_RDB_EXPORT_CANDIDATE` 读结果交接；`ClientFlags.codis_rdb_export_pending` 删除 | grep 证明 worker 路径无 `c->flag.*` 写；`io-threads 4` 导出字节一致 |
+| 文件头只比 5 字节 `VALKE` | 完整 9 字节 `VALKEY081`（`rdbWriteHeader()` 为 `%s%03d`，不是 `%04d`） | 合法头 200；`VALKE`/`VALKEY`/`VALKEY00`/`VALKEY008`/`VALKEY0081`/`VALKEZ081`/`REDIS0011`/`VALKEYXXXX`/`VALKEY080` 均 404 |
+| 令牌补充以 `(long double)LLONG_MAX` 截断，转换后仍可能越界 | 补充量先按 `burst − tokens` 饱和，再做整数转换 | 限速 `LLONG_MAX`/`0`/`1mb` 各 3 次导出正常，内存稳定 |
+
 ### 偏差与备注
 
+- 批次 5 偏差：① `time_independent_strcmp` 在 Valkey `acl.c` 中是 static（不在允许范围），在 `codis_rdb_export.c` 内复刻；② 魔数按 D10 接受 `VALKEY`；③ `aeTimeProc` 在 Valkey 返回 `long long`（Redis 8 为 `int`），签名适配；④ **测试中抓到并修复一个真实崩溃**：早退路径（`WAIT_MORE`/已处理）跳过了 `beforeNextClient()`，client 持有共享 query buffer 不放，下一个连接 `readToQueryBuf` 断言崩溃——由种子化的 HTTP 分片模糊测试发现，Redis 8 的 `goto done` 会经过该清理，移植后改为落到循环尾部；模糊测试保留为回归。⑤ 顺带观察到上游既有差异：含 NUL 的内联垃圾 Valkey 回 `Protocol error: embedded NUL byte`，Redis 8 静默，不属导出契约。
+- dashboard 消费方 `pkg/topom/topom_rdb_analysis_remote_fetch.go` 无需改动：发送 `GET /codis/rdb/latest` + `X-Codis-RDB-Auth`，期待 200 + `Content-Length`/`Content-Disposition`，已验证字节兼容。
 - **D5 实现载体偏差**：Valkey 9.2.1 已无 `zskiplist`（zset 改为 fbtree 支撑的 `OrderedIndex`），tag 索引改用 `OrderedIndex`（score = 完整 CRC32 的 double，32 位精确；元素为自持 sds 副本），add/delete/rebuild/assert 语义与 Redis 8 相同；契约 D5 已同步措辞。
 - CRC32 表放在 `slots.c`（Valkey 无 `crc32.c`），IEEE 实现，与 Go 侧 `crc32.ChecksumIEEE` 等价。
 - `codis-rdb-export-rate-limit` 的 apply 回调留批次 5（依赖 `codis_rdb_export.c`）。
@@ -142,12 +234,62 @@
 - `ansible/roles/codis-server/templates/redis.conf:681` 及 `ansible/roles/*` 仍引用 `redis-*` / `redis.conf`。
 - 用户可见文案中的字面 `redis-check-aof`：`pkg/topom/topom_pitr.go:292,296`（错误文本）及 `:68,264,284`、`topom_pitr_disk.go:24`、`topom_pitr_run.go:176-481`、`topom_pitr_test.go:441,484,908-913`、`cmd/fe/assets/pitr.js:216`、`doc/pitr_flashback_zh.md`、`doc/architecture_zh.md`、`doc/capability_boundaries_zh.md`、`doc/build_and_release_zh.md`。
 
-- 批次 3 审阅备注：① 相对 TTL 恒在未来，`checkAlreadyExpired` 分支在 SLOTSRESTORE 线格式下不可达（忠实镜像上游）；② 溢出仅在 `LLONG_MAX − now` 之外触发（上游规则）；③ wrapper 自身声明的路由 key 在本构建中不受 ACL 强制（`SLOTSMGRT-EXEC-WRAPPER denied:k PING` → `[2, PONG]`，VARIABLE_FLAGS key spec），越权由内层检查兜住；④ `SLOTSDEL` 现在先物化 slot 内全部 key 再全有或全无地删除，大 slot 可后续改两遍扫描。
+- 批次 3 审阅备注：① 相对 TTL 恒在未来，`checkAlreadyExpired` 分支在 SLOTSRESTORE 线格式下不可达（忠实镜像上游）；② 溢出仅在 `LLONG_MAX − now` 之外触发（上游规则）；③ ~~wrapper 路由 key 不受 ACL 强制~~ → 二审已修：路由 key 显式经 `codisAclCheckBulkCommand()` 校验；④ `SLOTSDEL` 现在先物化 slot 内全部 key 再全有或全无地删除，大 slot 可后续改两遍扫描。
+- 批次 4 偏差：① `BLOCKED_SLOTSMGRT` 在 `unblockClient()` 中须退役 `pending_command`——Valkey 会在解阻塞时重执行阻塞 client 的待处理命令（Redis 8 只对 key 阻塞类命令置 `CLIENT_PENDING_COMMAND`），否则每个围栏调用方会多收到一个 `:0`、打乱 proxy 的回复配对，这是 Valkey 侧的关键适配；② 14 条异步命令补了 `codis mode is disabled` 守卫（Redis 8 无此概念）；③ Redis 8 恢复内部（`KeyMetaSpec`、`estoreAdd`、stream idmp）换成 Valkey 等价（`dbAdd`/`setExpire`，hash field TTL 由 `dbAdd` 自行跟踪）；④ 命令签名备忘：`SLOTSMGRTONE-ASYNC/TAGONE-ASYNC host port timeout maxbulks maxbytes key…`，`SLOTSMGRTSLOT-ASYNC/TAGSLOT-ASYNC host port timeout maxbulks maxbytes slot numkeys`，`SLOTSMGRT-ASYNC-STATUS/FENCE/CANCEL` 无参数。
+- 测试备注：随包 `valkey.conf` 的 `repl-diskless-sync-delay 5`（上游默认）会让副本全量同步延迟 5 秒启动，本地短时测试需设为 0 或等待 >5 秒，否则 `master_link_status` 短暂为 `down`。
 - 批次 3 偏差：⑤ `SLOTSCHECK` 分区违例文案为 `codis tag index check failed: …`（Redis 8 为 `codis slot keyspace mismatch: …`，Go 侧不解析）；⑥ 目标拒绝连接报 `-IOERR error or timeout writing to target`；⑦ 同步迁移 socket 缓存放在 `slots.c`（惰性 TTL 清理），导出 `slotsmgrt_cleanup()` 供批次 4 挂 `serverCron`；⑧ argv key 对象须用 `objectGetVal()` 而非 `objectGetKey()`。
 
-### 下一步（§3 批次 4：异步迁移家族）
+### 下一步（P2：Go 侧与工具链）
 
-`slots_async.c`（Redis 8 1007 行）+ 24 条异步 JSON + `commands.def` 再生；出站连接按 D7 用 `connection` API；`BLOCKED_SLOTSMGRT` 的 `blocked.c` 分支；`codisAsyncMigrationInProgress()` 的 setter；`slotsmgrt_cleanup()` 挂 `serverCron`；验收：`SLOTSMGRT*-ASYNC` 全家族、ACK 流控（errcode 非 0 中止且数据保持）、`-DUMP` 变体、`FENCE`/`CANCEL`/`STATUS`、`EXEC-WRAPPER` status 1、`io-threads 4` 下迁移客户端不被 IO 线程接管（A3）。
+批次 5 审阅提交后 P1 代码面完成。P2 按契约 §4/§5/§11 执行：proxy 14 条新命令（`INCREX`、`DELIFEQ`、`PH*` 12 条，新文件 `valkey_commands.go`）+ `MSETEX` 显式拒绝 + 单测；`GroupAddServer` 节点准入（`server_name == valkey` + `SLOTSINFO`）与迁移前校验；fe 版本显示改 `valkey_version`；`third_party/rdb` 解析器扩到 `VALKEY`/v81 + `BTREE`/`LISTPACK2`/`HASH_2`/`PATH_HASH`；`pkg/shake` 对 9.2 新 RDB 类型验证；验证脚本/ansible/文案改名（实施记录「P2 遗留」清单）。
+
+## P2 Go 侧与工具链（工作树，待审阅提交）
+
+按文件集拆成四个互不相交的任务并行执行，合并态：`go build ./...` 通过；`go test ./pkg/proxy/ ./pkg/topom/ ./pkg/shake/` 全绿；`third_party/rdb`（嵌套模块，需在该目录内运行）5 个包通过。
+
+### A. proxy（`pkg/proxy`）
+
+- 新文件 `valkey_commands.go`（+47）按 `stream_commands.go` 模式注册契约 §4 的 14 条命令：`INCREX`、`DELIFEQ`、`PHSET`、`PHMSET`、`PHDEL`、`PHPATHDEL` 为写；`PHGET`、`PHMGET`、`PHGETALL`、`PHPATHCOUNT`、`PHPATHEXISTS`、`PHPATHSCAN`、`PHPREFIXES`、`PHSCAN` 为读。全部单 key、key 在 argv[1]，与 14 个 JSON 的 key_specs（`begin_search index pos 1` / `find_keys range lastkey 0`）一致，与 §4 表无出入；服务端没有 `PHPATHEXPIRE` 命令。`mapper.go` 只加一行 `registerValkeyCommandOps(opTable)`，`router.go` 无需改动（默认 hash 索引即 argv[1]）。
+- `MSETEX` 显式 `FlagNotAllow`（argv[1] 是 `numkeys`），客户端收到标准 `command 'MSETEX' is not allowed`，不进入分派。
+- 单测 `valkey_commands_test.go`（+249）：大小写、14 条唯一、hash key 取 argv[1]（路径 token 作为诱饵 slot 时计数为 1/0）、读走副本/写走主库（`PHPATHCOUNT`→replica，`DELIFEQ`→primary）、`MSETEX` 拒绝、未知命令仍走旧路径。
+- 真机外活体验证：`INCREX stringk BYINT 5`→`[5,5]`、`DELIFEQ`→1、`PHSET/PHGET/PHMGET/PHSCAN` 正常，200 成员 zset `OBJECT ENCODING`→`btree`。
+- 备注：`PHSCAN`/`PHPATHSCAN` 按契约 §4 标为可读副本，而现有 `HSCAN/SSCAN/ZSCAN` 是 `FlagMasterOnly`——若要沿用 scan 惯例需改两行；§4 要求的两条迁移路径（`ForwardSync`/`ForwardSemiAsync`）断言未在本批补齐（P3 测试/文档）。
+
+### B. topom / fe / RDB 解析器 / shake
+
+- **节点准入 + 迁移前校验（D12）**：`pkg/topom/topom_valkey_check.go`（新 +55）单一 helper `checkValkeyCodisServer(pool, addr)`：`INFO` 要求 `server_name == "valkey"`，再要求 `SLOTSINFO` 非错误。文案：`server %s is not a Valkey codis-server (server_name=%q)`、`server %s does not support SLOTSINFO: %v`（另有不可达/INFO 失败两条）。`GroupAddServer` 在提升检查之后、sentinel/ACL 副作用之前调用（副本同路径）；`checkSlotActionServers` 对源主与目标主各校验一次，包成 `slot-[%d] rejected: %v`，由 `SlotActionPrepareFilter` 在 `ActionPending` 每轮及恢复的 `ActionPrepared` 未准入时执行、在任何 store 写入之前。测试：裸 Redis/非 Valkey/`SLOTSINFO` 报错三种被拒，合法节点通过。
+- **版本显示**：`topom_stats.go` 新增 `ValkeyVersion`（与 `RedisVersion` 并存），fe `dashboard-fe.js` 计算 `version = valkey_version || redis_version`、`engine`，`resource-detail.js` 显示引擎与版本；mock 同步。
+- **`third_party/rdb`（A5）**：魔数接受 `VALKEY` + 三位版本，`maxVersionValkey 81`；新增 `typePathHash = 23`（`readPathHashMap`，model `PathHashObject`，memprofiler 计入）；`typeHash2 = 22` 复用现有 hash/field-TTL 解码；`RDB_OPCODE_UPDATE 242` 经 RESP 多 bulk 读取器跳过。`BTREE`/`LISTPACK2` 仅存在于内存编码，落盘分别为 `ZSET_2`/`LISTPACK`，无需新解码。夹具 `core/testdata/valkey92.rdb`（7170 B，`BGSAVE` 真实产物，经 `valkey-check-rdb` 校验）：14 个 key——string 3（含 1 个 EX）、list 2、zset 2（listpack / 130 成员→`btree`）、hash 3（listpack / 130 / `HPEXPIRE` 字段 TTL→`HASH_2`）、set 3、pathhash 1（2 条 path）；`TestParseValkey92RDB` 断言各类型计数、恰好 1 个过期 key、btree 编码、HFE 计数、path 内容。**夹具被根 `.gitignore` 的 `*.rdb` 忽略，提交时须 `git add -f`**（现有 `redis8.rdb` 同样强制跟踪）。
+- **`pkg/shake`（A5/A8）**：shake 自带读取器（不用 `third_party/rdb`），新增 `rdb/types/pathhash.go`（+44）完整消费 path/field 并重写 `PHSET`；`shake_valkey_integration_test.go`（+388）对同一混合数据集：sync 模式的 RDB 加载→重放阶段 PASS（A8 仍为部分：未演练 PSYNC/全量编排），scan 模式 PASS；`bin/codis-server` 缺失时 `t.Skip`。
+- 测试：`go test ./pkg/topom/` 16.7 s ok、`./pkg/shake/` ok、rdb 嵌套模块 5 包 ok、`go vet`/`gofmt` 干净。
+
+### C. 脚本 / ansible / 文档改名（记录「P2 遗留」清单）
+
+- `scripts/validation`：`vlib.py`（`redis_cli()` 原先调 `bin/redis-cli`，运行时必然失败；`pitr_redis_check_aof_bin` 默认值）、`env/collect_env.py`、`env/setup_cluster.py`、`pitr/run_pitr.py`、`perf/run_benchmark.py`（`valkey-benchmark`）、`suite/run_suite.py`、`browser/tests/helpers.js`（默认 CLI 路径）、`browser/README.md`、`README.md`。
+- `ansible`：模板 `redis.conf`→`valkey.conf`、`redis-sentinel-admin.sh`→`valkey-sentinel-admin.sh`（`git mv`），`tasks/main.yml` 与 `codis-server-admin.sh` 模板同步；role 目录 `redis-sentinel`、inventory 组名、`redis_sentinel_*` 变量、`/data/redis-6379` 是 inventory/标识符名，不改。
+- 文档（仅改名、不改语义）：`pitr_flashback_zh.md`、`architecture_zh.md`、`capability_boundaries_zh.md`、`build_and_release_zh.md`。
+- 命中分类：修正 ~97 行（产物/配置名）；保留 legacy ~25 行（`redis8` 基线、`extern/redis-8.6.3`、`REDIS0013` 夹具来源）；保留散文/标识符 ~290 行（"Redis 8 Codis Server" 散文、`RedisError`/`redis_cli` 等标识符、Makefile 目标名 `build-no-redis-platform`）。`ansible-playbook --syntax-check` 本机未装未跑，PyYAML 载入全部 playbook/tasks 通过；`binaries-version` passed。
+
+### D. 残留收口（会让 Linux 验证直接失败或显示错名的项）
+
+- `security/run_dependency_audit.py`：`codis-server --version` 断言从 `8.6` 改为 `Valkey` + `v=9.2.1`（与 `run_build_contract.py` 同法）；无 legacy 分支。
+- `rdb/run_rdb_analysis.py`：body 魔数改为 `VALKEY\d{3}` 全匹配（9 字节），脚本无法指向旧基线故不再接受 `REDIS`。
+- `pkg/topom` PITR 错误/日志与注释、`topom_pitr_test.go` 期望、`cmd/fe/assets/pitr.js:216`：字面 `redis-check-aof` → 解析后的二进制路径或 `valkey-check-aof`；永久缺失的夹具路径保持。
+- `admin/codis-server-admin.sh:12,14` → `/tmp/valkey_6379.pid|.log`（ansible 模板对应行是 `{{ workdir }}/redis_{{ port }}`，与 `valkey.conf` 的 pidfile/logfile 联动，留 P3 一并改）。
+- `build_and_release_zh.md:27,48-50,128`、`architecture_zh.md:92`：默认树/版本断言改为 Valkey 9.2.1，注明 `make codis-server-redis8` 仍可用。
+- 仍过时的字面量（P3）：`doc/tutorial_zh.md:151`、`doc/tutorial_en.md:103`、`scripts/validation/fixtures/sample.rdb`（`REDIS0013`）。
+
+### P2 审阅修正（负责人静态审阅意见，已并入对应提交）
+
+| 修正 | 实现 | 验证 |
+|---|---|---|
+| Shake 命令表缺 `PHSET` 等，生产 worker 得到空 key 列表 → 绕过 key 过滤并触发静态分片 writer 广播 | `pkg/shake/commands/table.go` 新增 `INCREX`、`DELIFEQ` 与 `PATHHASH` 组 12 条（均 `index:1` + `range 0,1,0`，与 JSON key_specs 一致）；`receiveAOF` 在 ctx 取消后安静返回（否则 sync 模式测试/worker 关闭会 `os.Exit(1)`） | `pkg/migration/worker_valkey_integration_test.go`（生产路径 `migration.Run`，ModeSync，3 个活实例、两个分片按 slot 579 切分、`block_key_prefix=["{z}"]`）：左右分片各 `phset=1`/`restore=1`，`PHGET` 只在归属分片返回，过滤 key 两端 `EXISTS=0`，PHSET 总数 2 而非 3；反向对照（改坏表项）报"written to the wrong shard"。新增 `TestShakeSyncStandaloneReaderIncremental`：真实 `SyncStandaloneReader` PSYNC 全量 + 增量（`SET` 与 `PHSET /api/v2`）四项均到达目标；**A8 仍为部分**：sentinel/cluster 读取器、`PreferReplica`、diskless EOF 帧未验证 |
+| 默认验证套件进入 Redis 8 gate（子脚本要求已移除的 `bin/redis-cli`）；Ansible 模板缺 `codis-enabled yes`，部署后会被 `SLOTSINFO` 准入拒绝 | `run_suite.py` 新 `--gate {valkey,redis8}`（默认 valkey）与 `--baseline redis8` 别名、`--list` 计划打印；gate 为产物表（valkey：`bin/codis-server`/`bin/valkey-cli`/`bin/valkey-benchmark`/`config/valkey.conf`；redis8：`bin/codis-server-redis8`/`bin/redis-cli-redis8`/`bin/redis-benchmark-redis8`/`config/redis8.conf`）；`run_functional_gate.py` 与 `scripts/redis8_local_validation.py` 按 gate 取产物，场景配置以随包 gate 配置为基底；Ansible `valkey.conf` 在 `databases 16` 后加 `codis-enabled yes` + 两个迁移认证空默认值 | `--list` 默认计划零 legacy 产物、`--baseline redis8` 零 valkey 产物；真实 e2e 两个 gate 均 passed（valkey：`Valkey server v=9.2.1`；redis8：`Redis server v=8.6.3`）；Jinja2 渲染后 `codis-enabled yes`、`cluster-enabled` 为注释，用渲染配置真实启动 → `CONFIG GET codis-enabled=yes`、`cluster-enabled=no`、`SLOTSINFO` 正常 |
+| 已持久化为 `ActionMigrating` 的任务绕过准入；helper 用裸 `Do("SLOTSINFO")`，REST 入口重复探测 | helper 改用 `SlotsInfo()`（校验回复形状）；REST `GroupAddServer` 去掉重复探测，`Topom.GroupAddServer` 为唯一入口；`newSlotActionExecutor` 的 `ActionMigrating` 分支在任何 `SLOTSMGRT*` 之前复检源/目标，失败回 `slot-[%d] rejected: %v` | `TestSlotActionMigratingRechecksAdmissionAfterRestart`：共享 store 关闭再重开（Dashboard 重启），源 `server_name=redis` → 两端均无 `SLOTSMGRT*`、计数器 0；目标失败 → 源通过但无迁移命令；正向恢复用例通过；`GroupAddServer` 新增"valkey 但 `SLOTSINFO` 形状错"拒绝用例 |
+| Path Hash 按文件声明计数预分配 map；`UPDATE` 跳过逻辑按声明长度分配整个 bulk；样本缺 Stream | Path Hash 无预分配，声明计数只作循环上界、按实际读取增长；`RDB_OPCODE_UPDATE` 改为明确拒绝：`rdb: opcode UPDATE (dataset mutation) is not supported by static analysis`；样本加入 Stream（Valkey 9.2 落盘为 `STREAM_LISTPACKS_3`，解码器已支持） | `core/corrupt_test.go`：截断 Path Hash、声明 `2^40` 计数 + 极少数据（快速失败，<2 s）、截断 stream 均报错；夹具重生成（15 key：+1 stream，`XADD MAXLEN 3`，解码 Length=3）；`valkey-check-rdb` OK |
+| `PHSCAN`/`PHPATHSCAN` 可读副本 | 改 `FlagMasterOnly`，与 `HSCAN` 一致 | 读副本测试改为 primary=3/replica=1，并断言 `IsMasterOnly()` |
+
+说明：`ActionMigrating` 复检失败时 `models` 无持久化"失败"状态，槽位停留在 `ActionMigrating` 且不发出迁移命令；`make gotest` 在沙箱因禁止绑定 loopback 无法整套通过，各包测试已分别运行。
 
 ## 验收表状态
 
@@ -155,6 +297,11 @@
 |---|---|---|
 | A0 | 预检部分通过 | macOS：构建、版本断言、`codis-enabled yes` 启动、互斥报错、`CONFIG GET/SET/REWRITE`；Linux 真机待验证 |
 | A1 | 预检部分通过 | 桶位校验 + tag 索引生命周期（含 SWAPDB / 全量同步 tempDb 交换 / discardTempDb）在 macOS 通过；`SLOTSHASHKEY`↔Go `Hash()` 1000 key 对拍（批次 3）macOS 预检通过；Linux 真机待验证 |
-| A2 | 预检部分通过 | 同步迁移四命令 + `EXEC-WRAPPER` 的 -1/0/2 在 macOS 通过；status 1 待批次 4；Linux 真机待验证 |
 | A4 | 预检部分通过 | 7 种类型 `SLOTSRESTORE`（含 field TTL / btree zset / Path Hash）在 macOS 通过；Linux 真机待验证 |
-| A3、A5–A9 | 未开始 | 依赖批次 4–5 与 P2/P3 |
+| A6 | 预检部分通过 | RDB HTTP 导出字节兼容、限速、`io-threads 4` 下与 RESP 流量及异步迁移并存在 macOS 通过；Linux 真机待验证 |
+| A3 | 预检部分通过 | 异步家族全链路、ACK 中途失败不删源、key-aware 围栏、`io-threads 4` 在 macOS 通过；Linux 真机待验证 |
+| A2 | 预检通过（macOS） | wrapper 四种 status（含 key-aware `1`）齐备 |
+| A5 | 预检通过（macOS） | `third_party/rdb` 解析混合类型 Valkey v81 夹具（含 `HASH_2`、Path Hash、btree 落盘为 `ZSET_2`）计数正确；Linux 真机待验证 |
+| A7 | 预检部分通过 | proxy 14 条命令路由与 `MSETEX` 拒绝单测通过；两条迁移路径断言待 P3 |
+| A8 | 预检部分通过 | shake scan PASS；sync：RDB 加载→重放、真实 `SyncStandaloneReader` PSYNC 全量 + 增量追平、生产 worker 双分片落点与 key 过滤均 PASS；sentinel/cluster 读取器、`PreferReplica`、diskless EOF 帧未验证；Linux 真机待验证 |
+| A9、A4 真机 | 未开始 | 依赖 P3 与 Linux 验证 |
