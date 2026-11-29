@@ -351,7 +351,8 @@ static void codisSlotCollectKeyCallback(void *privdata, void *entry, int didx) {
  *
  * Returns an ACL_* code; *idxptr, when not NULL, receives 0 for a command, DB
  * or channel failure or the 1-based position of the first key no single
- * selector covers together with the command. */
+ * selector covers together with the command. Exported: the batch-4 async
+ * family (slots_async.c) reuses it for its slot/tag batches. */
 int codisAclCheckBulkCommand(client *c, robj **keys, int nkeys, int keyspec_flags, int *idxptr) {
     struct serverCommand bulkcmd = *c->cmd;
     keySpec spec = {
@@ -386,8 +387,8 @@ int codisAclCheckBulkCommand(client *c, robj **keys, int nkeys, int keyspec_flag
 /* Codis: reply with the same NOPERM error text and ACL log entry
  * processCommand() produces (server.c) for an ACL denial of the executing
  * command, and return C_ERR. 'idx' is the bulk index returned by
- * codisAclCheckBulkCommand(). */
-static int codisReplyAclDenial(client *c, int acl_retval, int idx, robj **keys, int nkeys) {
+ * codisAclCheckBulkCommand(). Exported for the async family. */
+int codisReplyAclDenial(client *c, int acl_retval, int idx, robj **keys, int nkeys) {
     robj *errored = (idx > 0 && idx <= nkeys) ? keys[idx - 1] : c->argv[0];
     sds msg = getAclErrorMessage(acl_retval, c->user, c->cmd, objectGetVal(errored), 0);
     addReplyErrorFormat(c, "-NOPERM %s", msg);
@@ -401,8 +402,9 @@ static int codisReplyAclDenial(client *c, int acl_retval, int idx, robj **keys, 
 
 /* Codis: single entry point for the migration and bulk-delete commands. All
  * keys affected by the command are checked in one shot, before anything is
- * deleted on this side or sent to the target. */
-static int codisCheckBulkPerm(client *c, robj **keys, int nkeys, uint64_t flags) {
+ * deleted on this side or sent to the target. Exported: the batch-4 async
+ * family runs the same one-selector rule over its slot/tag batches. */
+int codisCheckBulkPerm(client *c, robj **keys, int nkeys, uint64_t flags) {
     int idx = 0;
     int acl_retval = codisAclCheckBulkCommand(c, keys, nkeys, (int)flags, &idx);
     if (acl_retval == ACL_OK) return C_OK;
@@ -600,14 +602,6 @@ void slotscheckCommand(client *c) {
 }
 
 /* ===================== Sync migration: common helpers ===================== */
-
-/* Codis: per-DB async-migration fence consulted by SLOTSMGRT-EXEC-WRAPPER. The
- * flag array is allocated in initServer(); the async family sets/clears it. */
-int codisAsyncMigrationInProgress(int dbid) {
-    if (server.codis_async_migration_in_progress == NULL) return 0;
-    if (dbid < 0 || dbid >= server.dbnum) return 0;
-    return server.codis_async_migration_in_progress[dbid];
-}
 
 /* Codis: argument parsing matched to the Redis 8 tree, error strings included. */
 static int codisParseInt(client *c, robj *obj, int *p) {
@@ -1157,36 +1151,44 @@ void slotsmgrttagoneCommand(client *c) {
  * the same key. Every alsoPropagate() call below lands in server.also_propagate
  * and is flushed together, so the batch still reaches replicas and the AOF as
  * one MULTI/EXEC transaction. */
-static void codisSlotsrestorePropagate(client *c, int n, int *written, int *expired_del,
-                                       mstime_t *expireats) {
+/* Codis: propagate one restored item. Shared with the batch-4 async family:
+ * SLOTSRESTORE-ASYNC restores exactly one item per command and calls this
+ * with its own key/payload arguments. */
+void codisSlotsrestorePropagateItem(client *c, robj *key, robj *payload, int written, int expired_del,
+                                    mstime_t expireat)
+{
+    if (expired_del) {
+        /* Already expired: propagate only the removal of the stale local
+         * copy, never data. */
+        robj *aux = server.lazyfree_lazy_server_del ? shared.unlink : shared.del;
+        robj *argv[2] = {aux, key};
+        alsoPropagate(c->db->id, argv, 2, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+        return;
+    }
+    if (!written) return;
     robj *cmdname = createStringObject("SLOTSRESTORE", 12);
     robj *zero = createStringObject("0", 1);
+    robj *argv[4] = {cmdname, key, zero, payload};
+    alsoPropagate(c->db->id, argv, 4, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+    if (expireat != 0) {
+        robj *when = createStringObjectFromLongLong(expireat);
+        robj *pargv[3] = {shared.pexpireat, key, when};
+        alsoPropagate(c->db->id, pargv, 3, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
+        decrRefCount(when);
+    }
+    decrRefCount(zero);
+    decrRefCount(cmdname);
+}
 
+static void codisSlotsrestorePropagate(client *c, int n, int *written, int *expired_del,
+                                       mstime_t *expireats) {
     /* The command's own (relative-TTL) propagation is replaced below. */
     preventCommandPropagation(c);
 
     for (int i = 0; i < n; i++) {
-        if (expired_del[i]) {
-            /* Already expired: propagate only the removal of the stale local
-             * copy, never data, and do it in this item's position. */
-            robj *aux = server.lazyfree_lazy_server_del ? shared.unlink : shared.del;
-            robj *argv[2] = {aux, c->argv[i * 3 + 1]};
-            alsoPropagate(c->db->id, argv, 2, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
-            continue;
-        }
-        if (!written[i]) continue;
-        robj *argv[4] = {cmdname, c->argv[i * 3 + 1], zero, c->argv[i * 3 + 3]};
-        alsoPropagate(c->db->id, argv, 4, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
-        if (expireats[i] != 0) {
-            robj *when = createStringObjectFromLongLong(expireats[i]);
-            robj *pargv[3] = {shared.pexpireat, c->argv[i * 3 + 1], when};
-            alsoPropagate(c->db->id, pargv, 3, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
-            decrRefCount(when);
-        }
+        codisSlotsrestorePropagateItem(c, c->argv[i * 3 + 1], c->argv[i * 3 + 3], written[i],
+                                       expired_del[i], expireats[i]);
     }
-
-    decrRefCount(zero);
-    decrRefCount(cmdname);
 }
 
 /* SLOTSRESTORE key ttlms payload [key ttlms payload ...] */
@@ -1377,16 +1379,18 @@ void slotsmgrtExecWrapperCommand(client *c) {
         decrRefCount(route_key);
         return;
     }
-    decrRefCount(route_key);
 
-    /* Codis: status 1 fences write commands while this DB is being migrated
-     * asynchronously. The setter belongs to the async family (later batch);
-     * until then the per-DB flag is always clear. */
-    if ((cmd->flags & CMD_WRITE) && codisAsyncMigrationInProgress(c->db->id) != 0) {
+    /* Codis: status 1 fences write commands while the wrapped key belongs to
+     * this DB's current async batch or shares its hash tag; unrelated keys
+     * proceed with status 2. The key-aware predicate lives in the async
+     * family (src/slots_async.c). */
+    if ((cmd->flags & CMD_WRITE) && codisAsyncMigrationInProgress(c->db->id, route_key) != 0) {
         addReplyLongLong(c, 1);
         addReplyError(c, "the specified key is being migrated");
+        decrRefCount(route_key);
         return;
     }
+    decrRefCount(route_key);
 
     addReplyLongLong(c, 2);
     /* No propagation here: the outer call() propagates the rewritten command

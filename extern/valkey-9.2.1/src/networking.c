@@ -383,6 +383,9 @@ client *createClient(connection *conn) {
     c->raw_flag2 = 0;
     c->capa = 0;
     c->slot = -1;
+    /* Codis: async slot migration client state (src/slots_async.c). */
+    c->slotsmgrt_flags = 0;
+    c->slotsmgrt_fenceq = NULL;
     c->ctime = c->last_interaction = server.unixtime;
     c->duration = 0;
     clientSetDefaultAuth(c);
@@ -2423,6 +2426,12 @@ int freeClient(client *c) {
     if (c->slot_migration_job) {
         clusterHandleSlotMigrationClientClose(c->slot_migration_job);
     }
+
+    /* Codis: unlink the async migration state before blocked.c unblocks the
+     * client — the cached migration client notifies its fence clients and
+     * clears the per-DB state here; a fence client removes itself from its
+     * fence queue (slots_async.c). */
+    slotsmgrtAsyncUnlinkClient(c);
 
     /* Free the query buffer */
     if (c->querybuf && c->querybuf == thread_shared_qb) {
@@ -4712,6 +4721,17 @@ static void prefetchCommandQueueKeys(client *c) {
 }
 
 int processInputBuffer(client *c) {
+    /* Codis: a cached async-migration client must never reach the command
+     * path — the target of a migration is untrusted and its input is parsed
+     * exclusively by the dedicated ACK reader (slots_async.c). If this
+     * generic path is ever reached anyway (e.g. a read handler was swapped
+     * back), refuse the input and close the client. */
+    if (c->slotsmgrt_flags & CLIENT_SLOTSMGRT_ASYNC_CACHED_CLIENT) {
+        serverLog(LL_WARNING, "slotsmgrt_async: refused generic input processing for a migration client");
+        freeClientAsync(c);
+        return C_ERR;
+    }
+
     /* Parse the query buffer and/or execute already parsed commands. */
     while ((c->querybuf && c->qb_pos < sdslen(c->querybuf)) ||
            c->cmd_queue.off < c->cmd_queue.len) {
@@ -6855,6 +6875,10 @@ int checkClientOutputBufferLimits(client *c) {
  * Returns 1 if client was (flagged) closed. */
 int closeClientOnOutputBufferLimitReached(client *c, int async) {
     if (c->flag.fake) return 0; /* It is unsafe to free fake clients. */
+    /* Codis: the cached migration client's output buffer is flow-controlled
+     * by maxbytes in slots_async.c; never free it from the obuf-limit path
+     * (same guard as the Redis 8 tree). */
+    if (c->slotsmgrt_flags & CLIENT_SLOTSMGRT_ASYNC_CACHED_CLIENT) return 0;
     serverAssert(c->conn);
     serverAssert(c->reply_bytes < SIZE_MAX - (1024 * 64));
     /* Note that c->reply_bytes is irrelevant for replica clients

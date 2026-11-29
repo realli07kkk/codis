@@ -367,9 +367,39 @@ typedef enum blocking_type {
     BLOCKED_POSTPONE, /* Blocked by processCommand, re-try processing later. */
     BLOCKED_SHUTDOWN, /* SHUTDOWN. */
     BLOCKED_INUSE,    /* Key in use by background thread. */
+    BLOCKED_SLOTSMGRT,/* Codis async migration fence (src/slots_async.c). */
     BLOCKED_NUM,      /* Number of blocked states. */
     BLOCKED_END       /* End of enumeration */
 } blocking_type;
+
+/* Codis: per-DB async slot migration client state (src/slots_async.c). The
+ * array lives in server.slotsmgrt_cached_clients and is allocated in
+ * initServer() after server.db (never in initServerConfig()), exactly like
+ * the Redis 8 tree. */
+#define CLIENT_SLOTSMGRT_ASYNC_CACHED_CLIENT (1 << 0) /* Outbound migration client. */
+#define CLIENT_SLOTSMGRT_ASYNC_NORMAL_CLIENT (1 << 1) /* User client fenced in ac->blocked_list. */
+/* Codis: a fence queue waiter queued by SLOTSMGRTONE/TAGONE/SLOT/TAGSLOT-ASYNC
+ * (the migration initiator) as opposed to SLOTSMGRT-ASYNC-FENCE. The initiator
+ * is answered with the migration result at the batch boundary, FENCE waiters
+ * with +OK. */
+#define CLIENT_SLOTSMGRT_ASYNC_INITIATOR (1 << 2)
+
+typedef struct batchedObjectIterator batchedObjectIterator;
+
+typedef struct slotsmgrtAsyncClient {
+    struct client *c;                    /* Cached outbound client, NULL when unused. */
+    int used;                            /* 0 = handshake not started, 1 = prelude started. */
+    int handshake;                       /* Codis: staged handshake state (slots_async.c enum):
+                                            0 init, 1 AUTH in flight, 2 SELECT in flight,
+                                            3 ready — batch data is only queued when 3. */
+    sds host;
+    int port;
+    long long timeout;
+    long long lastuse;
+    long sending_msgs;                   /* Messages sent minus ACKs received. */
+    batchedObjectIterator *batched_iter; /* Current batch, NULL when idle. */
+    list *blocked_list;                  /* Clients fenced until the batch boundary. */
+} slotsmgrtAsyncClient;
 
 /* Client request types */
 #define PROTO_REQ_INLINE 1
@@ -1533,6 +1563,9 @@ typedef struct client {
     robj *lib_name;                          /* The client library name as set by CLIENT SETINFO. */
     robj *lib_ver;                           /* The client library version as set by CLIENT SETINFO. */
     sds peerid;                              /* Cached peer ID. */
+    /* Codis: async slot migration client state (src/slots_async.c). */
+    long slotsmgrt_flags;                    /* CLIENT_SLOTSMGRT_ASYNC_* flags. */
+    list *slotsmgrt_fenceq;                  /* Fence queue the client waits in while blocked. */
     sds sockname;                            /* Cached connection target address. */
     time_t ctime;                            /* Client creation time. */
     list *deferred_reply;                    /* List of reply objects to be sent to the client, typically after
@@ -2453,7 +2486,7 @@ struct valkeyServer {
     size_t codis_rdb_export_rate_limit;                    /* RDB HTTP export body bytes/sec, 0 means unlimited. */
     char *codis_migration_auth_user;                       /* AUTH username used by Codis slot migration. */
     char *codis_migration_auth_pass;                       /* AUTH password used by Codis slot migration. */
-    int *codis_async_migration_in_progress;                /* [server.dbnum] Codis async slot migration fencing flags. */
+    slotsmgrtAsyncClient *slotsmgrt_cached_clients;        /* [server.dbnum] Codis async migration state per DB. */
     int cluster_port;                                      /* Set the cluster port for a node. */
     mstime_t cluster_node_timeout;                         /* Cluster node timeout. */
     mstime_t cluster_ping_interval;                        /* A debug configuration for setting how often cluster nodes send ping messages. */
@@ -3907,19 +3940,53 @@ void slotsrestoreCommand(client *c);
 void slotsmgrtExecWrapperCommand(client *c);
 void slotsmgrt_cleanup(void);
 
-/* Codis: true while the given DB is being migrated asynchronously, i.e. while
- * SLOTSMGRT-EXEC-WRAPPER must fence write commands. The async family (batch 4)
- * owns the setter; until then the per-DB flag array is all zeroes. */
-int codisAsyncMigrationInProgress(int dbid);
+/* Codis: true while the given key is part of the DB's current migrating
+ * batch or shares that batch's hash tag, i.e. while SLOTSMGRT-EXEC-WRAPPER
+ * must fence a write to it with status 1. Writes to unrelated keys of the
+ * same DB proceed. Defined in slots_async.c. */
+int codisAsyncMigrationInProgress(int dbid, robj *key);
 
 /* Codis: bulk ACL check for the commands that act on keys their arguments never
- * name (SLOTSDEL, SLOTSMGRTONE/SLOT, SLOTSMGRTTAGONE/SLOT and, from batch 4,
- * the async migration family). Requires one selector of c->user to allow the
+ * name (SLOTSDEL, SLOTSMGRTONE/SLOT, SLOTSMGRTTAGONE/SLOT and the async
+ * migration family). Requires one selector of c->user to allow the
  * executing command, the current DB and every key in 'keys' with the given
  * CMD_KEY_* access mask together; returns an ACL_* code and, via 'idxptr' when
  * not NULL, 0 for a command/DB/channel failure or the 1-based position of the
  * first offending key. Defined in slots.c. */
 int codisAclCheckBulkCommand(client *c, robj **keys, int nkeys, int keyspec_flags, int *idxptr);
+
+/* Codis: codisAclCheckBulkCommand() plus the processCommand()-style NOPERM
+ * error reply and ACL log entry; returns C_OK when allowed, C_ERR after
+ * replying. Defined in slots.c. */
+int codisCheckBulkPerm(client *c, robj **keys, int nkeys, uint64_t flags);
+
+/* Codis: propagate one restored item (SLOTSRESTORE with a zero TTL followed
+ * by an explicit absolute PEXPIREAT, or the DEL of an already-expired stale
+ * copy) so replica/AOF replay never restarts a TTL. Shared by SLOTSRESTORE
+ * and SLOTSRESTORE-ASYNC; the caller replaces its own command propagation
+ * with preventCommandPropagation(). Defined in slots.c. */
+void codisSlotsrestorePropagateItem(client *c, robj *key, robj *payload, int written, int expired_del,
+                                    mstime_t expireat);
+
+/* Codis: asynchronous slot migration family (src/slots_async.c). Reply
+ * shapes are parsed verbatim by pkg/utils/redis/client.go and
+ * pkg/topom/topom_slots.go. */
+void slotsmgrtSlotAsyncCommand(client *c);
+void slotsmgrtTagSlotAsyncCommand(client *c);
+void slotsmgrtOneAsyncCommand(client *c);
+void slotsmgrtOneAsyncDumpCommand(client *c);
+void slotsmgrtTagOneAsyncCommand(client *c);
+void slotsmgrtTagOneAsyncDumpCommand(client *c);
+void slotsmgrtAsyncFenceCommand(client *c);
+void slotsmgrtAsyncCancelCommand(client *c);
+void slotsmgrtAsyncStatusCommand(client *c);
+void slotsrestoreAsyncCommand(client *c);
+void slotsrestoreAsyncAuthCommand(client *c);
+void slotsrestoreAsyncAuth2Command(client *c);
+void slotsrestoreAsyncSelectCommand(client *c);
+void slotsrestoreAsyncAckCommand(client *c);
+void slotsmgrtAsyncCleanup(void);
+void slotsmgrtAsyncUnlinkClient(client *c);
 
 /* kvstore wrappers */
 int getKVStoreIndexForKey(sds key);

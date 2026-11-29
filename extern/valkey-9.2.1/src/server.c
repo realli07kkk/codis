@@ -1790,6 +1790,10 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
     /* Cleanup expired MIGRATE cached sockets. */
     run_with_period(1000) {
         migrateCloseTimedOutSockets();
+        /* Codis: sweep the sync family's cached target sockets and the async
+         * family's per-DB migration clients (idle/migration timeout). */
+        slotsmgrt_cleanup();
+        slotsmgrtAsyncCleanup();
     }
 
     /* Resize tracking keys table if needed. This is also done at every
@@ -3180,10 +3184,11 @@ void initServer(void) {
     }
     server.dbnum = server.cluster_enabled ? server.config_databases_cluster : server.config_databases;
     server.db = zcalloc(sizeof(serverDb *) * server.dbnum);
-    /* Codis: per-DB flags used by the sync/async migration fence query
-     * codisAsyncMigrationInProgress(). Allocated here, after server.db and
-     * server.dbnum are final, and never in initServerConfig(). */
-    server.codis_async_migration_in_progress = zcalloc(sizeof(int) * server.dbnum);
+    /* Codis: per-DB async migration state used by the SLOTSMGRT*-ASYNC*
+     * family and the key-aware SLOTSMGRT-EXEC-WRAPPER fence. Allocated here,
+     * after server.db and server.dbnum are final, and never in
+     * initServerConfig() (same placement as the Redis 8 tree). */
+    server.slotsmgrt_cached_clients = zcalloc(sizeof(slotsmgrtAsyncClient) * server.dbnum);
 
     /* Set object metadata size before creating any database key objects */
     if (server.forkless_infrastructure_enabled) {

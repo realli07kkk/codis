@@ -689,10 +689,22 @@ const void *testOnlyGetIOJobsSubmittedCounter(void) {
  * or writing for this client, so the main thread must not read now.
  * Returns C_ERR if the client is not eligible for offloading, or the job queue
  * is full, and the main thread should read the client itself. */
+/* Codis: clients taking part in a Codis slot migration must never be handed
+ * to IO threads. This covers the per-DB outbound migration client (whose
+ * connection is the migration target socket and whose reads parse the
+ * target's ACK replies that drive the async batch state machine) and the
+ * user clients fenced in BLOCKED_SLOTSMGRT while a batch is in flight. The
+ * Codis RDB HTTP export clients (later batch) extend this same predicate. */
+static int clientMustStayOnMainThread(client *c) {
+    return c->slotsmgrt_flags != 0;
+}
+
 int trySendReadToIOThreads(client *c) {
     if (server.active_io_threads_num <= 1) return C_ERR;
     /* Fake/teardown clients may have no connection; never offload those. */
     if (!c->conn) return C_ERR;
+    /* Codis: migration clients are parsed and answered on the main thread. */
+    if (clientMustStayOnMainThread(c)) return C_ERR;
     /* If IO thread is still reading, return C_OK so the main thread does not race it. */
     if (c->io_read_state == CLIENT_PENDING_IO) return C_OK;
     /* A completed read must be finished by processClientIOReadsDone on the main thread
@@ -741,6 +753,9 @@ int trySendReadToIOThreads(client *c) {
 int trySendWriteToIOThreads(client *c) {
     if (server.active_io_threads_num <= 1) return C_ERR;
     if (!c->conn) return C_ERR;
+    /* Codis: keep the migration target socket and the fence clients on the
+     * main thread, see clientMustStayOnMainThread(). */
+    if (clientMustStayOnMainThread(c)) return C_ERR;
     /* The I/O thread is already writing for this client. */
     if (c->io_write_state != CLIENT_IDLE) return C_OK;
     if (c->io_read_state == CLIENT_PENDING_IO) return C_ERR;

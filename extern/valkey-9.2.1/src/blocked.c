@@ -253,6 +253,16 @@ void unblockClient(client *c, int queue_for_reprocessing) {
     case BLOCKED_INUSE:
         unlinkBlockInUseClient(c);
         break;
+    case BLOCKED_SLOTSMGRT:
+        /* Codis: no special cleanup — the async migration owner already
+         * removed the client from its fence list and wrote the batch reply.
+         * Valkey re-runs a client's pending command at unblock time, which
+         * would answer the already-answered SLOTSMGRT*-ASYNC a second time,
+         * so the pending command is retired here (like Redis 8, where plain
+         * blockClient() never marks CLIENT_PENDING_COMMAND). The following
+         * reset branch then releases the command's argv. */
+        c->flag.pending_command = 0;
+        break;
     default:
         serverPanic("Unknown btype in unblockClient().");
     }
