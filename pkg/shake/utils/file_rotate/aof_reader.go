@@ -1,10 +1,10 @@
 package rotate
 
 import (
-	"github.com/CodisLabs/codis/pkg/shake/log"
-	"github.com/CodisLabs/codis/pkg/shake/utils"
 	"context"
 	"fmt"
+	"github.com/CodisLabs/codis/pkg/shake/log"
+	"github.com/CodisLabs/codis/pkg/shake/utils"
 	"io"
 	"os"
 	"time"

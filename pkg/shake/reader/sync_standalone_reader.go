@@ -516,6 +516,13 @@ func (r *syncStandaloneReader) receiveAOF() {
 		default:
 			n, err := r.client.Read(buf)
 			if err != nil {
+				// A cancelled context is the normal way to stop a sync task; the
+				// read only fails once the source connection is torn down. Exit
+				// quietly instead of taking the process down through Panicf.
+				if r.ctx.Err() != nil {
+					log.Infof("[%s] receive aof stopped. error=[%v]", r.stat.Name, err)
+					return
+				}
 				log.Panicf("%v", err)
 			}
 			r.stat.AofReceivedBytes += uint64(n)

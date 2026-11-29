@@ -1,9 +1,9 @@
 package client
 
 import (
-	"github.com/CodisLabs/codis/pkg/shake/log"
 	"context"
 	"fmt"
+	"github.com/CodisLabs/codis/pkg/shake/log"
 )
 
 type SentinelOptions struct {
