@@ -69,6 +69,10 @@
 #include "dict.h"       /* Hash tables (old implementation) */
 #include "hashtable.h"  /* Hash tables (new implementation) */
 #include "kvstore.h"    /* Slot-based hash table */
+/* Codis: ordered (score, element) index used by the per-DB Codis tag index. Valkey 9
+ * replaced zskiplists with the fbtree-backed OrderedIndex, so the Codis tag index
+ * (a zskiplist in the Redis 8 patch) is built on it. */
+#include "ordered_index.h"
 #include "adlist.h"     /* Linked lists */
 #include "zmalloc.h"    /* total memory usage aware version of malloc/free */
 #include "anet.h"       /* Networking the easy way */
@@ -986,6 +990,13 @@ typedef struct serverDb {
                                            * This is a subset of blocking_keys*/
     dict *ready_keys;                     /* Blocked keys that received a PUSH */
     dict *watched_keys;                   /* WATCHED keys for MULTI/EXEC CAS */
+
+    /* Codis: auxiliary, non-persistent index of keys that carry a hash tag.
+     * Ordered by full CRC32 of the tag-or-key (score) with an owned sds copy of
+     * the key as element; NULL when codis mode is disabled. It follows the
+     * keyspace on every flush/swap/load path and is discarded with the DB. */
+    OrderedIndex *codis_tagged_keys;
+
     int id;                               /* Database ID */
     struct {
         long long avg_ttl;    /* Average TTL, just for stats */
@@ -3811,6 +3822,69 @@ long long getInstantaneousMetric(int metric);
 int restartServer(client *c, int flags, mstime_t delay);
 int getCachedKeySlot(sds key);
 int calculateKeySlot(sds key);
+int getKVStoreIndexForKey(sds key);
+int getKVStoreIndexUsingCachedSlot(sds key);
+
+/* Codis: fixed 1024-slot model. Codis keeps its own CRC32/1024 slot space and
+ * never touches Redis Cluster's CRC16/16384 space; the two modes are mutually
+ * exclusive at config load. */
+#define CODIS_SLOT_MASK_BITS 10
+#define CODIS_SLOTS (1 << CODIS_SLOT_MASK_BITS)
+#define CODIS_SLOT_MASK ((unsigned long long)(CODIS_SLOTS - 1))
+
+typedef struct codisHashInfo {
+    unsigned int slot;
+    uint32_t crc;
+    int has_tag;
+} codisHashInfo;
+
+/* Codis: CRC32 (IEEE) checksum, equivalent to Go's crc32.ChecksumIEEE used by
+ * pkg/proxy/mapper.go Hash(). Defined in slots.c. */
+uint32_t codisCrc32Checksum(const char *buf, size_t len);
+
+/* Codis follows the proxy Hash() semantics: the first {...} substring is the
+ * hash tag even when it is empty. Redis Cluster's keyHashSlot() treats {} as
+ * no tag, so keep this difference explicit. */
+static inline codisHashInfo codisHashInfoForKey(const char *key, size_t keylen) {
+    size_t s, e;
+    const char *tag = key;
+    size_t taglen = keylen;
+    codisHashInfo info;
+    info.has_tag = 0;
+
+    for (s = 0; s < keylen; s++) {
+        if (key[s] == '{') break;
+    }
+    if (s < keylen) {
+        for (e = s + 1; e < keylen; e++) {
+            if (key[e] == '}') break;
+        }
+        if (e < keylen) {
+            tag = key + s + 1;
+            taglen = e - s - 1;
+            info.has_tag = 1;
+        }
+    }
+
+    info.crc = codisCrc32Checksum(tag, taglen);
+    info.slot = info.crc & CODIS_SLOT_MASK;
+    return info;
+}
+
+static inline unsigned int codisHashSlot(const char *key, size_t keylen) {
+    return codisHashInfoForKey(key, keylen).slot;
+}
+
+/* Codis tag index helpers (src/slots.c). All of them are no-ops when codis
+ * mode is disabled, so upstream paths behave exactly as before. */
+OrderedIndex *codisTagIndexCreate(void);
+void codisTagIndexFree(OrderedIndex *index);
+void codisTagIndexReset(serverDb *db);
+void codisTagIndexAdd(serverDb *db, sds key);
+void codisTagIndexDelete(serverDb *db, sds key);
+void codisTagIndexRebuild(serverDb *db);
+unsigned long codisTagIndexLength(const serverDb *db);
+int codisTagIndexAssert(serverDb *db, sds *err);
 
 /* kvstore wrappers */
 int getKVStoreIndexForKey(sds key);

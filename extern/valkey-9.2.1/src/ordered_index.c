@@ -668,6 +668,37 @@ void orderedIndexSeekToLexRange(OrderedIndexIterator *iter, const_sds min, const
     if (!in_range) fbtreeResetIterator(fbt_iter);
 }
 
+/* Codis: exact (score, element) lookup, for indexes where many items share one
+ * score (a Codis hash tag: every key of the tag has the tag's CRC32 as score).
+ * A score-range seek cannot help here -- it would have to walk the whole
+ * same-score run to find one element -- so seek by value instead.
+ *
+ * fbtreeSeekToValue() descends on the packed [score][element] key and lands the
+ * cursor on the first entry >= it, i.e. the entry fbtreeNext() returns (past the
+ * end when our key sorts after every entry). Because the packed key carries the
+ * score as its sortable prefix and the element verbatim, one comparison of that
+ * entry decides the lookup: equal score and equal element means fbtreeNext()
+ * returned exactly our (score, element) pair. Everything is O(log N). */
+OrderedIndexItem *orderedIndexSeekToScoreAndElement(OrderedIndexIterator *iter, double score, const char *ele, size_t len) {
+    fbtreeIterator *fbt_iter = (fbtreeIterator *)iter;
+    if (!fbtreeIteratorGetIndex(fbt_iter)) return NULL;
+
+    sds packed = packScoreElement(score, ele, len);
+    fbtreeSeekToValue(packed, fbt_iter);
+    OrderedIndexItem *item = (OrderedIndexItem *)fbtreeNext(fbt_iter);
+
+    int exact = 0;
+    if (item) {
+        const char *found_ele;
+        size_t found_len;
+        orderedIndexItemGetElement(item, &found_ele, &found_len);
+        exact = orderedIndexItemGetScore(item) == score && found_len == len &&
+                (len == 0 || memcmp(found_ele, ele, len) == 0);
+    }
+    sdsfree(packed);
+    return exact ? item : NULL;
+}
+
 /* ==========================================================================
  * Memory
  * ========================================================================== */

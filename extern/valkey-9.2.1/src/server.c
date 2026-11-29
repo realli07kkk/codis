@@ -3051,12 +3051,20 @@ serverDb *createDatabase(int id) {
     if (server.cluster_enabled) {
         flags |= KVSTORE_FREE_EMPTY_HASHTABLES;
         slot_count_bits = CLUSTER_SLOT_MASK_BITS;
+    } else if (server.codis_enabled) {
+        /* Codis: partition the keyspace by the fixed 1024 Codis slots, same
+         * shape as cluster's per-slot hashtables. Temp DBs created for a
+         * swapdb full sync also come from here, so they match. */
+        flags |= KVSTORE_FREE_EMPTY_HASHTABLES;
+        slot_count_bits = CODIS_SLOT_MASK_BITS;
     }
 
     serverDb *db = zmalloc(sizeof(serverDb));
     db->keys = kvstoreCreate(&kvstoreKeysHashtableType, slot_count_bits, flags);
     db->expires = kvstoreCreate(&kvstoreExpiresHashtableType, slot_count_bits, flags);
     db->keys_with_volatile_items = kvstoreCreate(&kvstoreExpiresHashtableType, slot_count_bits, flags);
+    /* Codis: per-DB tag index, NULL unless codis mode is enabled. */
+    db->codis_tagged_keys = codisTagIndexCreate();
     if (clusterIsAnySlotImporting()) {
         clusterMarkImportingSlotsInDb(db);
     }

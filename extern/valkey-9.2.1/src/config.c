@@ -684,6 +684,16 @@ void loadServerConfigFromString(sds config) {
         err = "codis-rdb-export-auth must be set when codis-rdb-export-enabled is yes";
         goto loaderr;
     }
+    /* Codis: deferred support. The forkless full-scan progress check derives a
+     * key's bucket index from the cluster slot (bgiteration.c), which in Codis
+     * mode would treat every key as bucket 0 and let concurrent writes during a
+     * forkless save produce a wrong snapshot. Reject the combination; this
+     * message is placed before the upstream forkless-policy check below so it
+     * wins when both are set. */
+    if (server.codis_enabled && server.forkless_infrastructure_enabled) {
+        err = "forkless-infrastructure-enabled is not supported when codis-enabled is yes";
+        goto loaderr;
+    }
     if (server.forkless_policy != FORKLESS_POLICY_REQUIRE_FORK && !server.forkless_infrastructure_enabled) {
         err = "'forkless-policy prefer-forkless' can only be selected when the server was started with "
               "'forkless-infrastructure-enabled yes'";

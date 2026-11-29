@@ -414,6 +414,9 @@ void debugCommand(client *c) {
             "CHANGE-REPL-ID",
             "    Change the replication IDs of the instance.",
             "    Dangerous: should be used only for testing the replication subsystem.",
+            "CODIS-TAGINDEX-ASSERT",
+            "    Assert the Codis tag index matches the current DB keyspace (diagnostic",
+            "    full scan; errors when codis-enabled is no).",
             "CONFIG-REWRITE-FORCE-ALL",
             "    Like CONFIG REWRITE but writes all configuration options, including",
             "    keywords not listed in original configuration file or default values.",
@@ -888,6 +891,19 @@ void debugCommand(client *c) {
             addReplyStatus(c, d);
             sdsfree(d);
         }
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "codis-tagindex-assert") && c->argc == 2) {
+        /* DEBUG CODIS-TAGINDEX-ASSERT
+         * Codis: full diagnostic scan of the current DB. Verifies the tag
+         * index against the keyspace and, for every tagged key, that the
+         * hashtable it lives in is the one its Codis slot selects (D4).
+         * Replies an error when codis mode is disabled. */
+        sds err = NULL;
+        if (codisTagIndexAssert(c->db, &err) != C_OK) {
+            addReplyErrorSds(c, err);
+            return;
+        }
+        addReplyStatusFormat(c, "OK keys=%llu tagged=%lu slots_used=%d", dbSize(c->db),
+                             codisTagIndexLength(c->db), kvstoreNumNonEmptyHashtables(c->db->keys));
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "protocol") && c->argc == 3) {
         /* DEBUG PROTOCOL [string|integer|double|bignum|null|array|set|map|
          *                 attrib|push|verbatim|true|false] */

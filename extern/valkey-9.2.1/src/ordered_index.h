@@ -207,6 +207,14 @@ void orderedIndexSeekToScoreRange(OrderedIndexIterator *iter, double min, double
  * range. Only meaningful when all items in the range share the same score. */
 void orderedIndexSeekToLexRange(OrderedIndexIterator *iter, const_sds min, const_sds max, bool min_ex, bool max_ex, long offset);
 
+/* Codis: position the cursor at the item whose (score, element) pair is exactly
+ * 'score'/'ele', and return that item, or NULL when no such item exists. This
+ * is a single tree descent on the packed [score][element] key plus one step,
+ * not a scan of the score's siblings, so looking up one element out of many
+ * that share a score stays O(log N). The cursor ends before the returned item
+ * (or past the end when absent); reset the iterator before modifying the index. */
+OrderedIndexItem *orderedIndexSeekToScoreAndElement(OrderedIndexIterator *iter, double score, const char *ele, size_t len);
+
 /* ============================================================
  * Memory
  * ============================================================ */

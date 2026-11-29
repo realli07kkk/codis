@@ -4241,6 +4241,18 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
         }
     }
 
+    /* Codis: the keyspace is authoritative; rebuild the transient per-DB tag
+     * index once loading completed. When loading into the replication temp DB
+     * (rdb_loading_ctx->dbarray is the tempDb array) this runs before
+     * swapMainDbWithTempDb(), so the DB that gets swapped in carries a correct
+     * index. */
+    if (server.codis_enabled) {
+        for (int j = 0; j < server.dbnum; j++) {
+            if (rdb_loading_ctx->dbarray[j] == NULL) continue;
+            codisTagIndexRebuild(rdb_loading_ctx->dbarray[j]);
+        }
+    }
+
     if (empty_keys_skipped) {
         serverLog(LL_NOTICE, "Done loading RDB, keys loaded: %lld, keys expired: %lld, empty keys skipped: %lld, all fields expired hashes: %lld.",
                   server.rdb_last_load_keys_loaded, server.rdb_last_load_keys_expired, empty_keys_skipped, rdb_last_load_all_fields_expired);

@@ -607,6 +607,7 @@ ENGINE_SERVER_OBJ = \
     sha1.o \
     sha256.o \
     siphash.o \
+    slots.o \
     socket.o \
     sort.o \
     sparkline.o \

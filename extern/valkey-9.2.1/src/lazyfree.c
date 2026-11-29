@@ -26,6 +26,9 @@ void lazyfreeFreeDatabase(void *args[]) {
     kvstore *da1 = args[0];
     kvstore *da2 = args[1];
     kvstore *da3 = args[2];
+    /* Codis: the discarded DB's tag index is freed off the main thread, like
+     * the Redis 8 patch did. */
+    codisTagIndexFree((OrderedIndex *)args[3]);
 
     size_t numkeys = kvstoreSize(da1);
     kvstoreRelease(da1);
@@ -216,13 +219,21 @@ void emptyDbAsync(serverDb *db) {
     if (server.cluster_enabled) {
         slot_count_bits = CLUSTER_SLOT_MASK_BITS;
         flags |= KVSTORE_FREE_EMPTY_HASHTABLES;
+    } else if (server.codis_enabled) {
+        /* Codis: the replacement keyspace keeps the 1024-slot shape. */
+        slot_count_bits = CODIS_SLOT_MASK_BITS;
+        flags |= KVSTORE_FREE_EMPTY_HASHTABLES;
     }
     kvstore *oldkeys = db->keys, *oldexpires = db->expires, *oldkeyswithexpires = db->keys_with_volatile_items;
+    /* Codis: swap in a fresh tag index and hand the old one to the lazy-free
+     * thread together with the old keyspace, so no index outlives its DB. */
+    OrderedIndex *oldcodistaggedkeys = db->codis_tagged_keys;
     db->keys = kvstoreCreate(&kvstoreKeysHashtableType, slot_count_bits, flags);
     db->expires = kvstoreCreate(&kvstoreExpiresHashtableType, slot_count_bits, flags);
     db->keys_with_volatile_items = kvstoreCreate(&kvstoreExpiresHashtableType, slot_count_bits, flags);
+    db->codis_tagged_keys = codisTagIndexCreate();
     atomic_fetch_add_explicit(&lazyfree_objects, kvstoreSize(oldkeys), memory_order_relaxed);
-    bioCreateLazyFreeJob(lazyfreeFreeDatabase, 3, oldkeys, oldexpires, oldkeyswithexpires);
+    bioCreateLazyFreeJob(lazyfreeFreeDatabase, 4, oldkeys, oldexpires, oldkeyswithexpires, oldcodistaggedkeys);
 }
 
 /* Free the key tracking table.

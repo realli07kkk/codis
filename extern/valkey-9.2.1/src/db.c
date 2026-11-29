@@ -230,6 +230,10 @@ static void dbAddInternal(serverDb *db, robj *key, robj **valref, int update_if_
     dbTrackKeyWithVolatileItems(db, val);
     initObjectLRUOrLFU(val);
     kvstoreHashtableAdd(db->keys, dict_index, val);
+    /* Codis: a brand-new key insert, so (re)index it if it carries a hash tag.
+     * The update-if-existing path above returns before this point and does not
+     * change the key name, so it needs no index maintenance. */
+    codisTagIndexAdd(db, objectGetVal(key));
     signalKeyAsReady(db, key, val->type);
     notifyKeyspaceEvent(NOTIFY_NEW, "new", key, db->id);
     *valref = val;
@@ -241,12 +245,17 @@ void dbAdd(serverDb *db, robj *key, robj **valref) {
 
 /* Returns which dict index should be used with kvstore for a given key, computed from the key itself. */
 int getKVStoreIndexForKey(sds key) {
+    /* Codis: the keyspace is partitioned by the CRC32/1024 Codis slot. */
+    if (server.codis_enabled) return (int)codisHashSlot(key, sdslen(key));
     return server.cluster_enabled ? (int)keyHashSlot(key, (int)sdslen(key)) : 0;
 }
 
 /* Same as getKVStoreIndexForKey(), but reuses the slot cached on the client rather than hashing the key.
  * Only valid for keys the currently executing command declared, since the cached slot is that command's. */
 int getKVStoreIndexUsingCachedSlot(sds key) {
+    /* Codis: there is no per-client cached slot (c->slot is a cluster-only
+     * field), so the Codis slot is always computed from the key. */
+    if (server.codis_enabled) return (int)codisHashSlot(key, sdslen(key));
     return server.cluster_enabled ? getCachedKeySlot(key) : 0;
 }
 
@@ -500,6 +509,9 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
         hotkeysRecordDelete(key, db->id, flags);
 
         robj *val = *ref;
+        /* Codis: every deletion path (sync, async, expire, eviction) funnels
+         * through here, so drop the tag index entry before the key goes away. */
+        codisTagIndexDelete(db, objectGetVal(key));
         /* VM_StringDMA may call dbUnshareStringValue which may free val, so we
          * need to incr to retain val */
         incrRefCount(val);
@@ -654,6 +666,8 @@ long long emptyDbStructure(serverDb **dbarray, int dbnum, int async, void(callba
             kvstoreEmpty(dbarray[j]->keys, callback);
             kvstoreEmpty(dbarray[j]->expires, callback);
             kvstoreEmpty(dbarray[j]->keys_with_volatile_items, callback);
+            /* Codis: the keyspace is gone, so is the tag index. */
+            codisTagIndexReset(dbarray[j]);
         }
         /* Because all keys of database are removed, reset average ttl. */
         resetDbExpiryState(dbarray[j]);
@@ -737,6 +751,11 @@ void discardTempDb(serverDb **tempDb) {
     emptyDbStructure(tempDb, -1, 1, NULL);
     for (int i = 0; i < server.dbnum; i++) {
         if (tempDb[i]) {
+            /* Codis: the temp DB tag index dies with the temp DB, both when a
+             * successful full-sync swap discards the old DBs and when a failed
+             * load destroys the temp DB. */
+            codisTagIndexFree(tempDb[i]->codis_tagged_keys);
+            tempDb[i]->codis_tagged_keys = NULL;
             kvstoreRelease(tempDb[i]->keys);
             kvstoreRelease(tempDb[i]->expires);
             kvstoreRelease(tempDb[i]->keys_with_volatile_items);
@@ -1848,12 +1867,15 @@ int dbSwapDatabases(int id1, int id2) {
     db1->keys = db2->keys;
     db1->expires = db2->expires;
     db1->keys_with_volatile_items = db2->keys_with_volatile_items;
+    /* Codis: the tag index follows the keyspace it describes. */
+    db1->codis_tagged_keys = db2->codis_tagged_keys;
     copyDbExpiry(db1, db2);
 
 
     db2->keys = aux.keys;
     db2->expires = aux.expires;
     db2->keys_with_volatile_items = aux.keys_with_volatile_items;
+    db2->codis_tagged_keys = aux.codis_tagged_keys;
     copyDbExpiry(db2, &aux);
 
     /* Now we need to handle clients blocked on lists: as an effect
@@ -1899,11 +1921,16 @@ void swapMainDbWithTempDb(serverDb **tempDb) {
         activedb->keys = newdb->keys;
         activedb->expires = newdb->expires;
         activedb->keys_with_volatile_items = newdb->keys_with_volatile_items;
+        /* Codis: the freshly loaded DB carries the tag index rebuilt after RDB
+         * load; swap it in together with the keyspace. The old index moves to
+         * newdb and is freed by discardTempDb(). */
+        activedb->codis_tagged_keys = newdb->codis_tagged_keys;
         copyDbExpiry(activedb, newdb);
 
         newdb->keys = aux.keys;
         newdb->expires = aux.expires;
         newdb->keys_with_volatile_items = aux.keys_with_volatile_items;
+        newdb->codis_tagged_keys = aux.codis_tagged_keys;
         copyDbExpiry(newdb, &aux);
 
         /* Now we need to handle clients blocked on lists: as an effect
@@ -2315,6 +2342,12 @@ static int dbExpandGeneric(kvstore *kvs, uint64_t db_size, int try_expand) {
         if (slots == 0) return C_OK;
         db_size = db_size / slots;
         ret = kvstoreExpand(kvs, db_size, try_expand, dbExpandSkipSlot);
+    } else if (server.codis_enabled) {
+        /* Codis: same reasoning over the fixed 1024 slots. kvstoreExpand() visits
+         * every hashtable (and allocates the on-demand ones), so passing the whole
+         * DB size would pre-allocate 1024 oversized hashtables on RDB load. */
+        db_size = db_size / CODIS_SLOTS;
+        ret = kvstoreExpand(kvs, db_size, try_expand, NULL);
     } else {
         ret = kvstoreExpand(kvs, db_size, try_expand, NULL);
     }
