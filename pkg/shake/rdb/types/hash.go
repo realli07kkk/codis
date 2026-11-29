@@ -113,8 +113,7 @@ func (o *HashObject) readHashValkey() {
 	}
 }
 
-
-func (o *HashObject) readHashListpackTtl(isPre bool)  {
+func (o *HashObject) readHashListpackTtl(isPre bool) {
 	rd := o.rd
 	if !isPre {
 		// read minExpire
@@ -126,20 +125,19 @@ func (o *HashObject) readHashListpackTtl(isPre bool)  {
 		key := list[i]
 		value := list[i+1]
 
-		expireAt,err := strconv.ParseInt(list[i+2], 10, 64)
-		if err != nil{
+		expireAt, err := strconv.ParseInt(list[i+2], 10, 64)
+		if err != nil {
 			log.Panicf("readHashListpackTtl parsing expireAt %s error", list[i])
 			return
 		}
 		o.cmdC <- RedisCmd{"hset", o.key, key, value}
-		if expireAt != 0{
+		if expireAt != 0 {
 			o.cmdC <- RedisCmd{"hpexpireat", o.key, strconv.FormatInt(expireAt, 10), "fields", "1", key}
 		}
 	}
 }
 
-
-func (o *HashObject) readHashTtl(isPre bool){
+func (o *HashObject) readHashTtl(isPre bool) {
 	rd := o.rd
 	var minExpire int64
 	if !isPre {
@@ -150,8 +148,8 @@ func (o *HashObject) readHashTtl(isPre bool){
 	size := int(structure.ReadLength(rd))
 	for i := 0; i < size; i++ {
 		expireAt := int64(structure.ReadLength(rd))
-		if !isPre{
-			if expireAt != 0{
+		if !isPre {
+			if expireAt != 0 {
 				expireAt = expireAt + minExpire - 1
 			}
 		}
@@ -159,7 +157,7 @@ func (o *HashObject) readHashTtl(isPre bool){
 		value := structure.ReadString(rd)
 		//HPEXPIREAT key unix-time-seconds [NX | XX | GT | LT] FIELDS numfields
 		o.cmdC <- RedisCmd{"hset", o.key, key, value}
-		if expireAt != 0{
+		if expireAt != 0 {
 			o.cmdC <- RedisCmd{"hpexpireat", o.key, strconv.FormatInt(expireAt, 10), "fields", "1", key}
 		}
 	}

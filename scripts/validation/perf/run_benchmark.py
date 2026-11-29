@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Performance baseline for one Codis validation cluster (redis-benchmark).
+"""Performance baseline for one Codis validation cluster (valkey-benchmark).
 
 Cases: perf-precheck, perf-direct, perf-proxy and perf-summary. Every case is
 recorded in one Evidence JSON document; the exit code follows the evidence
@@ -42,7 +42,7 @@ CASES = ("perf-precheck", "perf-direct", "perf-proxy", "perf-summary")
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        description="Run redis-benchmark against one Codis cluster and write Evidence JSON."
+        description="Run valkey-benchmark against one Codis cluster and write Evidence JSON."
     )
     parser.add_argument("--repo", help="repository root (default: auto-detected)")
     parser.add_argument("--cluster", required=True, help="cluster.json written by setup_cluster.py")
@@ -53,7 +53,7 @@ def build_parser():
     parser.add_argument("--n", type=int, default=100000, help="total requests per test (default 100000)")
     parser.add_argument("--c", type=int, default=50, help="parallel clients (default 50)")
     parser.add_argument("--pipeline", type=int, default=16, help="pipeline depth (-P, default 16)")
-    parser.add_argument("--tests", default=DEFAULT_TESTS, help="redis-benchmark -t list (default get,set)")
+    parser.add_argument("--tests", default=DEFAULT_TESTS, help="valkey-benchmark -t list (default get,set)")
     parser.add_argument(
         "--timeout", type=int, default=600, help="timeout of each benchmark run in seconds (default 600)"
     )
@@ -109,7 +109,7 @@ def _flatten(values):
 
 
 def requested_tests(tests):
-    """Return the upper-cased section titles redis-benchmark will print."""
+    """Return the upper-cased section titles valkey-benchmark will print."""
     return [part.strip().upper() for part in str(tests).split(",") if part.strip()]
 
 
@@ -156,7 +156,7 @@ def ping(host, port, timeout=PRECHECK_TIMEOUT):
 
 
 def parse_benchmark(text):
-    """Parse the ``====== <CMD> ======`` sections of redis-benchmark output.
+    """Parse the ``====== <CMD> ======`` sections of valkey-benchmark output.
 
     Returns ``{title: {"throughput_rps", "latency", "columns"}}`` where
     ``latency`` maps the table header names (avg/min/p50/p95/p99/max) to the
@@ -204,7 +204,7 @@ def parse_benchmark(text):
 
 def benchmark_command(bin_dir, host, port, n, c, pipeline, tests):
     return [
-        str(bin_dir / "redis-benchmark"),
+        str(bin_dir / "valkey-benchmark"),
         "-h",
         host,
         "-p",
@@ -221,12 +221,12 @@ def benchmark_command(bin_dir, host, port, n, c, pipeline, tests):
 
 
 def run_benchmark(case, repo, workdir, name, host, port, args, measured):
-    """Run one redis-benchmark and parse its sections into ``measured``."""
+    """Run one valkey-benchmark and parse its sections into ``measured``."""
     log_path = workdir / "benchmark-{}.log".format(name)
     case.set(log=str(log_path))
     command = benchmark_command(repo / "bin", host, port, args.n, args.c, args.pipeline, args.tests)
     case.step(
-        "running redis-benchmark against {}:{}".format(host, port),
+        "running valkey-benchmark against {}:{}".format(host, port),
         n=args.n,
         c=args.c,
         pipeline=args.pipeline,
@@ -238,11 +238,11 @@ def run_benchmark(case, repo, workdir, name, host, port, args, measured):
         log_path,
     )
     if result["timed_out"]:
-        case.fail("redis-benchmark {} timed out after {}s".format(name, args.timeout))
+        case.fail("valkey-benchmark {} timed out after {}s".format(name, args.timeout))
         return
     if result["returncode"] != 0:
         case.fail(
-            "redis-benchmark {} exited {}: {}".format(
+            "valkey-benchmark {} exited {}: {}".format(
                 name, result["returncode"], (result["stderr"] or result["stdout"]).strip()[-1000:]
             )
         )
@@ -268,7 +268,7 @@ def run_benchmark(case, repo, workdir, name, host, port, args, measured):
             missing.append("{} (no throughput summary)".format(title))
     if missing:
         case.fail(
-            "redis-benchmark {} output has no usable result for: {}".format(name, ", ".join(missing))
+            "valkey-benchmark {} output has no usable result for: {}".format(name, ", ".join(missing))
         )
         return
     for title in requested_tests(args.tests):
@@ -282,8 +282,8 @@ def run_benchmark(case, repo, workdir, name, host, port, args, measured):
 
 
 def case_precheck(evidence, repo, cluster):
-    with evidence.case("perf-precheck", "redis-benchmark present; proxy and group 1 master answer PING") as case:
-        binary = repo / "bin" / "redis-benchmark"
+    with evidence.case("perf-precheck", "valkey-benchmark present; proxy and group 1 master answer PING") as case:
+        binary = repo / "bin" / "valkey-benchmark"
         case.set(benchmark_binary=str(binary), exists=binary.is_file())
         if not binary.is_file():
             case.blocked("{} is missing; run make build-all first".format(binary))
@@ -447,7 +447,7 @@ def main(argv=None):
             case_id = "perf-{}".format(name)
             if case_id not in selected:
                 continue
-            title = "redis-benchmark {} against the {} (-t {})".format(name, label, args.tests)
+            title = "valkey-benchmark {} against the {} (-t {})".format(name, label, args.tests)
             with evidence.case(case_id, title) as case:
                 host, port = resolve(cluster)
                 case.set(target="{}:{}".format(host, port))

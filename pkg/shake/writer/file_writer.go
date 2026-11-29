@@ -1,12 +1,12 @@
 package writer
 
 import (
-	"github.com/CodisLabs/codis/pkg/shake/entry"
-	"github.com/CodisLabs/codis/pkg/shake/log"
 	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/CodisLabs/codis/pkg/shake/entry"
+	"github.com/CodisLabs/codis/pkg/shake/log"
 	"os"
 	"path/filepath"
 	"strings"

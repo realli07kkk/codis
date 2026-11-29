@@ -22,9 +22,9 @@ const RDB_SEED_KEY = 'codis-browser-validation:rdb-seed';
 // Repository RDB sample (a handful of keys saved by redis-server); used when
 // no master RDB file is reachable from the machine that runs Playwright.
 const SAMPLE_RDB = path.resolve(__dirname, '..', 'fixtures', 'sample.rdb');
-// Specs tagged @serverOnly need redis-cli on the cluster host plus direct
+// Specs tagged @serverOnly need valkey-cli on the cluster host plus direct
 // 127.0.0.1:<server port> access; they cannot run against a remote EIP.
-const SERVER_ONLY_SKIP = 'server-only: needs redis-cli and server ports on the ' +
+const SERVER_ONLY_SKIP = 'server-only: needs valkey-cli and server ports on the ' +
       'cluster host; run with --grep-invert @serverOnly';
 
 let cachedContext = null;
@@ -119,7 +119,7 @@ function resolveRdbFile(cluster, redisCli, remote) {
     return file;
   }
   // A remote run (Playwright on the laptop, cluster on another host) cannot
-  // read the master's data dir nor run redis-cli against 127.0.0.1:<port>,
+  // read the master's data dir nor run valkey-cli against 127.0.0.1:<port>,
   // so the repository sample is the only local RDB available.
   if (remote || !cluster) {
     return fallbackSampleRdb();
@@ -144,12 +144,12 @@ function resolveRdbFile(cluster, redisCli, remote) {
       runRedisCli(redisCli, addr, ['DEL', RDB_SEED_KEY]);
     } catch (err) {
       throw new Error(
-        `RDB file ${file} is missing and redis-cli SAVE on ${addr} failed: ${err.message}`
+        `RDB file ${file} is missing and valkey-cli SAVE on ${addr} failed: ${err.message}`
       );
     }
   }
   if (!fs.existsSync(file)) {
-    throw new Error(`RDB file ${file} is still missing after redis-cli SAVE`);
+    throw new Error(`RDB file ${file} is still missing after valkey-cli SAVE`);
   }
   return file;
 }
@@ -186,7 +186,7 @@ function loadContext() {
         DEFAULT_DASHBOARD;
   const redisCli = process.env.CODIS_REDIS_CLI ||
         process.env.REDIS_CLI ||
-        path.join(repo, 'bin', 'redis-cli');
+        path.join(repo, 'bin', 'valkey-cli');
   // A cluster that listens on 0.0.0.0 is reached from another machine (the
   // external EIP run in doc/validation §2.5); CODIS_REMOTE=1 forces it.
   const remote = process.env.CODIS_REMOTE === '1' ||
@@ -209,7 +209,7 @@ function loadContext() {
     pitrMaster,
     sampleRdb: fallbackSampleRdb(),
   };
-  // Resolving the upload fixture may run `redis-cli SAVE` and seed a key.
+  // Resolving the upload fixture may run `valkey-cli SAVE` and seed a key.
   // Keep it lazy so read-only specs (fe-smoke, ACL, QPS, PITR) never touch
   // Redis just by loading the context.
   let rdbResolved = false;

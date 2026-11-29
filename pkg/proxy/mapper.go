@@ -261,6 +261,7 @@ func init() {
 		opTable[i.Name] = i
 	}
 	registerStreamCommandOps(opTable)
+	registerValkeyCommandOps(opTable)
 }
 
 var (

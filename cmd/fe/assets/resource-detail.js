@@ -126,7 +126,7 @@
                                 <thead><tr><th>Server</th><th>状态</th><th>角色 / Master</th><th>Memory</th><th>Max Memory</th><th>Keys</th><th>HA</th><th>Sync Action</th><th>Replica Group</th><th>操作</th></tr></thead>
                                 <tbody>
                                     <tr ng-repeat="server in $ctrl.resource.servers track by server.server">
-                                        <td><strong>{{server.server}}</strong><br><small>{{server.datacenter || '—'}}</small></td>
+                                        <td><strong>{{server.server}}</strong><br><small>{{server.datacenter || '—'}}</small><br><small class="server-engine" ng-if="server.engine">{{server.engine}}</small></td>
                                         <td><status-tag status="server.status"></status-tag><small ng-if="server.isPromoting">PROMOTING</small></td>
                                         <td>{{server.isPrimary ? 'Logical Master' : 'Replica'}}<br><small>{{server.master}}</small></td>
                                         <td>{{$ctrl.bytes(server.memory)}}</td>
@@ -421,6 +421,7 @@
                         ];
                         ctrl.basicFields = [
                             {key: 'master', label: 'Logical Master', value: resource.servers.length ? resource.servers[0].server : '—'},
+                            {key: 'version', label: 'Master 版本', value: resource.servers.length && resource.servers[0].engine ? resource.servers[0].engine : '—'},
                             {key: 'servers', label: 'Server 数', value: Format.number(resource.servers.length)},
                             {key: 'memory', label: 'Master Memory', value: present(resource.memory) ? Format.bytes(resource.memory) : '—'},
                             {key: 'keys', label: 'Master Keys', value: present(resource.keys) ? Format.number(resource.keys) : '—'},

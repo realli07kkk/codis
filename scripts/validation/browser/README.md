@@ -39,9 +39,9 @@ scripts/validation/browser/
   ```
 
   该脚本把 `cluster.json` 路径打印到 stderr。它使用仓库
-  `bin/codis-*`、`bin/redis-cli` 和 `bin/redis-check-aof` 二进制，默认开启
+  `bin/codis-*`、`bin/valkey-cli` 和 `bin/valkey-check-aof` 二进制，默认开启
   AOF/PITR 以及 RDB HTTP 导出/远程拉取。
-* `bin/redis-cli`（或 `CODIS_REDIS_CLI`）必须对运行测试的用户可执行。
+* `bin/valkey-cli`（或 `CODIS_REDIS_CLI`）必须对运行测试的用户可执行。
 
 ## 安装
 
@@ -76,7 +76,7 @@ CODIS_CLUSTER=/path/to/cluster.json npx playwright test --reporter=list,json
 
 ### `@serverOnly`
 
-标题带 `@serverOnly` 的用例需要**集群机上的** `redis-cli` 与
+标题带 `@serverOnly` 的用例需要**集群机上的** `valkey-cli` 与
 `127.0.0.1:<server port>` 直连，本地直连 EIP 时跑不了：
 
 * `pitr.spec.js` — marker window（写 key、验证 `before` 存在 / `after` 消失）
@@ -85,7 +85,7 @@ CODIS_CLUSTER=/path/to/cluster.json npx playwright test --reporter=list,json
 
 远端模式（`cluster.json` 顶层 `listen == "0.0.0.0"` 或 `CODIS_REMOTE=1`）下，
 这些用例会在用例内 `test.skip` 并带上原因
-`server-only: needs redis-cli and server ports on the cluster host; run with --grep-invert @serverOnly`
+`server-only: needs valkey-cli and server ports on the cluster host; run with --grep-invert @serverOnly`
 （reporter 里显示为 skipped，不是 failed）。只想跑远端可用的用例时可以显式
 `npx playwright test --grep-invert @serverOnly`。
 
@@ -118,9 +118,9 @@ ACL/QPS/PITR/RDB 状态。
 | `CODIS_PRODUCT` | Codis product 名。 | `cluster.product`，否则 `codis-validation` |
 | `CODIS_DASHBOARD_ADDR` | 直连 API 使用的 dashboard `host:port`。 | `cluster.dashboard.addr`，否则 `127.0.0.1:18080` |
 | `CODIS_XAUTH` | Dashboard xauth token。 | product 匹配时为 `cluster.xauth`，否则 `sha256("Codis-XAuth-[<product>]")` 前 32 位 hex |
-| `CODIS_RDB_FILE` | upload 用例使用的本地 RDB 文件。相对路径按当前工作目录解析。 | 第一个 Group Master 的 `<dir>/<dbfilename>`；文件不存在时执行一次 `redis-cli SAVE`；都拿不到时回退到仓库样本 `fixtures/sample.rdb` |
+| `CODIS_RDB_FILE` | upload 用例使用的本地 RDB 文件。相对路径按当前工作目录解析。 | 第一个 Group Master 的 `<dir>/<dbfilename>`；文件不存在时执行一次 `valkey-cli SAVE`；都拿不到时回退到仓库样本 `fixtures/sample.rdb` |
 | `CODIS_PITR_MASTER` | PITR 的目标 `host:port`。 | `cluster.json` 中第一个 `aof: true` 的 Group Master |
-| `CODIS_REDIS_CLI` | `redis-cli` 二进制覆盖（本地默认不变）。 | `<repo>/bin/redis-cli`（兼容旧的 `REDIS_CLI`） |
+| `CODIS_REDIS_CLI` | `valkey-cli` 二进制覆盖（本地默认不变）。 | `<repo>/bin/valkey-cli`（兼容旧的 `REDIS_CLI`） |
 | `CODIS_REMOTE` | 置 `1` 强制远端模式（`@serverOnly` 用例 skip）。 | `cluster.json` 顶层 `listen == "0.0.0.0"` 时为远端 |
 
 也接受 `CODIS_REPO` 作为仓库根覆盖；未设置时仓库取自 `cluster.json` 或
@@ -207,7 +207,7 @@ FE 选择器使用稳定 id 和按钮文本（没有 `data-testid` 属性）：
   `pitr:browser:marker`，记录 `truncate_ts = floor(now/1000)`，再等 1.6s，
   写入 `pitr:browser:after`，再等 1.6s。通过 FE 创建任务（选择 master、
   `确认 SHUTDOWN 并创建`），轮询 API 到终态，期望 `succeeded` 且恰好 9 个
-  `done` 步骤，用 `redis-cli` 检查 `before` 存在、`after` 已消失，打开
+  `done` 步骤，用 `valkey-cli` 检查 `before` 存在、`after` 已消失，打开
   `详情` 校验 9 行 done 步骤，然后用 `删除` → `确认删除任务` 删除任务，并
   断言列表与 API 都为空。
 * **不存在的 server**：手工输入 `127.0.0.1:1`（FE 允许手填
@@ -304,7 +304,7 @@ workspace 偏好跨用例泄漏）：
 * **RDB 文件生成与种子 key。** `setup_cluster.py` 写入 `save ""`，所以全新
   集群没有 RDB 快照也没有 key。`ctx.rdbFile` 是惰性解析的（只读 spec 不碰
   Redis）；第一个访问它的 RDB 测试会在默认 RDB 文件不存在时写入一次性
-  `codis-browser-validation:rdb-seed` key 并执行 `redis-cli SAVE`，然后
+  `codis-browser-validation:rdb-seed` key 并执行 `valkey-cli SAVE`，然后
   删除在线 key。upload 测试还会用两个
   `codis-browser-validation:rdb-seed:*` key 刷新默认 RDB，使空集群上的
   `objects_read > 0` 断言有意义。remote 测试会让这些 key 保持在线直到

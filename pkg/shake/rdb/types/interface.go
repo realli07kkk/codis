@@ -50,12 +50,13 @@ const (
 	rdbTypeStreamListpacks3 = 21 // RDB_TYPE_STREAM_LISTPACKS_3
 
 	// Hash with field expiration (type 22-25)
-	// Note: Type 22 has different formats:
-	//   - Redis 8.0: RDB_TYPE_HASH_METADATA_PRE_GA (format: TTL, field, value)
-	//   - Valkey 9.0: RDB_TYPE_HASH_2 (format: field, value, TTL as 8-byte ms)
+	// Note: type 22 and 23 have different meanings in Valkey:
+	//   - Valkey 9.0: 22 = RDB_TYPE_HASH_2 (field, value, 8-byte ms expiry)
+	//   - Valkey 9.2: 23 = RDB_TYPE_PATH_HASH (path hash)
+	// Redis 8.0/7.4 rc reuse those codes for hash metadata variants.
 	// See: https://github.com/redis/redis/pull/13391
 	rdbTypeHashWithExpiry22 = 22
-	rdbTypeHashWithExpiry23 = 23 // Redis: RDB_TYPE_HASH_LISTPACK_EX_PRE_GA
+	rdbTypeHashWithExpiry23 = 23 // Valkey: RDB_TYPE_PATH_HASH, Redis: RDB_TYPE_HASH_LISTPACK_EX_PRE_GA
 	rdbTypeHashWithExpiry24 = 24 // Redis: RDB_TYPE_HASH_METADATA
 	rdbTypeHashWithExpiry25 = 25 // Redis: RDB_TYPE_HASH_LISTPACK_EX
 
@@ -102,7 +103,17 @@ func ParseObject(rd io.Reader, typeByte byte, key string, isValkey bool) RedisOb
 		o.LoadFromBuffer(rd, key, typeByte)
 		return o
 	case rdbTypeHash, rdbTypeHashZipmap, rdbTypeHashZiplist, rdbTypeHashListpack,
-		rdbTypeHashWithExpiry22, rdbTypeHashWithExpiry23, rdbTypeHashWithExpiry24, rdbTypeHashWithExpiry25: // hash
+		rdbTypeHashWithExpiry22, rdbTypeHashWithExpiry24, rdbTypeHashWithExpiry25: // hash
+		o := new(HashObject)
+		o.SetIsValkey(isValkey)
+		o.LoadFromBuffer(rd, key, typeByte)
+		return o
+	case rdbTypeHashWithExpiry23: // Valkey path hash, or Redis 7.4 rc hash listpack
+		if isValkey {
+			o := new(PathHashObject)
+			o.LoadFromBuffer(rd, key, typeByte)
+			return o
+		}
 		o := new(HashObject)
 		o.SetIsValkey(isValkey)
 		o.LoadFromBuffer(rd, key, typeByte)

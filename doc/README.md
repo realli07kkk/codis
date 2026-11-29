@@ -18,9 +18,12 @@ Codis 是基于代理的高性能 Redis 集群方案。本目录是项目的全�
 - [etcd_3_7_implementation_record_zh.md](etcd_3_7_implementation_record_zh.md)：etcd 3.7 coordinator 实施交付记录（P0 依赖/构建/运行行为调研结论、决策 D1–D10、契约修订建议、实施进度与 A0–A7 验收状态）
 - [etcd_3_7_release_notes_zh.md](etcd_3_7_release_notes_zh.md)：etcd 3.7 新线首个版本的发布说明（版本分界与旧线 SHA、新线能力、不兼容变更、升级须知、未适配项与验证状态）
 
-## Codis Server（内嵌 Redis）
+## Codis Server（内嵌引擎）
 
-- [redis8_codis_server_zh.md](redis8_codis_server_zh.md)：内嵌 Redis 8 codis-server 扩展（codis-enabled、slot 模型、tag 索引、同步/异步迁移、RDB HTTP 导出、线程模型）
+- [valkey_codis_server_zh.md](valkey_codis_server_zh.md)：**当前引擎的行为与运维文档**：内嵌 Valkey 9.2.1（`extern/valkey-9.2.1/`）的配置面、1024 slot 模型、tag 索引、25 条 `SLOTS*` 命令、同步/异步迁移、ACL、RDB HTTP 导出、线程约束、与 Redis 8 的差异清单与运维提示
+- [valkey9_codis_server_contract_zh.md](valkey9_codis_server_contract_zh.md)：Valkey 9.2.1 引擎替换实施契约（基线与范围、决策 D1–D15、补丁移植矩阵、proxy 新命令接入、实施顺序、验收表 A0–A9、未兼容清单）
+- [valkey9_implementation_record_zh.md](valkey9_implementation_record_zh.md)：Valkey 9.2 引擎替换实施记录（进度总览与闭环状态、各阶段提交、验证命令与结果、偏差、验收表状态；Linux 真机验证 A0–A8 待单独执行）
+- [redis8_codis_server_zh.md](redis8_codis_server_zh.md)：内嵌 Redis 8 codis-server 扩展（遗留基线：切换期行为基准，Linux 验收后随 Redis 8 树删除）
 - [rdb_analysis_zh.md](rdb_analysis_zh.md)：Dashboard RDB 分析（本地/远程拉取、RDB 解析器 fork）
 
 ## 历史背景
@@ -54,7 +57,7 @@ Codis 是基于代理的高性能 Redis 集群方案。本目录是项目的全�
 
 ## 性能
 
-- [benchmark.md](benchmark.md)：2015–2016 年的历史基准测试（图表源文件在 [bench1/](bench1/)、[bench2/](bench2/)）。当前 Redis 8 Linux 性能基线见[真机验证索引](validation/README.md)
+- [benchmark.md](benchmark.md)：2015–2016 年的历史基准测试（图表源文件在 [bench1/](bench1/)、[bench2/](bench2/)）。现有 Linux 性能基线为 Redis 8 切换期数据，见[真机验证索引](validation/README.md)
 
 ## 仓库内的其他 README
 

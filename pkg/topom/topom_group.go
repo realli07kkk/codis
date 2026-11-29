@@ -129,6 +129,12 @@ func (s *Topom) GroupAddServer(gid int, dc, addr string) error {
 		return errors.Errorf("group-[%d] is promoting", g.Id)
 	}
 
+	// Replicas take the same path: every server must be a Valkey codis-server
+	// before it can join a group.
+	if err := s.checkValkeyCodisServer(s.stats.redisp, addr); err != nil {
+		return err
+	}
+
 	if p := ctx.sentinel; len(p.Servers) != 0 {
 		defer s.dirtySentinelCache()
 		p.OutOfSync = true

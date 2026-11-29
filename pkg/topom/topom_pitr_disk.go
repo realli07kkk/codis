@@ -21,7 +21,7 @@ func freeDisk(path string) (int64, error) {
 
 // pitrBinExecutable reports whether path is a regular file executable by the
 // current process. Used by the Create-time preflight so a non-executable or
-// missing redis-check-aof fails before any side effect (rather than EACCES in
+// missing valkey-check-aof fails before any side effect (rather than EACCES in
 // stepTruncate after the master is already shut down).
 func pitrBinExecutable(path string) bool {
 	info, err := os.Stat(path)

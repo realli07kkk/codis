@@ -18,6 +18,12 @@ type RedisStats struct {
 	Stats map[string]string `json:"stats,omitempty"`
 	Error *rpc.RemoteError  `json:"error,omitempty"`
 
+	// RedisVersion mirrors INFO server redis_version for compatibility. Only
+	// ValkeyVersion is authoritative on the Valkey codis-server, which keeps
+	// reporting redis_version:7.2.4 for old clients.
+	RedisVersion  string `json:"redis_version,omitempty"`
+	ValkeyVersion string `json:"valkey_version,omitempty"`
+
 	Sentinel map[string]*redis.SentinelGroup `json:"sentinel,omitempty"`
 
 	UnixTime int64 `json:"unixtime"`
@@ -34,6 +40,7 @@ func (s *Topom) newRedisStats(addr string, timeout time.Duration, do func(addr s
 			stats.Error = rpc.NewRemoteError(err)
 		} else {
 			stats.Stats, stats.Sentinel = p.Stats, p.Sentinel
+			stats.RedisVersion, stats.ValkeyVersion = p.RedisVersion, p.ValkeyVersion
 		}
 		ch <- stats
 	}()
@@ -71,7 +78,11 @@ func (s *Topom) RefreshRedisStats(timeout time.Duration) (*sync2.Future, error) 
 				if err != nil {
 					return nil, err
 				}
-				return &RedisStats{Stats: m}, nil
+				return &RedisStats{
+					Stats:         m,
+					RedisVersion:  m["redis_version"],
+					ValkeyVersion: m["valkey_version"],
+				}, nil
 			})
 		}
 	}

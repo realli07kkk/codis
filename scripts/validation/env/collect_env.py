@@ -27,7 +27,7 @@ MAIN_BINARIES = [
     "codis-fe",
     "codis-proxy",
     "codis-server",
-    "redis-check-aof",
+    "valkey-check-aof",
 ]
 
 

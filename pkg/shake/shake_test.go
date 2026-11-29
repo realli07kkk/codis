@@ -112,6 +112,55 @@ func TestCalcKeys(t *testing.T) {
 	}
 }
 
+// TestCalcKeysValkey92Commands pins the key specs of the Valkey 9.2 commands
+// the Codis server accepts beyond the classic Redis set. Every one of them is
+// single-key: PHMSET / PHMGET take one key with N path blocks and the cursors
+// (PHPATHSCAN / PHSCAN) still carry the key at argv[1], exactly like the
+// key_specs in extern/valkey-9.2.1/src/commands/*.json. Without these entries
+// CalcKeys returns no key at all, which disables key filtering and makes the
+// static shard writer broadcast the command to every Codis shard.
+func TestCalcKeysValkey92Commands(t *testing.T) {
+	tests := []struct {
+		name      string
+		argv      []string
+		wantCmd   string
+		wantGroup string
+		wantKey   string
+	}{
+		{"increx", []string{"increx", "k:incr", "EX", "60"}, "INCREX", "STRING", "k:incr"},
+		{"delifeq", []string{"delifeq", "k:del", "v"}, "DELIFEQ", "STRING", "k:del"},
+		{"phset", []string{"phset", "{a}:ph", "/api/v1", "FIELDS", "2", "worker", "worker-a", "generation", "1"}, "PHSET", "PATHHASH", "{a}:ph"},
+		{"phmset", []string{"phmset", "ph:multi", "/api/v1", "FIELDS", "1", "worker", "w1", "/api/v2", "FIELDS", "1", "worker", "w2"}, "PHMSET", "PATHHASH", "ph:multi"},
+		{"phget", []string{"phget", "ph:key", "/api/v1", "FIELDS", "2", "worker", "generation"}, "PHGET", "PATHHASH", "ph:key"},
+		{"phmget", []string{"phmget", "ph:key", "/api/v1", "FIELDS", "1", "worker", "/api/v2", "FIELDS", "1", "worker"}, "PHMGET", "PATHHASH", "ph:key"},
+		{"phdel", []string{"phdel", "ph:key", "/api/v1", "FIELDS", "2", "worker", "generation"}, "PHDEL", "PATHHASH", "ph:key"},
+		{"phgetall", []string{"phgetall", "ph:key", "/api/v1"}, "PHGETALL", "PATHHASH", "ph:key"},
+		{"phpathcount", []string{"phpathcount", "ph:key", "PREFIX", "/api"}, "PHPATHCOUNT", "PATHHASH", "ph:key"},
+		{"phpathdel", []string{"phpathdel", "ph:key", "/api/v1"}, "PHPATHDEL", "PATHHASH", "ph:key"},
+		{"phpathexists", []string{"phpathexists", "ph:key", "/api/v1"}, "PHPATHEXISTS", "PATHHASH", "ph:key"},
+		{"phpathscan", []string{"phpathscan", "ph:key", "0"}, "PHPATHSCAN", "PATHHASH", "ph:key"},
+		{"phprefixes", []string{"phprefixes", "ph:key", "/api/v1/orders"}, "PHPREFIXES", "PATHHASH", "ph:key"},
+		{"phscan", []string{"phscan", "ph:key", "/api/v1", "0"}, "PHSCAN", "PATHHASH", "ph:key"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cmdName, group, keys, keyIndexes := commands.CalcKeys(tt.argv)
+			if cmdName != tt.wantCmd {
+				t.Errorf("CalcKeys(%v) cmd = %q, want %q", tt.argv, cmdName, tt.wantCmd)
+			}
+			if group != tt.wantGroup {
+				t.Errorf("CalcKeys(%v) group = %q, want %q", tt.argv, group, tt.wantGroup)
+			}
+			if want := []string{tt.wantKey}; !slices.Equal(keys, want) {
+				t.Errorf("CalcKeys(%v) keys = %v, want %v", tt.argv, keys, want)
+			}
+			if want := []int{2}; !slices.Equal(keyIndexes, want) {
+				t.Errorf("CalcKeys(%v) keyIndexes = %v, want %v", tt.argv, keyIndexes, want)
+			}
+		})
+	}
+}
+
 // TestCalcSlots pins that a hash tag collapses multi-key commands onto one
 // cluster slot and that plain keys stay inside the slot space.
 func TestCalcSlots(t *testing.T) {

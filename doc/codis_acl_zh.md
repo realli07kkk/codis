@@ -17,7 +17,7 @@ backend_auth_username = ""
 backend_auth_password = ""
 ```
 
-Redis 8 Codis Server 的迁移认证配置在 `redis.conf`：
+Codis Server 的迁移认证配置在 `config/valkey.conf`（当前引擎 Valkey 9.2.1，见 [valkey_codis_server_zh.md](valkey_codis_server_zh.md)；Redis 8 基线为 `config/redis8.conf`）：
 
 ```text
 codis-migration-auth-user ""

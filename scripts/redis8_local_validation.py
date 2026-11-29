@@ -86,8 +86,32 @@ def run(args, cwd, timeout=30, check=True, input_text=None, stdout_limit=4000, s
     return result
 
 
+# Legacy baseline artifacts come from `make codis-server-redis8`; the default
+# gate drives the Valkey 9.2.1 codis-server with bin/valkey-cli and the packaged
+# config/valkey.conf. Everything below is resolved from GATES[GATE].
+GATES = {
+    "valkey": {
+        "server": "codis-server",
+        "cli": "valkey-cli",
+        "server_conf": "config/valkey.conf",
+        "product_prefix": "valkey9-validation",
+    },
+    "redis8": {
+        "server": "codis-server-redis8",
+        "cli": "redis-cli-redis8",
+        "server_conf": "config/redis8.conf",
+        "product_prefix": "redis8-validation",
+    },
+}
+GATE = "valkey"
+
+
+def gate_spec():
+    return GATES[GATE]
+
+
 def redis_cli(bin_dir, port, *args, db=None, timeout=15, check=True):
-    cmd = [bin_dir / "redis-cli", "-h", "127.0.0.1", "-p", str(port), "--raw"]
+    cmd = [bin_dir / gate_spec()["cli"], "-h", "127.0.0.1", "-p", str(port), "--raw"]
     if db is not None:
         cmd.extend(["-n", str(db)])
     cmd.extend(args)
@@ -217,18 +241,31 @@ def admin_cmd(bin_dir, admin_port, *args, timeout=30, check=True, stdout_limit=4
     return run(cmd, cwd=bin_dir.parent, timeout=timeout, check=check, stdout_limit=stdout_limit)
 
 
-def write_redis_conf(path, port, data_dir):
-    lines = [
-        "port {}".format(port),
-        "bind 127.0.0.1",
-        "protected-mode no",
-        "codis-enabled yes",
-        "daemonize no",
-        'save ""',
-        "appendonly no",
-        "dir {}".format(data_dir),
-        "dbfilename dump-{}.rdb".format(port),
-    ]
+def write_redis_conf(path, port, data_dir, base_conf=None):
+    """Write the per-scenario server config.
+
+    ``base_conf`` is the packaged config of the selected gate
+    (config/valkey.conf or config/redis8.conf); the overrides below are appended
+    so the later directives win and only port/dir/logfile/pidfile change.
+    """
+    lines = []
+    if base_conf and Path(base_conf).is_file():
+        lines.append(Path(base_conf).read_text(encoding="utf-8").rstrip())
+    lines.extend(
+        [
+            "port {}".format(port),
+            "bind 127.0.0.1",
+            "protected-mode no",
+            "codis-enabled yes",
+            "daemonize no",
+            'save ""',
+            "appendonly no",
+            "dir {}".format(data_dir),
+            "dbfilename dump-{}.rdb".format(port),
+            "logfile \"\"",
+            "pidfile {}".format(Path(data_dir) / "codis-server-{}.pid".format(port)),
+        ]
+    )
     Path(path).write_text("\n".join(lines) + "\n")
 
 
@@ -320,23 +357,32 @@ def wait_slot_migration(bin_dir, admin_port, slot_ids, timeout=60):
     raise ValidationError("slot migration did not finish: {}".format(short_text(last)))
 
 
-def require_binaries(bin_dir):
+def require_binaries(repo, bin_dir):
+    spec = gate_spec()
     names = [
         "codis-admin",
         "codis-dashboard",
         "codis-proxy",
-        "codis-server",
-        "redis-cli",
+        spec["server"],
+        spec["cli"],
     ]
     missing = [name for name in names if not (bin_dir / name).exists()]
     if missing:
-        raise ValidationError("missing binaries: {}".format(", ".join(missing)))
+        raise ValidationError(
+            "missing {} gate binaries: {}".format(GATE, ", ".join(missing))
+        )
+    if not (repo / spec["server_conf"]).is_file():
+        raise ValidationError(
+            "missing {} gate config: {}".format(GATE, spec["server_conf"])
+        )
 
 
 def collect_versions(repo, bin_dir):
+    spec = gate_spec()
     commands = {
         "git_head": ["git", "rev-parse", "--short=12", "HEAD"],
-        "codis_server": [bin_dir / "codis-server", "--version"],
+        "codis_server": [bin_dir / spec["server"], "--version"],
+        "codis_cli": [bin_dir / spec["cli"], "--version"],
         "codis_proxy": [bin_dir / "codis-proxy", "--version"],
         "codis_dashboard": [bin_dir / "codis-dashboard", "--version"],
     }
@@ -406,10 +452,14 @@ def run_e2e_scenario(repo, bin_dir, work_root, migration_method, keep_temp):
         "proxy_admin": free_port(),
         "proxy": free_port(),
     }
-    product_name = "redis8-validation-{}".format(migration_method.replace("-", ""))
+    product_name = "{}-{}".format(
+        gate_spec()["product_prefix"], migration_method.replace("-", "")
+    )
     processes = []
     result = {
         "name": "e2e-{}".format(migration_method),
+        "gate": GATE,
+        "server_label": gate_spec()["server"],
         "status": "running",
         "migration_method": migration_method,
         "ports": ports,
@@ -419,18 +469,21 @@ def run_e2e_scenario(repo, bin_dir, work_root, migration_method, keep_temp):
     }
 
     try:
-        etcd = start_etcd(processes, scenario_dir, logs, "redis8-e2e-{}".format(migration_method.replace("-", "")))
+        etcd = start_etcd(processes, scenario_dir, logs, "e2e-{}".format(migration_method.replace("-", "")))
         result["coordinator"] = {"type": "etcd", **etcd}
         result["events"].append("single-member etcd {} is ready".format(etcd["version"].splitlines()[0] if etcd["version"] else ""))
+        server_bin = bin_dir / gate_spec()["server"]
+        base_conf = repo / gate_spec()["server_conf"]
+        result["server_conf"] = str(base_conf)
         redis1_conf = conf / "redis-group-1.conf"
         redis2_conf = conf / "redis-group-2.conf"
-        write_redis_conf(redis1_conf, ports["redis_group_1"], data)
-        write_redis_conf(redis2_conf, ports["redis_group_2"], data)
-        start_redis(processes, bin_dir / "codis-server", redis1_conf, repo, logs / "redis-group-1.log", "redis8-group-1")
-        start_redis(processes, bin_dir / "codis-server", redis2_conf, repo, logs / "redis-group-2.log", "redis8-group-2")
+        write_redis_conf(redis1_conf, ports["redis_group_1"], data, base_conf)
+        write_redis_conf(redis2_conf, ports["redis_group_2"], data, base_conf)
+        start_redis(processes, server_bin, redis1_conf, repo, logs / "redis-group-1.log", "group-1")
+        start_redis(processes, server_bin, redis2_conf, repo, logs / "redis-group-2.log", "group-2")
         wait_redis_ping(bin_dir, ports["redis_group_1"])
         wait_redis_ping(bin_dir, ports["redis_group_2"])
-        result["events"].append("redis8 group masters are ready")
+        result["events"].append("{} group masters are ready ({})".format(GATE, base_conf))
 
         dashboard_conf = conf / "dashboard.toml"
         write_dashboard_conf(dashboard_conf, ports["dashboard_admin"], etcd["client_url"], product_name, migration_method)
@@ -531,12 +584,26 @@ def run_e2e_scenario(repo, bin_dir, work_root, migration_method, keep_temp):
             result["workdir_removed"] = True
 
 
-def build_gate_definitions():
+def build_gate_definitions(gate=None):
+    gate = gate or GATE
+    spec = GATES[gate]
+    if gate == "valkey":
+        build_command = "make build-all"
+        build_expected = "bin/codis-server is Valkey 9.2.1 and Go binaries are rebuilt"
+        tcl_command = "not applicable: extern/valkey-9.2.1 has no Codis Tcl suites (use --gate redis8)"
+        tcl_expected = "legacy Redis 8.6.3 baseline only"
+        tcl_owner = "legacy baseline (--gate redis8)"
+    else:
+        build_command = "make codis-server-redis8"
+        build_expected = "bin/codis-server-redis8 is Redis 8.6.3; Go binaries come from make build-all"
+        tcl_command = "cd extern/redis-8.6.3 && ./runtest --single unit/codis --single unit/codis_migration --single unit/codis_slotsrestore --single unit/codis_async_migration"
+        tcl_expected = "Redis 8 Codis Tcl suites pass"
+        tcl_owner = "Redis 8 Codis server"
     return [
         {
             "name": "default-build",
-            "command": "make build-all",
-            "expected": "bin/codis-server is Redis 8 and Go binaries are rebuilt",
+            "command": build_command,
+            "expected": build_expected,
             "failure_owner": "packaging/build",
             "local_execution": "documented_only",
             "evidence": "runner metadata plus local shell log when executed manually",
@@ -551,16 +618,16 @@ def build_gate_definitions():
         },
         {
             "name": "redis-tcl-codis-suite",
-            "command": "cd extern/redis-8.6.3 && ./runtest --single unit/codis --single unit/codis_migration --single unit/codis_slotsrestore --single unit/codis_async_migration",
-            "expected": "Redis 8 Codis Tcl suites pass",
-            "failure_owner": "Redis 8 Codis server",
+            "command": tcl_command,
+            "expected": tcl_expected,
+            "failure_owner": tcl_owner,
             "local_execution": "documented_only",
             "evidence": "Redis runtest log when executed manually",
         },
         {
             "name": "e2e-local-codis-cluster",
-            "command": "python3 scripts/redis8_local_validation.py --only e2e --output <evidence.json>",
-            "expected": "semi-async and sync local clusters pass proxy and migration checks",
+            "command": "python3 scripts/redis8_local_validation.py --only e2e --gate {} --output <evidence.json>".format(gate),
+            "expected": "semi-async and sync local clusters ({}) pass proxy and migration checks".format(spec["server"]),
             "failure_owner": "integration/topom/proxy/server",
             "local_execution": "runner",
             "evidence": "feature evidence JSON",
@@ -591,15 +658,37 @@ def parse_only(value):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Run local non-performance Redis 8 Codis validation gates.")
+    global ETCD_BINARY, GATE
+    parser = argparse.ArgumentParser(
+        description=(
+            "Run local non-performance Codis validation gates. The default gate drives "
+            "bin/codis-server (Valkey 9.2.1) with bin/valkey-cli and config/valkey.conf; "
+            "--gate redis8 (alias --baseline redis8) drives the legacy Redis 8.6.3 "
+            "baseline built by `make codis-server-redis8` (bin/codis-server-redis8, "
+            "bin/redis-cli-redis8, config/redis8.conf)."
+        )
+    )
     parser.add_argument("--repo", default=str(repo_root_from_script()), help="repository root")
+    parser.add_argument(
+        "--gate",
+        choices=tuple(sorted(GATES)),
+        default="valkey",
+        help="backend gate (default: valkey; redis8 is the explicit legacy baseline)",
+    )
+    parser.add_argument(
+        "--baseline",
+        dest="gate",
+        choices=("redis8",),
+        default=argparse.SUPPRESS,
+        help="alias of --gate redis8 (legacy Redis 8.6.3 baseline)",
+    )
     parser.add_argument("--output", help="write JSON evidence to this path")
     parser.add_argument("--only", default="all", choices=("all", "e2e"), help="all or e2e")
     parser.add_argument("--keep-temp", action="store_true", help="keep temporary workdirs")
     parser.add_argument("--etcd-bin", help="etcd 3.7.x binary (default: $ETCD_BIN, PATH, .runtime/tools)")
     args = parser.parse_args()
 
-    global ETCD_BINARY
+    GATE = args.gate
     ETCD_BINARY = find_etcd_binary(args.etcd_bin)
 
     repo = Path(args.repo).resolve()
@@ -607,6 +696,8 @@ def main():
     selected = parse_only(args.only)
     evidence = {
         "feature": "2026-05-17-redis8-validation-cutover",
+        "gate": GATE,
+        "gate_artifacts": [gate_spec()[key] for key in ("server", "cli", "server_conf")],
         "generated_at": utc_now(),
         "host": {
             "platform": platform.platform(),
@@ -619,11 +710,11 @@ def main():
         "e2e": [],
     }
 
-    work_root = Path(tempfile.mkdtemp(prefix="codis-redis8-validation-"))
+    work_root = Path(tempfile.mkdtemp(prefix="codis-{}-validation-".format(GATE)))
     evidence["temporary_root"] = str(work_root)
     overall_ok = True
     try:
-        require_binaries(bin_dir)
+        require_binaries(repo, bin_dir)
         evidence["versions"] = collect_versions(repo, bin_dir)
 
         if "e2e" in selected:

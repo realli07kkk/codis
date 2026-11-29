@@ -213,7 +213,7 @@ dashboard.component('recoveryPage', {
                         <ui-icon name="alert" size="18"></ui-icon>
                         <div>
                             <strong>该任务会停止目标 Master 并截断 AOF</strong>
-                            <p>执行过程会发送 SHUTDOWN NOSAVE，备份 Manifest 与最后 segment，并调用 redis-check-aof 截断 AOF。Dashboard 不直接启动 Redis；必须确保外部进程管理器能够恢复实例（可配合已配置的 pitr_restart_command），随后由 Dashboard 等待加载并重同步副本。</p>
+                            <p>执行过程会发送 SHUTDOWN NOSAVE，备份 Manifest 与最后 segment，并调用 valkey-check-aof 截断 AOF。Dashboard 不直接启动 Redis；必须确保外部进程管理器能够恢复实例（可配合已配置的 pitr_restart_command），随后由 Dashboard 等待加载并重同步副本。</p>
                         </div>
                     </div>
                     <p class="form-hint">目标实例需要预先启用 appendonly 与 aof-timestamp-enabled，且截断点必须位于最后一个 AOF segment 的时间范围内。取消已进入 shutdown 或 truncate 阶段的任务不会自动恢复服务。</p>

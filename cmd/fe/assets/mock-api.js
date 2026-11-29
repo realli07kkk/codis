@@ -432,6 +432,9 @@ dashboard.service('MockApi', ['$q', '$timeout', '$window', function ($q, $timeou
                     return;
                 }
                 var stats = {
+                    server_name: 'valkey',
+                    valkey_version: '9.2.1',
+                    redis_version: '7.2.4',
                     used_memory: memory + serverIndex * 3145728,
                     maxmemory: 8589934592,
                     run_id: 'run-' + state.productIndex + '-' + group.id + '-' + serverIndex + '-' + server.server.replace(/\D/g, ''),

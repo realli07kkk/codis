@@ -6,7 +6,7 @@
   copy: src={{ codis_dir }}/bin/codis-server dest={{ codis_install_dir }}/bin/codis-server mode=766
 
 - name: Copy codis-server configuration
-  template: src=redis.conf dest={{ codis_install_dir }}/config/redis.conf
+  template: src=valkey.conf dest={{ codis_install_dir }}/config/valkey.conf
 
 - name: Copy codis-server admin script
   template: src=codis-server-admin.sh dest={{ codis_install_dir }}/admin/codis-server-admin.sh mode=766

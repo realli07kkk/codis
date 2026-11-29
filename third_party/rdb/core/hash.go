@@ -123,6 +123,47 @@ func (dec *Decoder) readHashMapExValkey() (map[string][]byte, map[string]int64, 
 	return m, e, nil
 }
 
+// readPathHashMap reads a Valkey 9.2 path hash (RDB_TYPE_PATH_HASH).
+// Layout: path_count, then per path: path, field_count, and field/value pairs.
+// Field-level TTLs are not part of the payload; hashes with volatile fields are
+// stored as HASH_2 instead.
+//
+// The declared counts are only loop bounds, never allocation sizes: a corrupt
+// file can claim 2^40 paths or fields while carrying a few bytes, so the maps
+// grow from the entries actually read and the first short read fails the parse
+// instead of reserving gigabytes up front.
+func (dec *Decoder) readPathHashMap() (map[string]map[string][]byte, error) {
+	pathCount, _, err := dec.readLength()
+	if err != nil {
+		return nil, err
+	}
+	paths := make(map[string]map[string][]byte)
+	for i := uint64(0); i < pathCount; i++ {
+		path, err := dec.readString()
+		if err != nil {
+			return nil, err
+		}
+		fieldCount, _, err := dec.readLength()
+		if err != nil {
+			return nil, err
+		}
+		fields := make(map[string][]byte)
+		for j := uint64(0); j < fieldCount; j++ {
+			field, err := dec.readString()
+			if err != nil {
+				return nil, err
+			}
+			value, err := dec.readString()
+			if err != nil {
+				return nil, err
+			}
+			fields[unsafeBytes2Str(field)] = value
+		}
+		paths[unsafeBytes2Str(path)] = fields
+	}
+	return paths, nil
+}
+
 func (dec *Decoder) readZipMapHash() (map[string][]byte, error) {
 	buf, err := dec.readString()
 	if err != nil {

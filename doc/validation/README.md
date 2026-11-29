@@ -72,6 +72,24 @@
 | codis-ha | 未验证 | ENV-01 未启动 | — |
 | 性能基线 | 未验证 | ENV-01 明确 SKIPPED | — |
 
+### Valkey 9.2 codis-server 引擎切换（macOS 预检，Linux 待验证）
+
+引擎与契约见 [valkey_codis_server_zh.md](../valkey_codis_server_zh.md)、[valkey9_codis_server_contract_zh.md](../valkey9_codis_server_contract_zh.md)；实施与偏差见 [valkey9_implementation_record_zh.md](../valkey9_implementation_record_zh.md)。下表所有"预检通过"都只代表 macOS 本机结果，**A0–A8 尚未在 Linux 登记**，因此状态一律是"未验证（Linux 待验证）"。
+
+| 能力 | 范围 | 状态 | 已有覆盖（macOS 预检） | 未覆盖 | 详细文档 |
+| --- | --- | --- | --- | --- | --- |
+| A0 构建与版本 | `make codis-server`、`--version`、`codis-enabled` 启动、`cluster-enabled` 互斥、`CONFIG GET/SET/REWRITE` | **未验证（Linux 待验证）** | 构建 exit 0、`Valkey server v=9.2.1`、六个 `codis-*` 配置默认值、immutable 拒绝、互斥与 export-auth 校验 | Linux 真机构建、`CONFIG REWRITE` 后再加载、jemalloc/TLS 路径 | 待开：`valkey9_codis_server_zh.md` |
+| A1 slot 模型与 tag 索引 | 1024 slot、`SLOTSHASHKEY` ↔ Go `Hash()`、tag 索引生命周期、`DEBUG CODIS-TAGINDEX-ASSERT` | **未验证（Linux 待验证）** | 1000 key 对拍 `mismatches=0`；SWAPDB / 全量同步 tempDb 交换 / `discardTempDb` 断言通过 | Linux 真机、`databases 16` 下多 DB 组合、jemalloc 分配器下长时间运行 | 待开：同上 |
+| A2 同步迁移 | `SLOTSMGRTSLOT`/`TAGSLOT`/`ONE`/`TAGONE`、`EXEC-WRAPPER` 四种 status | **未验证（Linux 待验证）** | 迁移到 remaining 0、副本看到 `DEL`、AUTH/SELECT 失败不删源、wrapper status -1/0/1/2 | 真机跨机迁移、网络分区与超时 | 待开：同上 |
+| A3 异步迁移 | `SLOTSMGRT*-ASYNC` 家族、ACK 流控、`-DUMP`、`FENCE`/`CANCEL`/`STATUS`、IO 线程并存 | **未验证（Linux 待验证）** | 全链路、ACK 中途失败源 key 全在、key-aware 围栏、非法帧中止、`io-threads 4` 下不被接管 | 真机长时批次、目标重启/网络抖动 | 待开：同上 |
+| A4 `SLOTSRESTORE` | 7 种类型（含 field TTL / btree zset / Path Hash）、重复 key、绝对 `PEXPIREAT` 传播 | **未验证（Linux 待验证）** | 类型一致、TTL 保留且复制/AOF 重放不重置、损坏 payload 显式报错 | 真机大 payload、跨机 AOF+副本三方核对 | 待开：同上 |
+| A5 RDB 导出与分析 | `VALKEY081` 头、200/403/404/400、限速、dashboard 远程拉取与分析 | **未验证（Linux 待验证）** | 字节与 `BGSAVE` 产物一致、限速与 `CONFIG SET` 生效、解析器混合 v81 夹具计数正确 | 真机大文件导出、dashboard 端到端分析、限速长时稳定性 | 待开：同上 |
+| A6 线程与稳定性 | IO 线程实际激活下的导出/迁移/压测共存 | **未验证（Linux 待验证）** | `io_threads_active:1` 下导出 + RESP + 异步迁移并发无崩溃 | 真机 30 分钟压测、`active_io_threads_num > 1`、pubsub 共存 | 待开：同上 |
+| A7 Proxy | 14 条 Valkey 命令路由与 `MSETEX` 拒绝 | **未验证（Linux 待验证）** | `make gotest` 相关单测通过（含 `MSETEX` 拒绝）；`ForwardSync`/`ForwardSemiAsync` 两条迁移路径断言待补 | 真机 e2e、迁移路径断言 | 待开：同上 |
+| A8 Go 组件集成 | 准入、迁移前校验、HA、PITR、ACL、数据迁移控制台、RedisShake | **未验证（Linux 待验证）**；shake ready 部分通过 | shake scan 模式、RDB 加载→重放、`SyncStandaloneReader` PSYNC 全量+增量、生产 worker 双分片 | sentinel/cluster 读取器、`PreferReplica`、diskless EOF 帧；真机整体流程 | 待开：同上 |
+
+后续在 Linux 真机跑完 `scripts/validation/suite/run_suite.py`（默认 Valkey gate）后，按[详细文档约定](#详细文档约定)新建 `valkey9_codis_server_zh.md` 记录环境字段与证据，并把上表状态改为真实结果；`make codis-server-redis8` 与 `extern/redis-8.6.3/` 只有在 A0–A8 登记完成后才允许删除。
+
 ## 脚本索引
 
 各能力的真机验证脚本已入库到 `scripts/validation/`。**整体功能回归**（一次迭代后把集群拉起来、把各功能跑一遍）的方法、模块 ↔ 脚本总表与长期验证记录见[真机整体功能回归手册](functional_regression_zh.md)；脚本总索引（目录说明、快速开始、能力↔文档↔脚本总表、证据约定、实测与文档差异、限制）见 [scripts/validation/README.md](../../scripts/validation/README.md)。浏览器用例路径相对 `scripts/validation/`。
@@ -82,7 +100,8 @@
 | --- | --- | --- | --- |
 | 环境搭建 · 采集 · 清理 | `scripts/validation/env/collect_env.py`、`scripts/validation/env/setup_cluster.py`、`scripts/validation/env/teardown_cluster.py` | — | [redis8_validation_zh.md](../redis8_validation_zh.md)（必须记录的环境字段）、本文件（ENV 登记） |
 | 构建与 CLI 契约 | `scripts/validation/build/run_build_contract.py` | — | [build_and_release_zh.md](../build_and_release_zh.md) |
-| Redis 8 功能 gate | `scripts/validation/redis8/run_functional_gate.py` | — | [redis8_validation_zh.md](../redis8_validation_zh.md) |
+| Valkey 9.2 功能 gate（默认） | `scripts/validation/redis8/run_functional_gate.py --gate valkey` | — | [valkey_codis_server_zh.md](../valkey_codis_server_zh.md)、[redis8_validation_zh.md](../redis8_validation_zh.md) |
+| Redis 8 功能 gate（遗留基线） | `scripts/validation/redis8/run_functional_gate.py --gate redis8` | — | [redis8_validation_zh.md](../redis8_validation_zh.md) |
 | 依赖安全扫描 | `scripts/validation/security/run_dependency_audit.py` | — | [redis8_validation_zh.md](../redis8_validation_zh.md)、[build_and_release_zh.md](../build_and_release_zh.md) |
 | 集群基础功能（拓扑 / 路由 / 迁移 / rebalance / 在线注册） | `scripts/validation/cluster/run_cluster_functions.py` | — | [architecture_zh.md](../architecture_zh.md)、[tutorial_zh.md](../tutorial_zh.md) |
 | Proxy 能力（CLUSTER NODES / CLIENT LIST / Stream / 热 key / AUTH 防暴破） | `scripts/validation/proxy/run_proxy_functions.py` | — | [proxy_protocol_extensions_zh.md](../proxy_protocol_extensions_zh.md)、[proxy_hot_key_cache_zh.md](../proxy_hot_key_cache_zh.md)、[proxy_session_auth_bruteforce_zh.md](../proxy_session_auth_bruteforce_zh.md) |

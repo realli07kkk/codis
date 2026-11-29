@@ -238,9 +238,18 @@ func (s *Topom) SlotActionPrepareFilter(accept, update func(m *models.SlotMappin
 
 	log.Warnf("slot-[%d] action prepare:\n%s", m.Id, m.Encode())
 
+	// A pending/prepared action is only allowed to start when both the source
+	// and the target are Valkey codis-servers (D12 second line of defense).
+	var admitted bool
+
 	switch m.Action.State {
 
 	case models.ActionPending:
+
+		if err := s.checkSlotActionServers(ctx, m); err != nil {
+			return 0, false, err
+		}
+		admitted = true
 
 		defer s.dirtySlotsCache(m.Id)
 
@@ -272,6 +281,12 @@ func (s *Topom) SlotActionPrepareFilter(accept, update func(m *models.SlotMappin
 		fallthrough
 
 	case models.ActionPrepared:
+
+		if !admitted {
+			if err := s.checkSlotActionServers(ctx, m); err != nil {
+				return 0, false, err
+			}
+		}
 
 		defer s.dirtySlotsCache(m.Id)
 
@@ -379,6 +394,15 @@ func (s *Topom) newSlotActionExecutor(sid int) (func(db int) (remains int, nextd
 		}
 		if ctx.isGroupPromoting(m.Action.TargetId) {
 			return nil, nil
+		}
+
+		// A migrating action that was persisted before a dashboard restart
+		// never passed through SlotActionPrepareFilter in this process; re-run
+		// the same admission check before issuing any SLOTSMGRT*/SLOTS* command
+		// so a source or target that is no longer a Valkey codis-server cannot
+		// resume the migration.
+		if err := s.checkSlotActionServers(ctx, m); err != nil {
+			return nil, err
 		}
 
 		from := ctx.getGroupMaster(m.GroupId)

@@ -437,8 +437,8 @@ func TestPitrSnapshotCopiesAndRecordsStat(t *testing.T) {
 	}
 }
 
-// TestPitrTruncateUsesTimestampModeOnly pins the redis-check-aof invocation:
-// Redis 8.6.3 accepts --fix or --truncate-to-timestamp, but not both. Passing
+// TestPitrTruncateUsesTimestampModeOnly pins the valkey-check-aof invocation:
+// Valkey 9.2 accepts --fix or --truncate-to-timestamp, but not both. Passing
 // --fix makes the real binary exit with a usage error before touching the AOF.
 func TestPitrTruncateUsesTimestampModeOnly(t *testing.T) {
 	aofDir, manifestPath, lastSeg := setupAofDir(t, 1000)
@@ -481,7 +481,7 @@ func TestPitrTruncateUsesTimestampModeOnly(t *testing.T) {
 }
 
 // TestPitrTruncateFailureKeepsSnapshot verifies stepTruncate surfaces a
-// restore-from-snapshot pointer when redis-check-aof exits non-zero (server is
+// restore-from-snapshot pointer when valkey-check-aof exits non-zero (server is
 // already down in this step).
 func TestPitrTruncateFailureKeepsSnapshot(t *testing.T) {
 	aofDir, manifestPath, lastSeg := setupAofDir(t, 1000)
@@ -905,12 +905,12 @@ func TestAdminPitrDispatchBooleans(t *testing.T) {
 // --- Step 4: external-dep / concurrency tests ---
 
 // TestPitrCreateRejectsMissingBin verifies Create rejects when the configured
-// redis-check-aof binary does not exist. No job should be registered.
+// valkey-check-aof binary does not exist. No job should be registered.
 func TestPitrCreateRejectsMissingBin(t *testing.T) {
 	m := newTestPitrManager(t, true)
 	m.redisCheckBin = "/nonexistent/path/redis-check-aof"
 	_, err := m.Create("prod", "1.1.1.1:6379", 1716000000, fakePitrDeps{})
-	if err == nil || !strings.Contains(err.Error(), "redis-check-aof binary") {
+	if err == nil || !strings.Contains(err.Error(), "valkey-check-aof binary not found or not executable") {
 		t.Fatalf("expected missing-bin error, got %v", err)
 	}
 	if got := len(m.jobs); got != 0 {

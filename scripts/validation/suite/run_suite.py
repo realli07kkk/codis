@@ -43,6 +43,36 @@ SCOPE = (
     "formal cutover verdict stay with the feature scripts"
 )
 
+# Functional gates. ``valkey`` is the default: the suite runs against
+# bin/codis-server (Valkey 9.2.1) with bin/valkey-cli / bin/valkey-benchmark and
+# config/valkey.conf. ``redis8`` is the explicit legacy baseline whose artifacts
+# come from ``make codis-server-redis8`` (bin/codis-server-redis8,
+# bin/redis-cli-redis8, bin/redis-benchmark-redis8, config/redis8.conf) and the
+# Redis 8.6.3 Codis Tcl suites under extern/redis-8.6.3.
+GATES = {
+    "valkey": {
+        "label": "Valkey 9.2.1（默认 gate）",
+        "server": "bin/codis-server",
+        "cli": "bin/valkey-cli",
+        "benchmark": "bin/valkey-benchmark",
+        "server_conf": "config/valkey.conf",
+        "tcl_root": None,
+        "prepare": None,
+    },
+    "redis8": {
+        "label": "Redis 8.6.3 基线（仅显式 --gate redis8 / --baseline redis8）",
+        "server": "bin/codis-server-redis8",
+        "cli": "bin/redis-cli-redis8",
+        "benchmark": "bin/redis-benchmark-redis8",
+        "server_conf": "config/redis8.conf",
+        "tcl_root": "extern/redis-8.6.3",
+        "prepare": "make codis-server-redis8",
+    },
+}
+GATE_CHOICES = tuple(sorted(GATES))
+DEFAULT_GATE = "valkey"
+CLUSTER_PLACEHOLDER = "<cluster.json>"
+
 STEPS = (
     {
         "id": "env-host",
@@ -55,8 +85,8 @@ STEPS = (
         "script": "build/run_build_contract.py",
     },
     {
-        "id": "redis8-gate",
-        "title": "Redis 8 功能 gate（gotest / Tcl / e2e）",
+        "id": "gate",
+        "title": "功能 gate（gotest / Tcl / e2e；默认 Valkey，--gate redis8 走基线）",
         "script": "redis8/run_functional_gate.py",
     },
     {
@@ -126,7 +156,7 @@ STEPS = (
     },
     {
         "id": "benchmark",
-        "title": "redis-benchmark 性能基线",
+        "title": "valkey-benchmark 性能基线",
         "script": "perf/run_benchmark.py",
         "needs_cluster": True,
     },
@@ -151,7 +181,7 @@ SELECTABLE_IDS = tuple(spec["id"] for spec in STEPS if not spec.get("infra"))
 TIMEOUTS = {
     "env-host": 15 * 60,
     "build": 90 * 60,
-    "redis8-gate": 120 * 60,
+    "gate": 120 * 60,
     "security": 90 * 60,
     "setup": 30 * 60,
     "env-cluster": 15 * 60,
@@ -177,6 +207,15 @@ PLAYWRIGHT_COUNTS = (
 )
 
 
+def gate_artifacts(gate):
+    """Return the artifact list the selected gate drives."""
+    spec = GATES[gate]
+    artifacts = [spec["server"], spec["cli"], spec["benchmark"], spec["server_conf"]]
+    if spec["tcl_root"]:
+        artifacts.append(spec["tcl_root"])
+    return artifacts
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         description=(
@@ -184,9 +223,38 @@ def build_parser():
             "validation cluster, run every feature script in a fixed order, tear "
             "the cluster down and write one JSON + Markdown report."
         ),
-        epilog="steps: {} (setup/teardown follow the run)".format(", ".join(SELECTABLE_IDS)),
+        epilog=(
+            "steps: {steps} (setup/teardown follow the run).\n"
+            "gates:\n"
+            "  --gate valkey (default): bin/codis-server (Valkey 9.2.1), "
+            "bin/valkey-cli, bin/valkey-benchmark, config/valkey.conf.\n"
+            "  --gate redis8 (baseline, alias --baseline redis8): the legacy "
+            "artifacts of `make codis-server-redis8` — bin/codis-server-redis8, "
+            "bin/redis-cli-redis8, bin/redis-benchmark-redis8, config/redis8.conf, "
+            "plus the Redis 8.6.3 Codis Tcl suites under extern/redis-8.6.3.\n"
+            "--list prints the plan (steps, commands, artifacts) without executing."
+        ).format(steps=", ".join(SELECTABLE_IDS)),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--repo", help="repository root (default: auto-detected)")
+    parser.add_argument(
+        "--gate",
+        choices=GATE_CHOICES,
+        default=DEFAULT_GATE,
+        help="functional gate to run (default: valkey; redis8 is the legacy baseline)",
+    )
+    parser.add_argument(
+        "--baseline",
+        dest="gate",
+        choices=("redis8",),
+        default=argparse.SUPPRESS,
+        help="alias of --gate redis8 (legacy Redis 8.6.3 baseline)",
+    )
+    parser.add_argument(
+        "--list",
+        action="store_true",
+        help="print the plan (steps, commands, gate artifacts) and exit without running",
+    )
     parser.add_argument(
         "--output",
         help="suite JSON path (default: <repo>/.runtime/realmachine/suite-<run-id>.json)",
@@ -213,7 +281,7 @@ def build_parser():
     )
     parser.add_argument("--proxies", type=int, default=2, help="number of codis-proxy (default 2)")
     parser.add_argument("--no-fe", dest="fe", action="store_false", help="do not start codis-fe")
-    parser.add_argument("--etcd-bin", help="etcd binary handed to setup and the Redis 8 gate")
+    parser.add_argument("--etcd-bin", help="etcd binary handed to setup and the functional gate")
     parser.add_argument(
         "--etcd-endpoints",
         help="use an existing etcd (comma separated client URLs) instead of a local one",
@@ -236,13 +304,13 @@ def build_parser():
     parser.add_argument("--with-browser", action="store_true", help="run the Playwright specs")
     parser.add_argument("--with-benchmark", action="store_true", help="run run_benchmark.py")
     parser.add_argument(
-        "--benchmark-n", type=int, default=100000, help="redis-benchmark requests (default 100000)"
+        "--benchmark-n", type=int, default=100000, help="valkey-benchmark requests (default 100000)"
     )
     parser.add_argument(
-        "--benchmark-c", type=int, default=50, help="redis-benchmark clients (default 50)"
+        "--benchmark-c", type=int, default=50, help="valkey-benchmark clients (default 50)"
     )
     parser.add_argument(
-        "--benchmark-pipeline", type=int, default=16, help="redis-benchmark pipeline (default 16)"
+        "--benchmark-pipeline", type=int, default=16, help="valkey-benchmark pipeline (default 16)"
     )
     parser.add_argument(
         "--skip",
@@ -365,6 +433,7 @@ class Suite(object):
         )
         self.steps = []
         self.pre_steps = []
+        self.planning = False
         self.cluster_path = None
         self.cluster_doc = None
         self.owned_cluster = False
@@ -437,6 +506,68 @@ class Suite(object):
     # ------------------------------------------------------------------
     # execution
     # ------------------------------------------------------------------
+    def plan_status(self, spec):
+        """Return the ``--list`` verdict for one step."""
+        step_id = spec["id"]
+        if step_id in set(self.args.skip or ()):
+            return "skip (--skip)"
+        if self.args.only and step_id not in self.args.only and not spec.get("infra"):
+            return "skip (--only)"
+        if step_id == "browser" and not self.args.with_browser:
+            return "skip (--with-browser not set)"
+        if step_id == "benchmark" and not self.args.with_benchmark:
+            return "skip (--with-benchmark not set)"
+        if step_id in ("setup", "teardown") and self.args.cluster:
+            return "skip (external cluster)"
+        if step_id == "teardown" and self.args.keep_cluster:
+            return "skip (--keep-cluster)"
+        return "run"
+
+    def plan_command(self, spec):
+        step_id = spec["id"]
+        if step_id == "setup":
+            return None if self.args.cluster else self.setup_command()
+        if step_id == "teardown":
+            if self.args.cluster or self.args.keep_cluster:
+                return None
+            return self.teardown_command()
+        if step_id == "browser":
+            return ["npx", "playwright", "test"]
+        return self.command_for(step_id)
+
+    def print_plan(self):
+        """Print every step with its command and status, then return 0."""
+        self.planning = True
+        try:
+            gate = GATES[self.args.gate]
+            out = sys.stdout
+            out.write("suite plan (--list: nothing is executed)\n")
+            out.write("  gate: {} — {}\n".format(self.args.gate, gate["label"]))
+            out.write("  artifacts: {}\n".format(", ".join(gate_artifacts(self.args.gate))))
+            if gate["prepare"]:
+                out.write("  prepare: {} (the build step only builds the Valkey artifacts)\n".format(gate["prepare"]))
+            out.write(
+                "  mode: {}\n".format(
+                    "--fast reuses bin/ and the gate runs --only e2e"
+                    if self.args.fast
+                    else "build step runs make build-all"
+                )
+            )
+            out.write(
+                "  cluster: {}\n".format(
+                    str(self.args.cluster) if self.args.cluster else "one disposable cluster (setup/teardown)"
+                )
+            )
+            for spec in STEPS:
+                out.write("\n[{}] {} — {}\n".format(self.plan_status(spec), spec["id"], spec["title"]))
+                out.write("    script: {}\n".format(spec["script"]))
+                argv = self.plan_command(spec)
+                if argv:
+                    out.write("    command: {}\n".format(" ".join(str(part) for part in argv)))
+        finally:
+            self.planning = False
+        return 0
+
     def prepare(self):
         if not self.args.cluster:
             return
@@ -573,7 +704,10 @@ class Suite(object):
         repo = str(self.repo)
         evidence = str(self.evidence_path(step_id))
         scripts = self.repo / "scripts" / "validation"
-        cluster = str(self.cluster_path) if self.cluster_path else ""
+        if self.cluster_path:
+            cluster = str(self.cluster_path)
+        else:
+            cluster = CLUSTER_PLACEHOLDER if self.planning else ""
 
         if step_id in ("env-host",):
             return [
@@ -609,7 +743,7 @@ class Suite(object):
             if self.args.with_gotest:
                 argv.append("--with-gotest")
             return argv
-        if step_id == "redis8-gate":
+        if step_id == "gate":
             argv = [
                 python,
                 str(scripts / "redis8" / "run_functional_gate.py"),
@@ -617,6 +751,8 @@ class Suite(object):
                 repo,
                 "--output",
                 evidence,
+                "--gate",
+                self.args.gate,
                 # The build step already ran make build-all (or --fast reused bin/).
                 "--skip-build",
             ]
@@ -674,11 +810,7 @@ class Suite(object):
             ]
         raise vlib.ValidationError("no command defined for step {}".format(step_id))
 
-    def run_setup(self, spec):
-        if self.args.cluster:
-            step = self.new_step(spec)
-            self.mark(step, "skipped", "external cluster")
-            return
+    def setup_command(self):
         evidence = self.evidence_path("setup")
         workdir = self.evidence_dir / "suite-cluster-{}".format(self.run_id)
         argv = [
@@ -706,6 +838,26 @@ class Suite(object):
             argv.extend(["--etcd-endpoints", str(self.args.etcd_endpoints)])
         if self.args.etcd_config:
             argv.extend(["--etcd-config", str(self.args.etcd_config)])
+        return argv
+
+    def teardown_command(self):
+        cluster = str(self.cluster_path) if self.cluster_path else CLUSTER_PLACEHOLDER
+        return [
+            sys.executable,
+            str(self.repo / "scripts" / "validation" / "env" / "teardown_cluster.py"),
+            "--cluster",
+            cluster,
+            "--output",
+            str(self.evidence_path("teardown")),
+        ]
+
+    def run_setup(self, spec):
+        if self.args.cluster:
+            step = self.new_step(spec)
+            self.mark(step, "skipped", "external cluster")
+            return
+        evidence = self.evidence_path("setup")
+        argv = self.setup_command()
 
         step = self.new_step(spec)
         step["command"] = argv
@@ -912,14 +1064,7 @@ class Suite(object):
             return
 
         evidence = self.evidence_path("teardown")
-        argv = [
-            sys.executable,
-            str(self.repo / "scripts" / "validation" / "env" / "teardown_cluster.py"),
-            "--cluster",
-            str(self.cluster_path),
-            "--output",
-            str(evidence),
-        ]
+        argv = self.teardown_command()
         step = self.new_step(spec)
         step["command"] = argv
         step["evidence"] = str(evidence)
@@ -1021,6 +1166,13 @@ class Suite(object):
             )
         if self.args.fast:
             notes.append("fast mode: build step skipped build-all/platform, gate ran --only e2e")
+        notes.append("gate: {} — {}".format(self.args.gate, GATES[self.args.gate]["label"]))
+        if GATES[self.args.gate]["prepare"]:
+            notes.append(
+                "gate artifacts must be prepared with `{}` before the gate step".format(
+                    GATES[self.args.gate]["prepare"]
+                )
+            )
         if self.args.cluster:
             notes.append("external cluster used; setup and teardown skipped")
         if self.args.keep_cluster:
@@ -1043,6 +1195,8 @@ class Suite(object):
             "product": self.product(),
             "cluster": str(self.cluster_path) if self.cluster_path else None,
             "etcd": self.etcd_info(),
+            "gate": self.args.gate,
+            "gate_artifacts": gate_artifacts(self.args.gate),
             "fast": bool(self.args.fast),
             "with_build": not self.args.fast,
             "with_gotest": bool(self.args.with_gotest),
@@ -1090,6 +1244,7 @@ class Suite(object):
                 (vlib.host_summary() or {}).get("python"),
             ),
             "- product: `{}`".format(self.product()),
+            "- gate: `{}` — {}".format(self.args.gate, GATES[self.args.gate]["label"]),
             "- cluster.json: `{}`".format(self.display_path(self.cluster_path) if self.cluster_path else "—"),
             "- etcd: {}{}".format(
                 etcd.get("mode") or "—",
@@ -1141,9 +1296,17 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     repo = vlib.find_repo(args.repo)
     suite = Suite(args, repo)
+    if args.list:
+        return suite.print_plan()
     vlib.log(
-        "suite {}: repo={} product={} fast={} browser={} benchmark={}".format(
-            suite.run_id, repo, suite.product(), args.fast, args.with_browser, args.with_benchmark
+        "suite {}: repo={} product={} gate={} fast={} browser={} benchmark={}".format(
+            suite.run_id,
+            repo,
+            suite.product(),
+            args.gate,
+            args.fast,
+            args.with_browser,
+            args.with_benchmark,
         )
     )
     return suite.run()

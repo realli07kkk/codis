@@ -15,8 +15,8 @@ Codis 的目标是让业务像用单机 Redis 一样使用可扩缩容的 Redis 
 
 | 能力 | 支持 | 明确不支持或限制 |
 | --- | --- | --- |
-| Redis 8 ↔ Redis 8 | `SLOTSMGRTSLOT`/`SLOTSMGRTONE`/`SLOTSMGRTTAGSLOT`/`SLOTSMGRTTAGONE`、`-ASYNC` 系列，以及 `SLOTSRESTORE`/`SLOTSRESTORE-ASYNC` fragment restore | 同步与异步协议只在同一大版本内互通，不能跨版本假设可用 |
-| 跨大版本 | 不提供兼容性承诺 | 只保证 Redis 8 ↔ Redis 8；不要依赖旧版本二进制或数据文件回滚 |
+| Valkey 9.2 ↔ Valkey 9.2 | `SLOTSMGRTSLOT`/`SLOTSMGRTONE`/`SLOTSMGRTTAGSLOT`/`SLOTSMGRTTAGONE`、`-ASYNC` 系列，以及 `SLOTSRESTORE`/`SLOTSRESTORE-ASYNC` fragment restore | 同步与异步协议只在同一大版本内互通，不能跨版本假设可用 |
+| 跨大版本 | 不提供兼容性承诺 | 只保证 Valkey 9.2 ↔ Valkey 9.2；不做与 Redis 8 的 fragment / RDB / DUMP 兼容（RDB v81 `VALKEY` 与 v13 `REDIS` 互拒），也不要依赖旧版本二进制或数据文件回滚 |
 
 ## 跨集群数据迁移
 
@@ -28,7 +28,7 @@ Codis 的目标是让业务像用单机 Redis 一样使用可扩缩容的 Redis 
 
 | 能力 | 支持 | 明确不支持或限制 |
 | --- | --- | --- |
-| 统一 ACL 管理 | 默认关闭的 `codis_acl_enabled`：dashboard/topom 提交 Redis 8 ACL 用户、password hashes 与 rules，并按 revision 下发 proxy snapshot；客户端可用 `AUTH [username] password` 与 `ACL WHOAMI` | 只面向 Redis 8 backend；不实现完整 Redis Cluster ACL、RESP3/`HELLO` parity、Pub/Sub channel ACL、模块 key-spec 语义、跨 dashboard 原子事务或跨 proxy 强一致瞬时切换 |
+| 统一 ACL 管理 | 默认关闭的 `codis_acl_enabled`：dashboard/topom 提交后端 Valkey ACL 用户、password hashes 与 rules，并按 revision 下发 proxy snapshot；客户端可用 `AUTH [username] password` 与 `ACL WHOAMI` | 只面向 Valkey 9.2 backend；不实现完整 Valkey Cluster ACL、RESP3/`HELLO` parity、Pub/Sub channel ACL、模块 key-spec 语义、跨 dashboard 原子事务或跨 proxy 强一致瞬时切换 |
 | 客户端权限 | 普通命令走 user-bound backend connection，返回前对原始命令做 ACL 校验 | 普通客户端不能通过 proxy 执行 ACL 管理命令 |
 | db 绑定 | ACL 用户可绑定固定 db，认证后 proxy 强制该 session 路由到绑定 db，优先级高于 `SELECT` | 只是 proxy 路由属性，不渲染进 `ACL SETUSER`、不放大权限；`default` 用户只能绑一个 db，同一用户无法按密码分流到不同 db |
 | 凭据 | 明文 `new_password` 只作为提交时的短期输入 | 不写 coordinator、stats、API 响应或 FE 视图；backend service 密码与 session 密码仍属运行期凭据，需按配置与进程内存风险管理 |
@@ -55,7 +55,7 @@ Codis 的目标是让业务像用单机 Redis 一样使用可扩缩容的 Redis 
 | --- | --- | --- |
 | 普通 Redis 命令 | 常用命令按 key 所在 slot 路由，普通客户端无需改造 | 不保证支持所有 Redis 命令，边界以 [unsupported_cmds.md](unsupported_cmds.md) 和 proxy 命令处理逻辑为准 |
 | `CLUSTER NODES` | 默认关闭；`cluster_nodes_compat = "self"` 只返回当前 proxy，`"all"` 从 etcd 的 `/codis3/{product}/online-proxies` 轮询已注册在线 proxy（需 `etcd_register_online = true`）并均分逻辑 slot `0-16383` | 只服务 cluster-mode SDK bootstrap；不实现真实 Redis Cluster 路由、重定向、failover 或 bus；不是 Jodis 协议，也不做 proxy 间探活；`CLUSTER SLOTS`、`CLUSTER INFO`、`CLUSTER KEYSLOT`、`CLUSTER SHARDS` 仍不支持；`0-16383` 不改变 1024 slot 的真实路由 |
-| `CLIENT` 命令族 | 只支持 `CLIENT LIST`，返回当前 proxy 实例的活动客户端连接快照 | 不聚合多个 proxy、不下探后端 Redis、不承诺 Redis 8 全字段；其余 `CLIENT` 子命令不支持 |
+| `CLIENT` 命令族 | 只支持 `CLIENT LIST`，返回当前 proxy 实例的活动客户端连接快照 | 不聚合多个 proxy、不下探后端 server、不承诺 Valkey 9.2 全字段；其余 `CLIENT` 子命令不支持 |
 | Stream | 单 key Stream 命令、`XGROUP`/`XINFO` 容器命令、非阻塞 `XREAD`/`XREADGROUP`（所有 stream key 共享同一 hash tag 或同一个 key） | 不是完整 Stream 支持：`XGROUP HELP`/`XINFO HELP`、带 `BLOCK` 的读、跨 hash tag multi-stream、未知 subcommand 由 proxy 拒绝；不含 Vector Set、Hash field expiration 与 RedisJSON/RedisBloom/RedisTimeSeries/RediSearch 等模块能力 |
 
 ## 热 key 缓存
@@ -70,25 +70,34 @@ Codis 的目标是让业务像用单机 Redis 一样使用可扩缩容的 Redis 
 | 能力 | 支持 | 明确不支持或限制 |
 | --- | --- | --- |
 | RDB Analysis | dashboard 进程内异步分析 RDB，输出进度、summary、big/hot keys、prefix 与 flamegraph | 只分析已有 RDB 文件；不是在线 keyspace 订阅，不替代 `INFO`/stats，不自动生成 RDB；结果可能含 key 名，只经 dashboard `xauth` API 暴露，dashboard 重启后任务消失；只保留摘要与 top N |
-| Remote fetch | dashboard 从当前 product 内 Redis 8 server 的固定 export 拉取已有 `dbfilename` 文件后建分析任务，export auth 取自 dashboard 本地持久化配置 | 只接受当前 product model 中精确匹配的 `server_addr`，不接受任意 URL、path、query 或跨 product server；不支持远端主动上传、tus、Range、断点续传或从 replication stream 抓 RDB |
-| RDB HTTP export | Redis 8 Codis Server 默认关闭；复用监听端口，只接受 `GET /codis/rdb/latest` 与 `X-Codis-RDB-Auth` | 只导出本机当前 `dbfilename` 的已有 RDB，不触发 `SAVE`/`BGSAVE`、不扫描其他 RDB；不支持客户端指定路径、Range、压缩、加密或独立端口；不替代网络隔离、TLS 与外层访问控制；`codis-rdb-export-enabled` 与 `codis-rdb-export-auth` 需重启生效 |
+| Remote fetch | dashboard 从当前 product 内 codis-server 的固定 export 拉取已有 `dbfilename` 文件后建分析任务，export auth 取自 dashboard 本地持久化配置 | 只接受当前 product model 中精确匹配的 `server_addr`，不接受任意 URL、path、query 或跨 product server；不支持远端主动上传、tus、Range、断点续传或从 replication stream 抓 RDB |
+| RDB HTTP export | codis-server（Valkey 9.2.1）默认关闭；复用监听端口，只接受 `GET /codis/rdb/latest` 与 `X-Codis-RDB-Auth`，只导出 `VALKEY081` 文件头的最新 RDB | 只导出本机当前 `dbfilename` 的已有 RDB，不触发 `SAVE`/`BGSAVE`（需要新快照时由调用方先 `BGSAVE`）、不扫描其他 RDB；不支持客户端指定路径、Range、压缩、加密或独立端口；不替代网络隔离、TLS 与外层访问控制；`codis-rdb-export-enabled` 与 `codis-rdb-export-auth` 需重启生效 |
 | 导出限速 | `codis-rdb-export-rate-limit` 可运行期调整，0 表示不限速 | 只限制成功响应 body 的写出，多个 export 连接共享同一预算，不承诺 per-client fairness 或并发连接上限；不影响普通 Redis 命令执行线程模型，也不限制普通 reply |
 
 ## PITR 与高可用
 
 | 能力 | 支持 | 明确不支持或限制 |
 | --- | --- | --- |
-| PITR / 数据闪回 | 默认关闭；对当前 product 内单台 Redis 8 Codis Server 做 AOF 时间点截断恢复，复用 `aof-timestamp-enabled` 与 `redis-check-aof --truncate-to-timestamp`，不修改 Redis C 源码 | 不做跨 group 全局一致性恢复、不做指定 key 子集恢复；不自动开启 AOF 或 `aof-timestamp-enabled`；不做 AOF 保留策略、轮转、备份管理或跨机文件操作；不编排 proxy 只读切换；不在业务协议路径暴露命令；job 不进 coordinator；精度为秒级 |
-| PITR 运行前提 | dashboard 可直访目标 server 的 AOF 目录（同机或共享存储），`redis-check-aof` 可执行，由外部进程管理器拉起 redis（dashboard 绝不 fork `redis-server`） | 不幂等：per-server lock 持续到人工显式 Remove；`SHUTDOWN` 后必须 fresh probe 确认已停才继续；truncate 失败不自动重启（AOF 可能已损坏，down 加告警优于 up 后悄悄出错） |
+| PITR / 数据闪回 | 默认关闭；对当前 product 内单台 codis-server（Valkey 9.2.1）做 AOF 时间点截断恢复，复用 `aof-timestamp-enabled` 与 `valkey-check-aof --truncate-to-timestamp`，不修改 Valkey C 源码 | 不做跨 group 全局一致性恢复、不做指定 key 子集恢复；不自动开启 AOF 或 `aof-timestamp-enabled`；不做 AOF 保留策略、轮转、备份管理或跨机文件操作；不编排 proxy 只读切换；不在业务协议路径暴露命令；job 不进 coordinator；精度为秒级 |
+| PITR 运行前提 | dashboard 可直访目标 server 的 AOF 目录（同机或共享存储），`valkey-check-aof` 可执行，由外部进程管理器拉起 server（dashboard 绝不 fork `valkey-server`） | 不幂等：per-server lock 持续到人工显式 Remove；`SHUTDOWN` 后必须 fresh probe 确认已停才继续；truncate 失败不自动重启（AOF 可能已损坏，down 加告警优于 up 后悄悄出错） |
 | HA | `codis-ha` 周期巡检与 promote，降低 proxy 与 Codis Server 故障影响 | 不能替代监控、备份和故障演练 |
 
 ## 构建与发布
 
 | 能力 | 支持 | 明确不支持或限制 |
 | --- | --- | --- |
-| 默认构建 | `make` / `make build-all` 产出当前机器可运行的根 `bin/` 产物；`codis-server` 默认内嵌 Redis 8 并启用 `codis-enabled yes` | 不承诺 Linux 性能基线、fork/RDB、复制、部署包装与最终生产切换结论；不承诺跨大版本 RDB/AOF 兼容 |
+| 默认构建 | `make` / `make build-all` 产出当前机器可运行的根 `bin/` 产物；`codis-server` 默认内嵌 Valkey 9.2.1 并启用 `codis-enabled yes`；`make codis-server-redis8` 只作为遗留基线 | 不承诺 Linux 性能基线、fork/RDB、复制、部署包装与最终生产切换结论；不承诺跨大版本 RDB/AOF 兼容；Codis 模式不支持 forkless BGSAVE |
 | 平台矩阵 | 发布入口按 `darwin/arm64`、`linux/amd64`、`linux/arm64` 等目标生成独立目录，每个目录是一个平台的完整产物集合 | 不保证在任意 host 上交叉构建任意 target，完整产物仍依赖目标平台环境或配置好的 C/cgo toolchain；不是纯 Go cross build，proxy 与 Codis Server 仍含 C/cgo 边界 |
-| 构建边界 | 构建前检查目标平台与必要工具链，条件不满足直接报错 | 不改变运行期协议、proxy 路由、dashboard 行为或 Redis 数据格式；不负责 CI 发布流水线、release 包上传或生产部署编排 |
+| 构建边界 | 构建前检查目标平台与必要工具链，条件不满足直接报错 | 不改变运行期协议、proxy 路由、dashboard 行为或 Valkey 数据格式；不负责 CI 发布流水线、release 包上传或生产部署编排 |
+
+## 内嵌引擎与验证状态
+
+| 项 | 现状 |
+| --- | --- |
+| 引擎 | Valkey 9.2.1（`extern/valkey-9.2.1/`）：`server_name=valkey`、`valkey_version=9.2.1`，`redis_version` 恒为兼容标识 7.2.4，RDB 文件头 `VALKEY081` |
+| 验证状态 | **macOS 预检通过，Linux 真机验证待完成**：验收项 A0–A8 尚未在 Linux 登记，本地结果不计入真机结论（见[真机验证索引](validation/README.md)） |
+| 已知缺口 | 异步迁移的 RedisShake 侧 sentinel / cluster 读取器、`PreferReplica` 与 diskless EOF 帧未验证；14 条 Valkey 命令在 proxy 两条迁移路径（`ForwardSync` / `ForwardSemiAsync`）下的断言待补；Codis 模式不支持 forkless BGSAVE；Path Hash 的字段级 RDB 分析推迟到 P4 |
+| 遗留基线 | `extern/redis-8.6.3/` 与 `make codis-server-redis8` 只是切换期行为基准，Linux A0–A8 登记后连同 `config/redis8.conf`、`config/sentinel8.conf` 一起删除 |
 
 ## 相关文档
 
@@ -98,6 +107,7 @@ Codis 的目标是让业务像用单机 Redis 一样使用可扩缩容的 Redis 
 - [proxy_protocol_extensions_zh.md](proxy_protocol_extensions_zh.md)：proxy 的本地命令与协议扩展。
 - [proxy_hot_key_cache_zh.md](proxy_hot_key_cache_zh.md)、[proxy_qps_rate_limit_zh.md](proxy_qps_rate_limit_zh.md)、[proxy_session_auth_bruteforce_zh.md](proxy_session_auth_bruteforce_zh.md)：proxy 缓存、限流与防暴破配置。
 - [rdb_analysis_zh.md](rdb_analysis_zh.md)：RDB Analysis 使用方式与边界。
-- [redis8_codis_server_zh.md](redis8_codis_server_zh.md)：Redis 8 Codis Server 的 slot 模型与迁移命令。
+- [valkey_codis_server_zh.md](valkey_codis_server_zh.md)：当前引擎（Valkey 9.2.1 Codis Server）的配置面、slot 模型与迁移命令。
+- [redis8_codis_server_zh.md](redis8_codis_server_zh.md)：遗留基线（`make codis-server-redis8` 产出的 Redis 8 Codis Server），Linux 验收后删除。
 - [build_and_release_zh.md](build_and_release_zh.md)：构建、平台矩阵与发布产物。
 - [etcd_3_7_release_notes_zh.md](etcd_3_7_release_notes_zh.md)：新线首个采用 etcd 3.7 的版本说明（版本分界、不兼容变更、未适配项）。

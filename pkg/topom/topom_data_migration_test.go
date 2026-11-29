@@ -448,21 +448,20 @@ func TestDataManagerRejectsInvalidRequests(t *testing.T) {
 
 func TestDataMigrationCodisTopology(t *testing.T) {
 	s, m := newTestDataMigrationManager(t)
-	if err := s.CreateGroup(1); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.CreateGroup(2); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.GroupAddServer(1, "", "10.0.0.1:6379"); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.GroupAddServer(1, "", "10.0.0.2:6379"); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.GroupAddServer(2, "", "10.0.0.3:6379"); err != nil {
-		t.Fatal(err)
-	}
+
+	const (
+		srcMaster = "10.0.0.1:6379"
+		srcOther  = "10.0.0.2:6379"
+		dstMaster = "10.0.0.3:6379"
+	)
+	// Seed the topology through the store: the subject here is endpoint
+	// resolution, not the Valkey admission handshake of GroupAddServer.
+	contextCreateGroup(t, s, &models.Group{Id: 1, Servers: []*models.GroupServer{
+		{Addr: srcMaster}, {Addr: srcOther},
+	}})
+	contextCreateGroup(t, s, &models.Group{Id: 2, Servers: []*models.GroupServer{
+		{Addr: dstMaster},
+	}})
 	var slots []*models.SlotMapping
 	for sid := 0; sid < models.MaxSlotNum; sid++ {
 		gid := 1

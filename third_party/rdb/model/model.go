@@ -24,6 +24,8 @@ const (
 	StreamType = "stream"
 	// FunctionsType is redis functions
 	FunctionsType = "functions"
+	// PathHashType is a Valkey 9.2 path hash (RDB_TYPE_PATH_HASH)
+	PathHashType = "pathhash"
 )
 
 const (
@@ -55,6 +57,8 @@ const (
 	ListPackExEncoding = "listpackex"
 	// QuickList2Encoding is a list of listpack
 	QuickList2Encoding = "quicklist2"
+	// PathHashEncoding is a radix tree of path -> hash payloads (Valkey 9.2)
+	PathHashEncoding = "pathhash"
 )
 
 // CallbackFunc process redis object
@@ -284,6 +288,46 @@ func (o *SetObject) MarshalJSON() ([]byte, error) {
 type ZSetEntry struct {
 	Member string  `json:"member"`
 	Score  float64 `json:"score"`
+}
+
+// PathHashObject stores a Valkey 9.2 path hash: each path owns a hash payload.
+type PathHashObject struct {
+	*BaseObject
+	Paths map[string]map[string][]byte
+}
+
+// GetType returns redis object type
+func (o *PathHashObject) GetType() string {
+	return PathHashType
+}
+
+// GetElemCount returns the total number of field-value pairs across all paths
+func (o *PathHashObject) GetElemCount() int {
+	n := 0
+	for _, fields := range o.Paths {
+		n += len(fields)
+	}
+	return n
+}
+
+// MarshalJSON marshal []byte values as strings
+func (o *PathHashObject) MarshalJSON() ([]byte, error) {
+	paths := make(map[string]map[string]string, len(o.Paths))
+	for path, fields := range o.Paths {
+		m := make(map[string]string, len(fields))
+		for field, value := range fields {
+			m[field] = string(value)
+		}
+		paths[path] = m
+	}
+	o2 := struct {
+		*BaseObject
+		Paths map[string]map[string]string `json:"paths"`
+	}{
+		BaseObject: o.BaseObject,
+		Paths:      paths,
+	}
+	return json.Marshal(o2)
 }
 
 // ZSetObject stores a sorted set object

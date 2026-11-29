@@ -33,6 +33,13 @@ GOVULNCHECK_HINT = (
 
 NPM_REGISTRY = "https://registry.npmjs.org"
 
+# bin/codis-server must report the Valkey engine version; the marker pair
+# mirrors VERSION_MARKERS in scripts/validation/build/run_build_contract.py so
+# a leftover Redis 8 build cannot pass silently. The legacy Redis 8.6.3
+# baseline (``make codis-server-redis8``) is deliberately not audited here.
+VALKEY_VERSION = "9.2.1"
+SERVER_VERSION_MARKERS = ("Valkey", "v={}".format(VALKEY_VERSION))
+
 NETWORK_ERROR_CODES = (
     "ENOTFOUND",
     "EAI_AGAIN",
@@ -319,18 +326,30 @@ def case_redis3_removed(evidence, repo, log_dir):
 
 
 def case_server_version(evidence, repo, log_dir):
-    with evidence.case("server-version", "bin/codis-server is Redis 8.6") as case:
+    with evidence.case(
+        "server-version", "bin/codis-server is Valkey {}".format(VALKEY_VERSION)
+    ) as case:
         binary = repo / "bin" / "codis-server"
         log_path = log_dir / "server-version.log"
-        case.set(command="{} --version".format(binary), cwd=str(repo), log=str(log_path))
+        case.set(
+            command="{} --version".format(binary),
+            cwd=str(repo),
+            log=str(log_path),
+            expected_markers=list(SERVER_VERSION_MARKERS),
+        )
         result = vlib.run([binary, "--version"], cwd=repo, timeout=60, check=False, log_path=log_path)
         record(case, result, log_path)
         version = result["stdout"].strip()
         case.set(version=version)
+        missing = [marker for marker in SERVER_VERSION_MARKERS if marker not in version]
         if result["returncode"] != 0:
             case.fail("bin/codis-server --version exited {}".format(result["returncode"]))
-        elif "8.6" not in version:
-            case.fail("bin/codis-server --version does not mention 8.6: {!r}".format(version))
+        elif missing:
+            case.fail(
+                "bin/codis-server --version is not Valkey {}: {!r} (missing {})".format(
+                    VALKEY_VERSION, version, ", ".join(missing)
+                )
+            )
 
 
 def main(argv=None):
