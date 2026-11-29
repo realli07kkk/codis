@@ -17,6 +17,8 @@
 makefile
 !extern/redis-8.6.3/Makefile
 !extern/redis-8.6.3/src/Makefile
+!extern/valkey-9.2.1/**/Makefile
+!extern/valkey-9.2.1/tests/assets/*.rdb
 redis-6.2.22/
 
 .runtime/
