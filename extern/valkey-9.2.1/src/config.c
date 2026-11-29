@@ -3461,6 +3461,16 @@ static int applyClientMaxMemoryUsage(const char **err) {
     return 1;
 }
 
+/* Codis: recompute the process-level export token bucket whenever
+ * codis-rdb-export-rate-limit changes via CONFIG SET, and resume exports that
+ * were paused waiting for budget, so an in-flight download picks up the new
+ * limit immediately (same hook position as the Redis 8 tree). */
+static int applyCodisRdbExportRateLimit(const char **err) {
+    UNUSED(err);
+    codisRdbExportRateLimitChanged();
+    return 1;
+}
+
 static int updateMaxmemoryScripts(const char **err) {
     UNUSED(err);
     startScriptsEvictionTimeProc();
@@ -3699,8 +3709,9 @@ standardConfig static_configs[] = {
     createULongLongConfig("cluster-link-sendbuf-limit", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.cluster_link_msg_queue_limit_bytes, 0, MEMORY_CONFIG, NULL, NULL),
 
     /* Size_t configs */
-    /* Codis: rate-limit apply wired in batch 5 (codis_rdb_export.c) */
-    createSizeTConfig("codis-rdb-export-rate-limit", NULL, MODIFIABLE_CONFIG, 0, LONG_MAX, server.codis_rdb_export_rate_limit, 0, MEMORY_CONFIG, NULL, NULL),
+    /* Codis: apply recomputes the export token bucket and resumes paused
+     * exports (codis_rdb_export.c), so CONFIG SET takes effect in-flight. */
+    createSizeTConfig("codis-rdb-export-rate-limit", NULL, MODIFIABLE_CONFIG, 0, LONG_MAX, server.codis_rdb_export_rate_limit, 0, MEMORY_CONFIG, NULL, applyCodisRdbExportRateLimit),
     createSizeTConfig("hash-max-listpack-entries", "hash-max-ziplist-entries", MODIFIABLE_CONFIG, 0, LONG_MAX, server.hash_max_listpack_entries, 512, INTEGER_CONFIG, NULL, NULL),
     createSizeTConfig("set-max-intset-entries", NULL, MODIFIABLE_CONFIG, 0, LONG_MAX, server.set_max_intset_entries, 512, INTEGER_CONFIG, NULL, NULL),
     createSizeTConfig("set-max-listpack-entries", NULL, MODIFIABLE_CONFIG, 0, LONG_MAX, server.set_max_listpack_entries, 128, INTEGER_CONFIG, NULL, NULL),

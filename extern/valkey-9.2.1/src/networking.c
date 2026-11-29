@@ -386,6 +386,12 @@ client *createClient(connection *conn) {
     /* Codis: async slot migration client state (src/slots_async.c). */
     c->slotsmgrt_flags = 0;
     c->slotsmgrt_fenceq = NULL;
+    /* Codis: HTTP RDB export streaming state and one-shot recognition
+     * (src/codis_rdb_export.c). Only a real connection can issue the export
+     * request; fake/internal clients (no socket) are born decided. */
+    c->codis_rdb_export_state = NULL;
+    c->codis_rdb_export_probe = conn ? CODIS_RDB_EXPORT_UNDETERMINED
+                                     : CODIS_RDB_EXPORT_NOT_EXPORT;
     c->ctime = c->last_interaction = server.unixtime;
     c->duration = 0;
     clientSetDefaultAuth(c);
@@ -2432,6 +2438,11 @@ int freeClient(client *c) {
      * clears the per-DB state here; a fence client removes itself from its
      * fence queue (slots_async.c). */
     slotsmgrtAsyncUnlinkClient(c);
+
+    /* Codis: release the HTTP RDB export streaming state (file fd, response
+     * header, throttle resume timer) with the client, like the Redis 8
+     * freeClient() hook (src/codis_rdb_export.c). */
+    codisRdbExportCleanupClient(c);
 
     /* Free the query buffer */
     if (c->querybuf && c->querybuf == thread_shared_qb) {
@@ -4510,6 +4521,7 @@ void parseInputBuffer(client *c) {
     if (conn) connSetPostponeUpdateState(conn, clientConnPostponeMaskFromIOState(c) | CONN_POSTPONE_READ);
 
     /* Determine request type when unknown. */
+    size_t qb_pos_start = c->qb_pos;
     if (!c->reqtype) {
         if (c->querybuf[c->qb_pos] == '*') {
             c->reqtype = PROTO_REQ_MULTIBULK;
@@ -4525,6 +4537,13 @@ void parseInputBuffer(client *c) {
     } else {
         serverPanic("Unknown request type");
     }
+
+    /* Codis: the RESP parser consumed input, so this connection is not the
+     * HTTP RDB export; the decision is final (src/codis_rdb_export.c). Needed
+     * because a partially parsed command leaves qb_pos == 0 after the buffer
+     * is trimmed, with only the remaining bytes (e.g. a chunked bulk value) —
+     * those must never be re-inspected as an HTTP request. */
+    if (c->qb_pos != qb_pos_start) codisRdbExportNoteRespInput(c);
 
     /* Restore only IO-state postpone; do not hold READ for cmd_queue here.
      * Pipeline commands are drained by processInputBuffer; leaving READ postponed
@@ -4636,9 +4655,13 @@ static int addKeysToIncrFindBatch(client *c,
     int numkeys = getKeysFromCommand(cmd, argv, argc, &result);
     if (numkeys) {
         int kvstore_idx = 0;
-        if (server.cluster_enabled) {
+        /* Codis: in Codis mode the keyspace is partitioned by the CRC32/1024
+         * Codis slot, not the cluster hash slot (which stays unused since
+         * cluster_enabled is off); without this the prefetch only ever
+         * touched dict 0 (contract §7). */
+        if (server.codis_enabled || server.cluster_enabled) {
             robj *first_key = argv[result.keys[0].pos];
-            kvstore_idx = keyHashSlot(objectGetVal(first_key), sdslen(objectGetVal(first_key)));
+            kvstore_idx = getKVStoreIndexForKey(objectGetVal(first_key));
         }
         hashtable *ht = kvstoreGetHashtable(c->db->keys, kvstore_idx);
         if (ht != NULL) {
@@ -4933,9 +4956,29 @@ void readQueryFromClient(connection *conn) {
                 return;
             }
             decoded_bytes += (size_t)decoded_this_iteration;
-            if (processInputBuffer(c) == C_ERR) return;
-            trimCommandQueue(c);
-            if (decode_repl_stream && replStreamHasPendingDecode()) full_read = false;
+            /* Codis: the HTTP RDB export is probed here on the main-thread read
+             * path (used when IO threads are inactive, or for clients pinned
+             * to the main thread); the predicate is shared with the IO-thread
+             * path (networking.c ioThreadReadQueryFromClient). It recognizes
+             * the request only while the connection's state is UNDETERMINED
+             * (first request), waits for more bytes on partial headers, and
+             * runs the handling inline here; non-HTTP input falls through to
+             * the normal parser (D9). Do not return here: the loop tail below
+             * (beforeNextClient()) must run, or a client waiting for more
+             * header bytes would keep holding the shared query buffer and the
+             * next client's readToQueryBuf() would assert.
+             *
+             * The once-only decision is applied first: if an earlier read of
+             * this client ran on an IO worker that saw the RESP parser consume
+             * input, the worker could only record it in the per-read flags. */
+            codisRdbExportApplyPendingDecision(c);
+            bool codis_rdb_export_skip_parse =
+                codisRdbExportTryHandle(c) != CODIS_RDB_EXPORT_NOT_HTTP;
+            if (!codis_rdb_export_skip_parse) {
+                if (processInputBuffer(c) == C_ERR) return;
+                trimCommandQueue(c);
+                if (decode_repl_stream && replStreamHasPendingDecode()) full_read = false;
+            }
         }
         repeat = (c->flag.primary &&
                   !c->flag.close_asap &&
@@ -7186,6 +7229,25 @@ int processClientIOReadsDone(client *c) {
         return needs_post_read_update;
     }
 
+    /* Codis: apply the once-only decision an IO worker recorded in the
+     * per-read flags (it saw the RESP parser consume input) before the export
+     * predicate reads the client's recognition state; the parse paths below
+     * clear read_flags. */
+    codisRdbExportApplyPendingDecision(c);
+
+    /* Codis: the IO thread only recorded that this read is shaped like the
+     * RDB export request, in the per-read flags. Consume that flag here, on
+     * the main thread, and run the handling (mutable server config reads,
+     * file open, streaming state) — or wait for the rest of the headers, in
+     * which case the bytes stay unparsed in the query buffer (D9). Non-HTTP
+     * input falls back to the normal parsing below. */
+    if (c->read_flags & READ_FLAGS_CODIS_RDB_EXPORT_CANDIDATE) {
+        c->read_flags &= ~READ_FLAGS_CODIS_RDB_EXPORT_CANDIDATE;
+        if (codisRdbExportTryHandle(c) != CODIS_RDB_EXPORT_NOT_HTTP) {
+            return needs_post_read_update;
+        }
+    }
+
     if (!(c->read_flags & READ_FLAGS_DONT_PARSE)) {
         parseResult res = handleParseResults(c);
         /* On parse error - stop here. */
@@ -7312,6 +7374,18 @@ void ioThreadReadQueryFromClient(client *c) {
 
     /* Handle QB limit */
     if (c->read_flags & READ_FLAGS_QB_LIMIT_REACHED) {
+        goto done;
+    }
+
+    /* Codis: HTTP RDB export recognition (D9), the same predicate the main
+     * thread uses. On this IO thread it only classifies the request shape
+     * while the connection's recognition state is UNDETERMINED — a final
+     * "not the export" decision is recorded in the client, an export-shaped
+     * read is recorded in the per-read flags (read_flags) for the main
+     * thread, and parsing is skipped so partial header bytes accumulate
+     * across reads (qb_pos stays 0) and are never parsed as RESP. The
+     * handling runs on the main thread in processClientIOReadsDone(). */
+    if (codisRdbExportTryHandle(c) != CODIS_RDB_EXPORT_NOT_HTTP) {
         goto done;
     }
 

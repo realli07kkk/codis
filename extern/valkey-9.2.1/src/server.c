@@ -3110,6 +3110,9 @@ void initServer(void) {
     server.rdb_child_exit_pipe = -1;
     server.slot_migration_pipe_read = -1;
     server.slot_migration_child_exit_pipe = -1;
+    /* Codis: HTTP RDB export token-bucket state (src/codis_rdb_export.c). */
+    server.codis_rdb_export_rate_tokens = 0;
+    server.codis_rdb_export_rate_last_ms = 0;
     server.main_thread_id = pthread_self();
     server.current_client = NULL;
     server.errors = raxNew();

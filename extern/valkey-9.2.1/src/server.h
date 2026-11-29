@@ -1566,6 +1566,13 @@ typedef struct client {
     /* Codis: async slot migration client state (src/slots_async.c). */
     long slotsmgrt_flags;                    /* CLIENT_SLOTSMGRT_ASYNC_* flags. */
     list *slotsmgrt_fenceq;                  /* Fence queue the client waits in while blocked. */
+    /* Codis: HTTP RDB export recognition, decided once per connection on its
+     * first request (CODIS_RDB_EXPORT_UNDETERMINED / _NOT_EXPORT / _EXPORT,
+     * src/codis_rdb_export.c). */
+    int codis_rdb_export_probe;
+    /* Codis: HTTP RDB export streaming state (src/codis_rdb_export.c), NULL
+     * when the client is not exporting. */
+    void *codis_rdb_export_state;
     sds sockname;                            /* Cached connection target address. */
     time_t ctime;                            /* Client creation time. */
     list *deferred_reply;                    /* List of reply objects to be sent to the client, typically after
@@ -2484,6 +2491,8 @@ struct valkeyServer {
     int codis_rdb_export_enabled;                          /* Is Codis RDB HTTP export enabled? */
     char *codis_rdb_export_auth;                           /* Auth token for Codis RDB HTTP export */
     size_t codis_rdb_export_rate_limit;                    /* RDB HTTP export body bytes/sec, 0 means unlimited. */
+    long long codis_rdb_export_rate_tokens;                /* Available RDB HTTP export body bytes (process-level token bucket). */
+    mstime_t codis_rdb_export_rate_last_ms;                /* Last RDB HTTP export token refill time. */
     char *codis_migration_auth_user;                       /* AUTH username used by Codis slot migration. */
     char *codis_migration_auth_pass;                       /* AUTH password used by Codis slot migration. */
     slotsmgrtAsyncClient *slotsmgrt_cached_clients;        /* [server.dbnum] Codis async migration state per DB. */
@@ -3178,6 +3187,17 @@ void dictVanillaFree(void *val);
 #define READ_FLAGS_PREFETCHED (1 << 21)
 #define READ_FLAGS_ERROR_INVALID_CRLF (1 << 22)
 #define READ_FLAGS_ERROR_NUL_IN_INLINE_PROTOCOL (1 << 23)
+/* Codis: an IO thread found this read shaped like the Codis RDB HTTP export
+ * request and only recorded the result here; the main thread consumes (and
+ * clears) it in processClientIOReadsDone() and does the handling
+ * (src/codis_rdb_export.c). */
+#define READ_FLAGS_CODIS_RDB_EXPORT_CANDIDATE (1 << 24)
+/* Codis: the first request on this connection is decided to be RESP, not the
+ * Codis RDB HTTP export. An IO thread may only record it here (it must not
+ * write client state); the main thread consumes (and clears) it before the
+ * export predicate runs (codisRdbExportApplyPendingDecision(),
+ * src/codis_rdb_export.c). */
+#define READ_FLAGS_CODIS_RDB_NOT_EXPORT (1 << 25)
 
 /* Write flags for various write errors and states */
 #define WRITE_FLAGS_WRITE_ERROR (1 << 0)
@@ -3987,6 +4007,32 @@ void slotsrestoreAsyncSelectCommand(client *c);
 void slotsrestoreAsyncAckCommand(client *c);
 void slotsmgrtAsyncCleanup(void);
 void slotsmgrtAsyncUnlinkClient(client *c);
+
+/* Codis: HTTP RDB export of the latest completed RDB file (dbfilename) on the
+ * normal client port (src/codis_rdb_export.c). Request/response bytes are
+ * identical to the Redis 8 codis-server patch (D10 magic check aside): the
+ * dashboard fetch (pkg/topom/topom_rdb_analysis_remote_fetch.go) issues
+ * GET /codis/rdb/latest with an X-Codis-RDB-Auth header and expects
+ * 200/403/404 with Connection: close. */
+#define CODIS_RDB_EXPORT_NOT_HTTP 0  /* Input is not the export request. */
+#define CODIS_RDB_EXPORT_WAIT_MORE 1 /* Export-shaped request, headers incomplete. */
+#define CODIS_RDB_EXPORT_HANDLED 2   /* Handled or handed to the main thread. */
+/* Recognition state, decided once per connection on its first request
+ * (client.codis_rdb_export_probe). */
+#define CODIS_RDB_EXPORT_UNDETERMINED 0 /* Nothing inspected yet: not decided. */
+#define CODIS_RDB_EXPORT_NOT_EXPORT 1   /* First request is not the export: final. */
+#define CODIS_RDB_EXPORT_EXPORT 2       /* First request is the export: final. */
+int codisRdbExportTryHandle(client *c);
+/* Codis: the RESP parser consumed input, so the connection is not the export.
+ * Records the decision directly on the main thread, or in the per-read flags
+ * when called from an IO worker (see READ_FLAGS_CODIS_RDB_NOT_EXPORT). */
+void codisRdbExportNoteRespInput(client *c);
+/* Codis: main thread only. Applies a decision an IO worker recorded in the
+ * per-read flags to the client's recognition state. Call before
+ * codisRdbExportTryHandle() on any path that may follow an IO-thread read. */
+void codisRdbExportApplyPendingDecision(client *c);
+void codisRdbExportCleanupClient(client *c);
+void codisRdbExportRateLimitChanged(void);
 
 /* kvstore wrappers */
 int getKVStoreIndexForKey(sds key);

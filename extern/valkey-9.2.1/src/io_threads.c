@@ -693,10 +693,15 @@ const void *testOnlyGetIOJobsSubmittedCounter(void) {
  * to IO threads. This covers the per-DB outbound migration client (whose
  * connection is the migration target socket and whose reads parse the
  * target's ACK replies that drive the async batch state machine) and the
- * user clients fenced in BLOCKED_SLOTSMGRT while a batch is in flight. The
- * Codis RDB HTTP export clients (later batch) extend this same predicate. */
+ * user clients fenced in BLOCKED_SLOTSMGRT while a batch is in flight.
+ * Codis RDB HTTP export clients are covered as well (D9): an IO thread only
+ * classifies the HTTP request shape and records it in the per-read flags
+ * (codis_rdb_export.c); the handling and the whole streaming state run on the
+ * main thread, so an active export state keeps the client here for reads and
+ * writes. */
 static int clientMustStayOnMainThread(client *c) {
-    return c->slotsmgrt_flags != 0;
+    if (c->slotsmgrt_flags != 0) return 1;
+    return c->codis_rdb_export_state != NULL;
 }
 
 int trySendReadToIOThreads(client *c) {

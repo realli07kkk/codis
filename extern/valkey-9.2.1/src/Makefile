@@ -609,6 +609,7 @@ ENGINE_SERVER_OBJ = \
     siphash.o \
     slots.o \
     slots_async.o \
+    codis_rdb_export.o \
     socket.o \
     sort.o \
     sparkline.o \
