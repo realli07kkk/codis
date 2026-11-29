@@ -2433,6 +2433,15 @@ struct valkeyServer {
     unsigned int watching_clients; /* # of clients are watching keys */
     /* Cluster */
     int cluster_enabled;                                   /* Is cluster enabled? */
+    /* Codis: codis-* config surface ported from the Redis 8 codis-server patch.
+     * Names, defaults and flags match Redis 8. codis_enabled and
+     * cluster_enabled are mutually exclusive (checked at config load). */
+    int codis_enabled;                                     /* Is Codis 1024-slot mode enabled? */
+    int codis_rdb_export_enabled;                          /* Is Codis RDB HTTP export enabled? */
+    char *codis_rdb_export_auth;                           /* Auth token for Codis RDB HTTP export */
+    size_t codis_rdb_export_rate_limit;                    /* RDB HTTP export body bytes/sec, 0 means unlimited. */
+    char *codis_migration_auth_user;                       /* AUTH username used by Codis slot migration. */
+    char *codis_migration_auth_pass;                       /* AUTH password used by Codis slot migration. */
     int cluster_port;                                      /* Set the cluster port for a node. */
     mstime_t cluster_node_timeout;                         /* Cluster node timeout. */
     mstime_t cluster_ping_interval;                        /* A debug configuration for setting how often cluster nodes send ping messages. */

@@ -671,6 +671,19 @@ void loadServerConfigFromString(sds config) {
         err = "replicaof directive not allowed in cluster mode";
         goto loaderr;
     }
+    /* Codis: cluster mode and Codis 1024-slot mode are mutually exclusive. */
+    if (server.cluster_enabled && server.codis_enabled) {
+        err = "codis-enabled and cluster-enabled are mutually exclusive";
+        goto loaderr;
+    }
+    /* Codis: the RDB HTTP export endpoint is authenticated by a shared token,
+     * so it must not be enabled without one. */
+    if (server.codis_rdb_export_enabled &&
+        (server.codis_rdb_export_auth == NULL || server.codis_rdb_export_auth[0] == '\0'))
+    {
+        err = "codis-rdb-export-auth must be set when codis-rdb-export-enabled is yes";
+        goto loaderr;
+    }
     if (server.forkless_policy != FORKLESS_POLICY_REQUIRE_FORK && !server.forkless_infrastructure_enabled) {
         err = "'forkless-policy prefer-forkless' can only be selected when the server was started with "
               "'forkless-infrastructure-enabled yes'";
@@ -3489,6 +3502,9 @@ standardConfig static_configs[] = {
     createBoolConfig("forkless-infrastructure-enabled", NULL, IMMUTABLE_CONFIG, server.forkless_infrastructure_enabled, 0, NULL, NULL),
     createBoolConfig("syslog-enabled", NULL, IMMUTABLE_CONFIG, server.syslog_enabled, 0, NULL, NULL),
     createBoolConfig("cluster-enabled", NULL, IMMUTABLE_CONFIG, server.cluster_enabled, 0, NULL, NULL),
+    /* Codis: codis-enabled / codis-rdb-export-enabled are boot-time switches. */
+    createBoolConfig("codis-enabled", NULL, IMMUTABLE_CONFIG, server.codis_enabled, 0, NULL, NULL),
+    createBoolConfig("codis-rdb-export-enabled", NULL, IMMUTABLE_CONFIG, server.codis_rdb_export_enabled, 0, NULL, NULL),
     createBoolConfig("appendonly", NULL, MODIFIABLE_CONFIG | DENY_LOADING_CONFIG, server.aof_enabled, 0, NULL, updateAppendOnly),
     createBoolConfig("cluster-allow-reads-when-down", NULL, MODIFIABLE_CONFIG, server.cluster_allow_reads_when_down, 0, NULL, NULL),
     createBoolConfig("cluster-allow-pubsubshard-when-down", NULL, MODIFIABLE_CONFIG, server.cluster_allow_pubsubshard_when_down, 1, NULL, NULL),
@@ -3524,6 +3540,10 @@ standardConfig static_configs[] = {
     createStringConfig("cluster-announce-human-nodename", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.cluster_announce_human_nodename, NULL, isValidAnnouncedNodename, updateClusterHumanNodename),
     createStringConfig("syslog-ident", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.syslog_ident, SERVER_NAME, NULL, NULL),
     createStringConfig("dbfilename", NULL, MODIFIABLE_CONFIG | PROTECTED_CONFIG, ALLOW_EMPTY_STRING, server.rdb_filename, "dump.rdb", isValidDBfilename, NULL),
+    /* Codis: RDB HTTP export token and slot migration auth credentials. */
+    createStringConfig("codis-rdb-export-auth", NULL, IMMUTABLE_CONFIG | SENSITIVE_CONFIG, EMPTY_STRING_IS_NULL, server.codis_rdb_export_auth, NULL, NULL, NULL),
+    createStringConfig("codis-migration-auth-user", NULL, MODIFIABLE_CONFIG | SENSITIVE_CONFIG, EMPTY_STRING_IS_NULL, server.codis_migration_auth_user, NULL, NULL, NULL),
+    createStringConfig("codis-migration-auth-pass", NULL, MODIFIABLE_CONFIG | SENSITIVE_CONFIG, EMPTY_STRING_IS_NULL, server.codis_migration_auth_pass, NULL, NULL, NULL),
     createStringConfig("appendfilename", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.aof_filename, "appendonly.aof", isValidAOFfilename, NULL),
     createStringConfig("appenddirname", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.aof_dirname, "appendonlydir", isValidAOFdirname, NULL),
     createStringConfig("server-cpulist", "server_cpulist", IMMUTABLE_CONFIG, EMPTY_STRING_IS_NULL, server.server_cpulist, NULL, NULL, NULL),
@@ -3669,6 +3689,8 @@ standardConfig static_configs[] = {
     createULongLongConfig("cluster-link-sendbuf-limit", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.cluster_link_msg_queue_limit_bytes, 0, MEMORY_CONFIG, NULL, NULL),
 
     /* Size_t configs */
+    /* Codis: rate-limit apply wired in batch 5 (codis_rdb_export.c) */
+    createSizeTConfig("codis-rdb-export-rate-limit", NULL, MODIFIABLE_CONFIG, 0, LONG_MAX, server.codis_rdb_export_rate_limit, 0, MEMORY_CONFIG, NULL, NULL),
     createSizeTConfig("hash-max-listpack-entries", "hash-max-ziplist-entries", MODIFIABLE_CONFIG, 0, LONG_MAX, server.hash_max_listpack_entries, 512, INTEGER_CONFIG, NULL, NULL),
     createSizeTConfig("set-max-intset-entries", NULL, MODIFIABLE_CONFIG, 0, LONG_MAX, server.set_max_intset_entries, 512, INTEGER_CONFIG, NULL, NULL),
     createSizeTConfig("set-max-listpack-entries", NULL, MODIFIABLE_CONFIG, 0, LONG_MAX, server.set_max_listpack_entries, 128, INTEGER_CONFIG, NULL, NULL),
