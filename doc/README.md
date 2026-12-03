@@ -36,6 +36,7 @@ Codis 是基于代理的高性能 Redis 集群方案。本目录是项目的全�
 - [proxy_hot_key_cache_zh.md](proxy_hot_key_cache_zh.md)：热 key 缓存
 - [proxy_qps_rate_limit_zh.md](proxy_qps_rate_limit_zh.md)：QPS 限流
 - [proxy_session_auth_bruteforce_zh.md](proxy_session_auth_bruteforce_zh.md)：AUTH 防暴力破解
+- [proxy_mirror_design_zh.md](proxy_mirror_design_zh.md)：命令镜像（Mirror）技术设计方案（设计稿，尚未实施；含 Envoy 对照、触发时机与 ACL 边界、有界队列与防死锁传输层、分期与验证方案）
 
 ## 管理与运维
 
