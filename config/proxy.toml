@@ -124,6 +124,33 @@ hot_key_cache_broadcast_enabled = false
 hot_key_cache_broadcast_timeout = "100ms"
 hot_key_cache_broadcast_queue_size = 1024
 
+# Mirror (shadow) client commands to a secondary Redis-compatible endpoint, fire-and-forget,
+# in the spirit of Envoy's Redis request_mirror_policy. Disabled by default.
+# This is command-level dual write, NOT replication: replies are discarded, failures only
+# increment stats and never affect the client reply; each client command is mirrored once
+# (original argv) over one pipelined connection per database.
+mirror_enabled = false
+# host:port of the mirror target: standalone Valkey/Redis, or another Codis proxy.
+mirror_addr = ""
+# Optional credentials for AUTH on the mirror connection (password-only AUTH if username is empty).
+mirror_username = ""
+mirror_password = ""
+# "write": mirror only commands that may write (OpFlag Write|MayWrite); "all": every routed command.
+mirror_mode = "write"
+# "success": mirror after primary returns a non-error reply (zero client latency, ACL-safe);
+# "dispatch": mirror immediately when forwarded to primary (Envoy parity, strict arrival order).
+mirror_trigger = "success"
+# Bounded queue capacity per database and process-wide byte budget across all DB queues.
+# Overflow is dropped without blocking clients and counted in stats.
+mirror_queue_size = 1024
+mirror_queue_max_bytes = "64mb"
+# Max in-flight pipelined commands per mirror DB connection.
+mirror_max_pipeline = 4096
+# Dedicated mirror connection dial/IO timeouts and idle PING keepalive (0 disables idle PING).
+mirror_dial_timeout = "2s"
+mirror_io_timeout = "5s"
+mirror_ping_period = "5s"
+
 # Set metrics server (such as http://localhost:28000), proxy will report json formatted metrics to specified server in a predefined period.
 metrics_report_server = ""
 metrics_report_period = "1s"

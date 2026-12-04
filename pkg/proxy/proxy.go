@@ -184,6 +184,10 @@ func (s *Proxy) setup(config *Config) error {
 		s.model.ProxyAddr = x
 	}
 
+	if err := s.validateMirrorTarget(config); err != nil {
+		return err
+	}
+
 	proto = "tcp"
 	if l, err := net.Listen(proto, config.AdminAddr); err != nil {
 		return errors.Trace(err)
@@ -222,6 +226,25 @@ func (s *Proxy) setup(config *Config) error {
 	}
 	s.router.clusterNodes = newClusterNodesProvider(config, s.model, lister)
 
+	return nil
+}
+
+// validateMirrorTarget refuses a mirror target that is this proxy itself: the
+// proxy would mirror its own traffic back into itself and amplify every write
+// until the queues saturate. It also warns once about the ACL implication of
+// mirror_trigger = "dispatch".
+func (s *Proxy) validateMirrorTarget(config *Config) error {
+	if !config.MirrorEnabled {
+		return nil
+	}
+	for _, self := range []string{config.ProxyAddr, config.HostProxy, s.model.ProxyAddr} {
+		if self != "" && self == config.MirrorAddr {
+			return errors.Errorf("invalid mirror_addr %q: it points at this proxy, mirroring to itself would amplify traffic", config.MirrorAddr)
+		}
+	}
+	if config.CodisACLEnabled && config.MirrorTrigger == MirrorTriggerDispatch {
+		log.Warnf("[%p] mirror_trigger=dispatch with codis_acl_enabled: commands the primary rejects with NOPERM may still be mirrored; prefer mirror_trigger=success", s)
+	}
 	return nil
 }
 
@@ -445,6 +468,9 @@ func (s *Proxy) ResetStats() {
 	ResetStats()
 	if s.router != nil {
 		s.router.qpsLimiter.ResetStats()
+		if s.router.mirror != nil {
+			s.router.mirror.ResetStats()
+		}
 	}
 }
 
@@ -853,6 +879,7 @@ type Stats struct {
 	HotKeyCache           *HotKeyCacheStats    `json:"hot_key_cache,omitempty"`
 	SessionAuthBruteforce *AuthBruteforceStats `json:"session_auth_bruteforce,omitempty"`
 	QPSLimit              *QPSLimitStats       `json:"qps_limit,omitempty"`
+	Mirror                *MirrorStats         `json:"mirror,omitempty"`
 
 	Runtime *RuntimeStats `json:"runtime,omitempty"`
 }
@@ -959,6 +986,11 @@ func (s *Proxy) Stats(flags StatsFlags) *Stats {
 	}
 	if qpsLimit := s.router.qpsLimiter.Stats(); qpsLimit.Visible() {
 		stats.QPSLimit = &qpsLimit
+	}
+	if s.router.mirror != nil {
+		if mirror := s.router.mirror.Stats(flags.HasBit(StatsCmds)); mirror.Visible() {
+			stats.Mirror = mirror
+		}
 	}
 
 	if flags.HasBit(StatsRuntime) {

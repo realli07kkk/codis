@@ -31,6 +31,18 @@ type Request struct {
 	ACLIdentity         *SessionACLIdentity
 	SkipRedisErrorStats bool
 
+	// mirrorRouted is set by the router once the request was really handed to
+	// a backend connection. It is written and read only by the session
+	// goroutine that owns the request, so it is safe to read right after
+	// routing, unlike r.Resp which the backend reader may write concurrently.
+	mirrorRouted bool
+
+	// mirrorEligible marks a request that was forwarded to a backend and is
+	// therefore a mirror candidate once its reply was written back to the
+	// client (mirror_trigger = "success"). It is only ever touched by the
+	// session goroutines that own this request.
+	mirrorEligible bool
+
 	*redis.Resp
 	Err error
 

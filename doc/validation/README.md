@@ -35,6 +35,7 @@
 | --- | --- | --- | --- | --- | --- |
 | Redis 8 现代化（Go 现代化改造） | `../go_modernization_zh.md` 所述改造，提交 `1b0bd208`…`2a173931`（2026-11-17 ~ 11-22） | **未验证** | macOS 本机回归全过（该文 §5）。ENV-01 的构建、单测、e2e 冒烟覆盖到 `c99592b1`，含 11-17 批次，但未针对性验证 | `aadcf284`…`2a173931`（slog、flag、ServeMux、proxy 运行时、etcd 移除）未上过真机；Linux 发布验证；新 CLI/HTTP 入口在真机的启动与契约；coordinator 三选一；真实流量下的 proxy 生命周期与 RESP decoder 改动 | 待开：`go_modernization_zh.md` |
 | 数据迁移控制台 | `2298133d`…`c739fb38`（2026-11-23）：`pkg/shake`、`pkg/migration`、topom 任务管理与 HTTP API、FE 数据迁移页 | **未验证** | macOS 真实 redis-server 8.x 本地 e2e（`../data_migration_zh.md` §端到端验证） | 真机上 standalone / cluster / codis 三种源目标 × sync / scan / rdb；dashboard 拉起 `codis-shake` 子进程、状态端口轮询、孤儿保护、停止语义；FE 数据迁移页 | 待开：`data_migration_zh.md` |
+| Proxy 命令镜像（Mirror）一期 | `pkg/proxy/mirror.go` 与接线（`router.go`/`session.go`/`request.go`/`proxy.go`/`metrics.go`）、`mirror_*` 静态配置与统计（2026-12-04 起，未提交工作树） | **未验证** | macOS 本机 `go test -race ./pkg/proxy` 全过（`mirror_test.go` 传输层 + `mirror_session_test.go` 接线层） | `../proxy_mirror_design_zh.md` §7.2 的四个真机场景全部未跑：正确性与零丢失基线（`DBSIZE` 比对、`dropped == 0 && lost == 0`）、主路径 P50/P99 延迟影响、故障注入（`SIGKILL`/`SIGSTOP` 镜像端）与恢复、`codis_acl_enabled` 下的 `NOPERM` 联动；`scripts/validation/mirror/run_mirror.py` 尚未提供 | 待开：`proxy_mirror_zh.md` |
 
 ### ENV-01 历史结果（`c99592b1`）
 

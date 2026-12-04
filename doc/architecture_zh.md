@@ -122,6 +122,7 @@ flowchart LR
 - `HotKeyCache` 以 `database + raw Redis key bytes` 为条目 key，保存 copied bulk bytes、slot id、expire time、LRU 元素与统计；读 miss 回填前校验 slot version 与 cache 全局失效 version，防止旧响应被重新写回。broadcast reporter 只保存 source proxy token、dashboard admin addr、xauth、HTTP timeout 与有界事件队列，队列内只有 DB+raw key bytes。
 - `QPSLimiter` 保存 applied revision、limit、tokens、last_refill、accepted、rejected，调低 limit 时 clamp 当前 burst；brute-force guard 以规范化客户端 IP 为 key 保存 `failures`、`lastFailureAt`、`lockedUntil` 和聚合统计，状态表有固定 tracked IP 上限。
 - 后端连接：service connection 按配置发送 `AUTH [username] password` 与按 DB `SELECT`，user-bound connection 使用 session ACL identity；stale keepalive 只在 `INFO` 的 `loading` 不为 1、`master_link_status` 不为 `down` 时恢复。
+- `mirrorSink`（默认关闭，`mirror_enabled`）为每个 DB 持有一条独立的流水线镜像连接（`AUTH` + `SELECT`，RESP2），每 DB 一个有界队列加进程级全局字节预算；`Submit` 全程非阻塞，pump/reader 双向取消，`Proxy.Close()` 有界退出。镜像只挂在"真正转发到后端"的路径上（`Request.mirrorRouted`），`mirror_trigger = "success"` 时再等主响应非 error 且写回客户端后才投递。
 
 ### 状态归属与收敛
 
@@ -158,6 +159,7 @@ flowchart LR
 | `pkg/proxy/client_list.go`、`pkg/proxy/stats.go` | `clientSessionRegistry`、`handleRequestClientList`、`formatClientList`；`opStats`、`OpStats`、`OpTotal`、`OpRedisErrors`、`OpQPS` |
 | `pkg/proxy/cluster_nodes.go`、`stream_commands.go`、`mapper.go` | `clusterNodesProvider`、`loadOnlineNodes`（读 `/codis3/{product}/online-proxies`）、`normalizeClusterNodes`；`streamCommandSpecs`、`registerStreamCommandOps`、`resolveStreamRoute`、`Router.handleRequestStream`；`OpFlag`、`OpInfo` 与命令 allow-list |
 | `pkg/proxy/qps_limiter.go`、`hot_key_cache.go`、`hot_key_cache_broadcast.go`、`auth_bruteforce.go`、`online.go`、`etcdonline`、`metrics.go`、`redis/redistest` | `QPSLimiter`、`QPSLimitConfig`、`QPSLimitStats`；`HotKeyCache`、`hotKeyCacheInvalidationPlan`；`hotKeyCacheBroadcastReporter`、`HotKeyCacheBroadcastRequest`；`AuthBruteforceGuard`、`AuthBruteforceStats`；`OnlineRegistry`/`OnlineLister` 接口与 `SetModel` 接线；`etcdonline.New`、`Options`（固定 30s TTL、版本为 0 的条件写、KeepAlive channel 关闭后重确认所有权、按前缀一致读）；`startMetricsReporter`、`startMetricsJson`/`Influxdb`/`Statsd`；fake Redis server helper |
+| `pkg/proxy/mirror.go` | `mirrorSink`（`newMirrorSink` 不建连，`Start`/`Close`/`Submit`/`Stats`/`ResetStats`）、每 DB 一条 `mirrorConn`（`pump` + `reader` 双协程、双向取消）、`isMirrorDenied`、`mirrorEstimateSize`、`MirrorStats`/`MirrorConnStats`/`MirrorOpStats`；`Router.mirrorForwarded`（转发成功路径）与 `Router.mirrorResponded`（写回客户端后）两个挂钩点 |
 
 ### pkg/topom
 

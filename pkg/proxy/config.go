@@ -6,6 +6,8 @@ package proxy
 import (
 	"bytes"
 	"math"
+	"net"
+	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -158,6 +160,33 @@ hot_key_cache_broadcast_enabled = false
 hot_key_cache_broadcast_timeout = "100ms"
 hot_key_cache_broadcast_queue_size = 1024
 
+# Mirror (shadow) client commands to a secondary Redis-compatible endpoint, fire-and-forget,
+# in the spirit of Envoy's Redis request_mirror_policy. Disabled by default.
+# This is command-level dual write, NOT replication: replies are discarded, failures only
+# increment stats and never affect the client reply; each client command is mirrored once
+# (original argv) over one pipelined connection per database.
+mirror_enabled = false
+# host:port of the mirror target: standalone Valkey/Redis, or another Codis proxy.
+mirror_addr = ""
+# Optional credentials for AUTH on the mirror connection (password-only AUTH if username is empty).
+mirror_username = ""
+mirror_password = ""
+# "write": mirror only commands that may write (OpFlag Write|MayWrite); "all": every routed command.
+mirror_mode = "write"
+# "success": mirror after primary returns a non-error reply (zero client latency, ACL-safe);
+# "dispatch": mirror immediately when forwarded to primary (Envoy parity, strict arrival order).
+mirror_trigger = "success"
+# Bounded queue capacity per database and process-wide byte budget across all DB queues.
+# Overflow is dropped without blocking clients and counted in stats.
+mirror_queue_size = 1024
+mirror_queue_max_bytes = "64mb"
+# Max in-flight pipelined commands per mirror DB connection.
+mirror_max_pipeline = 4096
+# Dedicated mirror connection dial/IO timeouts and idle PING keepalive (0 disables idle PING).
+mirror_dial_timeout = "2s"
+mirror_io_timeout = "5s"
+mirror_ping_period = "5s"
+
 # Set metrics server (such as http://localhost:28000), proxy will report json formatted metrics to specified server in a predefined period.
 metrics_report_server = ""
 metrics_report_period = "1s"
@@ -234,6 +263,19 @@ type Config struct {
 	HotKeyCacheBroadcastTimeout   timesize.Duration `toml:"hot_key_cache_broadcast_timeout" json:"hot_key_cache_broadcast_timeout"`
 	HotKeyCacheBroadcastQueueSize int               `toml:"hot_key_cache_broadcast_queue_size" json:"hot_key_cache_broadcast_queue_size"`
 
+	MirrorEnabled       bool              `toml:"mirror_enabled" json:"mirror_enabled"`
+	MirrorAddr          string            `toml:"mirror_addr" json:"mirror_addr"`
+	MirrorUsername      string            `toml:"mirror_username" json:"mirror_username"`
+	MirrorPassword      string            `toml:"mirror_password" json:"-"`
+	MirrorMode          string            `toml:"mirror_mode" json:"mirror_mode"`
+	MirrorTrigger       string            `toml:"mirror_trigger" json:"mirror_trigger"`
+	MirrorQueueSize     int               `toml:"mirror_queue_size" json:"mirror_queue_size"`
+	MirrorQueueMaxBytes bytesize.Int64    `toml:"mirror_queue_max_bytes" json:"mirror_queue_max_bytes"`
+	MirrorMaxPipeline   int               `toml:"mirror_max_pipeline" json:"mirror_max_pipeline"`
+	MirrorDialTimeout   timesize.Duration `toml:"mirror_dial_timeout" json:"mirror_dial_timeout"`
+	MirrorIOTimeout     timesize.Duration `toml:"mirror_io_timeout" json:"mirror_io_timeout"`
+	MirrorPingPeriod    timesize.Duration `toml:"mirror_ping_period" json:"mirror_ping_period"`
+
 	MetricsReportServer           string            `toml:"metrics_report_server" json:"metrics_report_server"`
 	MetricsReportPeriod           timesize.Duration `toml:"metrics_report_period" json:"metrics_report_period"`
 	MetricsReportInfluxdbServer   string            `toml:"metrics_report_influxdb_server" json:"metrics_report_influxdb_server"`
@@ -275,6 +317,28 @@ func (c *Config) LoadFromFile(path string) error {
 	return c.Validate()
 }
 
+// Mirror modes and trigger timings. See doc/proxy_mirror_design_zh.md.
+const (
+	// MirrorModeWrite mirrors only commands that may write (OpFlag
+	// FlagWrite|FlagMayWrite).
+	MirrorModeWrite = "write"
+	// MirrorModeAll mirrors every command that was routed to a backend.
+	MirrorModeAll = "all"
+
+	// MirrorTriggerSuccess mirrors after the primary returned a non-error
+	// reply and it was written back to the client.
+	MirrorTriggerSuccess = "success"
+	// MirrorTriggerDispatch mirrors as soon as the command was forwarded to
+	// the primary, without waiting for its reply.
+	MirrorTriggerDispatch = "dispatch"
+)
+
+// mirror limits shared by validation and the mirror sink.
+const (
+	MaxMirrorQueueSize   = 65536
+	MaxMirrorMaxPipeline = 65536
+)
+
 const redactedSecret = "<redacted>"
 
 func redactSecret(s string) string {
@@ -295,6 +359,7 @@ func (c *Config) Redacted() *Config {
 	x.SessionAuth = redactSecret(x.SessionAuth)
 	x.BackendAuthPassword = redactSecret(x.BackendAuthPassword)
 	x.MetricsReportInfluxdbPassword = redactSecret(x.MetricsReportInfluxdbPassword)
+	x.MirrorPassword = redactSecret(x.MirrorPassword)
 	return &x
 }
 
@@ -467,6 +532,10 @@ func (c *Config) Validate() error {
 		return errors.New("invalid hot_key_cache_broadcast_queue_size")
 	}
 
+	if err := c.validateMirror(); err != nil {
+		return err
+	}
+
 	if c.MetricsReportPeriod < 0 {
 		return errors.New("invalid metrics_report_period")
 	}
@@ -475,6 +544,59 @@ func (c *Config) Validate() error {
 	}
 	if c.MetricsReportStatsdPeriod < 0 {
 		return errors.New("invalid metrics_report_statsd_period")
+	}
+	return nil
+}
+
+// validateMirror checks the mirror_* options. The enums and ranges are
+// validated even when the mirror is disabled, so a broken option cannot lie
+// dormant in a config file until the mirror is switched on; only the
+// requirement of a target address depends on mirror_enabled.
+func (c *Config) validateMirror() error {
+	if c.MirrorAddr == "" {
+		if c.MirrorEnabled {
+			return errors.New("invalid mirror_addr, it is required when mirror_enabled is true")
+		}
+	} else {
+		host, port, err := net.SplitHostPort(c.MirrorAddr)
+		if err != nil || host == "" {
+			return errors.New("invalid mirror_addr")
+		}
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+			return errors.New("invalid mirror_addr")
+		}
+	}
+	switch c.MirrorMode {
+	case MirrorModeWrite, MirrorModeAll:
+	default:
+		return errors.New("invalid mirror_mode")
+	}
+	switch c.MirrorTrigger {
+	case MirrorTriggerSuccess, MirrorTriggerDispatch:
+	default:
+		return errors.New("invalid mirror_trigger")
+	}
+	if c.MirrorUsername != "" && c.MirrorPassword == "" {
+		return errors.New("invalid mirror_password")
+	}
+	if n := c.MirrorQueueSize; n < 1 || n > MaxMirrorQueueSize {
+		return errors.New("invalid mirror_queue_size")
+	}
+	const MaxInt = bytesize.Int64(math.MaxInt)
+	if d := c.MirrorQueueMaxBytes; d <= 0 || d > MaxInt {
+		return errors.New("invalid mirror_queue_max_bytes")
+	}
+	if n := c.MirrorMaxPipeline; n < 1 || n > MaxMirrorMaxPipeline {
+		return errors.New("invalid mirror_max_pipeline")
+	}
+	if c.MirrorDialTimeout <= 0 {
+		return errors.New("invalid mirror_dial_timeout")
+	}
+	if c.MirrorIOTimeout <= 0 {
+		return errors.New("invalid mirror_io_timeout")
+	}
+	if c.MirrorPingPeriod < 0 {
+		return errors.New("invalid mirror_ping_period")
 	}
 	return nil
 }

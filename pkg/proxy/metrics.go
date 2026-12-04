@@ -54,6 +54,29 @@ func (p *Proxy) startMetricsReporter(scope string, d time.Duration, do func(cont
 	}
 }
 
+// mirrorMetricFields returns the mirror_* gauge fields for the metrics
+// reporters, or nil when the mirror never ran, so a proxy without a mirror
+// keeps its existing metric set.
+func mirrorMetricFields(stats *Stats) map[string]any {
+	m := stats.Mirror
+	if m == nil {
+		return nil
+	}
+	return map[string]any{
+		"mirror_commands":       m.Commands,
+		"mirror_written":        m.Written,
+		"mirror_replies":        m.Replies,
+		"mirror_redis_errors":   m.RedisErrors,
+		"mirror_dropped":        m.Dropped,
+		"mirror_lost":           m.Lost,
+		"mirror_connect_errors": m.ConnectErrors,
+		"mirror_reconnects":     m.Reconnects,
+		"mirror_queued":         m.Queued,
+		"mirror_queued_bytes":   m.QueuedBytes,
+		"mirror_inflight":       m.Inflight,
+	}
+}
+
 func (p *Proxy) startMetricsJson() {
 	server := p.config.MetricsReportServer
 	period := p.config.MetricsReportPeriod.Duration()
@@ -122,6 +145,9 @@ func (p *Proxy) startMetricsInfluxdb() {
 			"runtime_num_cgo_call":     stats.Runtime.NumCgoCall,
 			"runtime_num_mem_offheap":  stats.Runtime.MemOffheap,
 		}
+		for key, value := range mirrorMetricFields(stats) {
+			fields[key] = value
+		}
 		p, err := influxdbClient.NewPoint("codis_usage", tags, fields, time.Now())
 		if err != nil {
 			return errors.Trace(err)
@@ -177,6 +203,9 @@ func (p *Proxy) startMetricsStatsd() {
 			"runtime_num_goroutines":   stats.Runtime.NumGoroutines,
 			"runtime_num_cgo_call":     stats.Runtime.NumCgoCall,
 			"runtime_num_mem_offheap":  stats.Runtime.MemOffheap,
+		}
+		for key, value := range mirrorMetricFields(stats) {
+			fields[key] = value
 		}
 		for key, value := range fields {
 			c.Gauge(strings.Join(append(segs, key), "."), value)

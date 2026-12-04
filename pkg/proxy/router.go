@@ -34,6 +34,7 @@ type Router struct {
 	hotKeyCacheBroadcast *hotKeyCacheBroadcastReporter
 	clusterNodes         *clusterNodesProvider
 	qpsLimiter           *QPSLimiter
+	mirror               *mirrorSink
 	acl                  struct {
 		mu       sync.RWMutex
 		snapshot *ACLSnapshot
@@ -54,6 +55,9 @@ func NewRouter(config *Config) *Router {
 	s.hotKeyCacheBroadcast = newHotKeyCacheBroadcastReporter(config, s.hotKeyCache)
 	s.clusterNodes = newClusterNodesProvider(config, nil, nil)
 	s.qpsLimiter = newQPSLimiter(config.ProxyQPSLimit)
+	// The mirror sink is constructed without dialing; Router.Start brings the
+	// db-0 connection up so unit tests and unmanaged proxies never connect.
+	s.mirror = newMirrorSink(config)
 	for i := range s.slots {
 		s.slots[i].router = s
 		s.slots[i].id = i
@@ -72,6 +76,9 @@ func (s *Router) Start() {
 	if s.clusterNodes != nil {
 		s.clusterNodes.Start()
 	}
+	if s.mirror != nil {
+		s.mirror.Start()
+	}
 }
 
 func (s *Router) Close() {
@@ -86,6 +93,11 @@ func (s *Router) Close() {
 	}
 	if s.hotKeyCacheBroadcast != nil {
 		s.hotKeyCacheBroadcast.Close()
+	}
+	if s.mirror != nil {
+		// Bounded: the sink closes its sockets and waits for its own
+		// pump/reader goroutines only, and never calls back into the router.
+		s.mirror.Close()
 	}
 
 	for i := range s.slots {
@@ -288,7 +300,11 @@ func (s *Router) dispatch(r *Request) error {
 func (s *Router) dispatchByHashKey(r *Request, hkey []byte) error {
 	var id = Hash(hkey) % MaxSlotNum
 	slot := &s.slots[id]
-	return slot.forward(r, hkey)
+	err := slot.forward(r, hkey)
+	if err == nil {
+		r.mirrorRouted = true
+	}
+	return err
 }
 
 func (s *Router) dispatchSlot(r *Request, id int) error {
@@ -296,7 +312,11 @@ func (s *Router) dispatchSlot(r *Request, id int) error {
 		return ErrInvalidSlotId
 	}
 	slot := &s.slots[id]
-	return slot.forward(r, nil)
+	err := slot.forward(r, nil)
+	if err == nil {
+		r.mirrorRouted = true
+	}
+	return err
 }
 
 func (s *Router) dispatchAddr(r *Request, addr string) bool {
@@ -306,10 +326,12 @@ func (s *Router) dispatchAddr(r *Request, addr string) bool {
 		if r.ACLIdentity != nil {
 			if bc := s.userBackendConn(addr, r.Database, r.Seed16(), false, r.ACLIdentity, true); bc != nil {
 				bc.PushBack(r)
+				r.mirrorRouted = true
 				return true
 			}
 		} else if bc := pool.BackendConn(r.Database, r.Seed16(), false); bc != nil {
 			bc.PushBack(r)
+			r.mirrorRouted = true
 			return true
 		}
 	}
@@ -317,10 +339,12 @@ func (s *Router) dispatchAddr(r *Request, addr string) bool {
 		if r.ACLIdentity != nil {
 			if bc := s.userBackendConn(addr, r.Database, r.Seed16(), true, r.ACLIdentity, true); bc != nil {
 				bc.PushBack(r)
+				r.mirrorRouted = true
 				return true
 			}
 		} else if bc := pool.BackendConn(r.Database, r.Seed16(), false); bc != nil {
 			bc.PushBack(r)
+			r.mirrorRouted = true
 			return true
 		}
 	}
@@ -350,16 +374,25 @@ func (s *Router) fillSlot(m *models.Slot, switched bool, method forwardMethod) {
 	if addr := m.BackendAddr; len(addr) != 0 {
 		slot.backend.bc = s.pool.primary.Retain(addr)
 		slot.backend.id = m.BackendAddrGroupId
+		if s.mirror != nil {
+			s.mirror.noteBackendAddr(addr)
+		}
 	}
 	if from := m.MigrateFrom; len(from) != 0 {
 		slot.migrate.bc = s.pool.primary.Retain(from)
 		slot.migrate.id = m.MigrateFromGroupId
+		if s.mirror != nil {
+			s.mirror.noteBackendAddr(from)
+		}
 	}
 	if !s.config.BackendPrimaryOnly {
 		for i := range m.ReplicaGroups {
 			var group []*sharedBackendConn
 			for _, addr := range m.ReplicaGroups[i] {
 				group = append(group, s.pool.replica.Retain(addr))
+				if s.mirror != nil {
+					s.mirror.noteBackendAddr(addr)
+				}
 			}
 			if len(group) == 0 {
 				continue

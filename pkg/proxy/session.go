@@ -168,7 +168,7 @@ func (s *Session) Start(d *Router) {
 		go func() {
 			defer clientSessions.unregister(s)
 			defer utils.Recover("session writer")
-			s.loopWriter(tasks)
+			s.loopWriter(tasks, d)
 		}()
 
 		go func() {
@@ -225,7 +225,7 @@ func (s *Session) loopReader(tasks *RequestChan, d *Router) (err error) {
 	return nil
 }
 
-func (s *Session) loopWriter(tasks *RequestChan) (err error) {
+func (s *Session) loopWriter(tasks *RequestChan, d *Router) (err error) {
 	defer func() {
 		s.CloseWithError(err)
 		tasks.PopFrontAllVoid(func(r *Request) {
@@ -260,6 +260,11 @@ func (s *Session) loopWriter(tasks *RequestChan) (err error) {
 			return s.incrOpFails(r, err)
 		} else {
 			s.incrOpStats(r, resp.Type)
+		}
+		// Mirror after the reply reached the client: the client never waits
+		// for the mirror, and only a non-error reply is submitted.
+		if d != nil {
+			d.mirrorResponded(r, resp)
 		}
 		if fflush {
 			s.flushOpStats(false)
@@ -332,7 +337,22 @@ func (s *Session) handleRequest(r *Request, d *Router) error {
 		return s.handleRequestACL(r, d)
 	}
 
-	switch opstr {
+	err = s.handleRequestRoute(r, d)
+	if err == nil && r.mirrorRouted {
+		// The command passed every local check and was really handed to a
+		// backend. Locally answered commands (SELECT, SLOTSMAPPING, hot key
+		// cache hits, arity errors, ...) never set mirrorRouted and therefore
+		// never reach the mirror.
+		d.mirrorForwarded(r)
+	}
+	return err
+}
+
+// handleRequestRoute routes one already authorized command. It is the switch
+// that used to live in handleRequest; handleRequest wraps it to hook the
+// mirror on the forwarded path only.
+func (s *Session) handleRequestRoute(r *Request, d *Router) error {
+	switch opstr := r.OpStr; opstr {
 	case "SELECT":
 		// DB-bound session: SELECT must return OK but never change the
 		// routing db. ForcedDB is only set on ACL identities, so legacy
@@ -472,6 +492,9 @@ func (s *Session) handleRequestMGet(r *Request, d *Router) error {
 			return err
 		}
 	}
+	// The parent itself never reaches a backend connection, so mark it as
+	// routed for the mirror: the original multi-key argv is mirrored once.
+	r.mirrorRouted = true
 	r.Coalesce = func() error {
 		var array = make([]*redis.Resp, len(sub))
 		for i := range sub {
@@ -513,6 +536,8 @@ func (s *Session) handleRequestMSet(r *Request, d *Router) error {
 			return err
 		}
 	}
+	// See handleRequestMGet: mirror the original argv once.
+	r.mirrorRouted = true
 	r.Coalesce = func() error {
 		for i := range sub {
 			if err := sub[i].Err; err != nil {
@@ -551,6 +576,8 @@ func (s *Session) handleRequestDel(r *Request, d *Router) error {
 			return err
 		}
 	}
+	// See handleRequestMGet: mirror the original argv once.
+	r.mirrorRouted = true
 	r.Coalesce = func() error {
 		var n int
 		for i := range sub {
@@ -591,6 +618,8 @@ func (s *Session) handleRequestExists(r *Request, d *Router) error {
 			return err
 		}
 	}
+	// See handleRequestMGet: mirror the original argv once.
+	r.mirrorRouted = true
 	r.Coalesce = func() error {
 		var n int
 		for i := range sub {

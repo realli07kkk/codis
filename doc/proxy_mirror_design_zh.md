@@ -1,6 +1,15 @@
 # Codis Proxy 命令镜像（Mirror）技术设计方案
 
-> **文档状态**：设计方案已拍板定稿（**尚未实施**）。本文基于当前仓库 `pkg/proxy`、`pkg/topom`、`pkg/utils/bufio2` 源码审计，并对照 Envoy Redis Proxy `request_mirror_policy` 实现，对初版提案进行评审与优化后形成。**总体策略**：第一版保持克制、不堆复杂度，核心目标是稳定、无损主路径地将流量转发至**另一台 Codis Proxy** 或 **普通单机 Redis / Valkey**；动态控制、采样、多目标、TLS 等留在后续分期。文中所有代码锚点均对应当前主线仓库。实施落地后，再同步更新 [architecture_zh.md](architecture_zh.md)、[capability_boundaries_zh.md](capability_boundaries_zh.md) 与 [validation/README.md](validation/README.md)。
+> **文档状态**：设计方案已拍板定稿。**一期（`proxy.toml` 静态配置）已实施**：`pkg/proxy/mirror.go` + 接线（`router.go`/`session.go`/`request.go`/`proxy.go`/`metrics.go`）+ `mirror_test.go` / `mirror_session_test.go`，`go test -race ./pkg/proxy` 通过；二期（控制面动态下发）与三期未实施，**Linux 真机验证未执行**。运维使用手册见 [proxy_mirror_zh.md](proxy_mirror_zh.md)。本文基于当前仓库 `pkg/proxy`、`pkg/topom`、`pkg/utils/bufio2` 源码审计，并对照 Envoy Redis Proxy `request_mirror_policy` 实现，对初版提案进行评审与优化后形成。**总体策略**：第一版保持克制、不堆复杂度，核心目标是稳定、无损主路径地将流量转发至**另一台 Codis Proxy** 或 **普通单机 Redis / Valkey**；动态控制、采样、多目标、TLS 等留在后续分期。文中所有代码锚点均对应当前主线仓库；实施落地后已同步更新 [architecture_zh.md](architecture_zh.md)、[capability_boundaries_zh.md](capability_boundaries_zh.md) 与 [validation/README.md](validation/README.md)。
+>
+> **实施与设计稿的已知偏差**（一期）：
+> 1. D5 的"定长数组 `[N]atomic.Pointer[mirrorConn]`"实现为构造时一次性分配的定长 slice（`BackendNumberDatabases` 是配置值，数组长度在编译期未知），语义与无锁 O(1) 寻址不变。
+> 2. D5 的"round 退出时 `close(inflight)`"实现为"先 signal 再 drain"：pump 仍可能向 token channel 发送时直接 `close` 会 panic，drain 后的 `lost` 计数口径与设计稿等价。
+> 3. D1 的"转发成功后标记 `r.mirrorEligible`"实现为 router 在 `dispatch*` 成功路径上写 `Request.mirrorRouted`（session goroutine 独占），`handleRequest` 据此挂钩；不读取 `r.Resp`（后端 reader 会并发写它，`-race` 下是真实竞态）。
+> 4. D5 的握手明确拆成两条独立命令：`AUTH [user] pass` 与 `SELECT <db>` 各发一次（合并成一条 multi-bulk 是畸形 AUTH，真实服务端会返回 `wrong number of arguments`）。
+> 5. D5 的 `FlushEncoder` 语义按 `MaxBuffered = mirror_max_pipeline/2` + `MaxInterval = 1ms`（`mirrorFlushInterval`）实现；写 deadline 只在真正落 socket 时设置（flush 与会触发内部 flush 的大写入），不再逐命令 `SetWriteDeadline`；不再使用 `redis.Conn`（其 8 KiB 编码缓冲在镜像路径完全闲置），改为 `net.Dialer.DialContext(m.ctx, ...)` + 独立 `bufio2.Writer` / `redis.Decoder`，`Close()` 可即时中断拨号。
+> 6. D4 的小载荷预编码不经过 `redis.NewEncoder`（它会为每条命令分配并丢弃一个 8 KiB 缓冲），改为直接向预扩容 `[]byte` 追加 RESP。
+> 7. D6 的"连续失败 ≥ 3 次排空陈旧队列"把"整轮连接一次应答都没有"也计入失败（close-on-accept、黑洞）：写入已关闭的 socket 在本地仍会成功，只有"收到过应答"才算进展，否则 pump 会以 50ms 下限热循环且永不排空。该类失败不计入 `connect_errors`，`last_error` 保留底层真实错误。
 
 ---
 

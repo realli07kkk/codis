@@ -439,6 +439,12 @@ func (s *Session) handleRequestMGetWithHotKeyCache(r *Request, d *Router) error 
 			return err
 		}
 	}
+	// Only a request that really reached a backend is a mirror candidate: an
+	// MGET answered entirely from the local hot key cache is not mirrored,
+	// which keeps the mirror traffic aligned with the primary traffic.
+	if len(misses) != 0 {
+		r.mirrorRouted = true
+	}
 
 	r.Coalesce = func() error {
 		for _, m := range misses {
