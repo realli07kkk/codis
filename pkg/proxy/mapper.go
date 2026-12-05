@@ -103,6 +103,7 @@ func init() {
 		{"GETRANGE", 0},
 		{"GETSET", FlagWrite},
 		{"HDEL", FlagWrite},
+		{"HELLO", FlagNotAllow},
 		{"HEXISTS", 0},
 		{"HGET", 0},
 		{"HGETALL", 0},

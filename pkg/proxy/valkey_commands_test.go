@@ -236,6 +236,41 @@ func TestMsetexRejected(t *testing.T) {
 	}
 }
 
+func TestHelloRejected(t *testing.T) {
+	opstr, flag, err := getOpInfo(redisMultiBulk("hello", "3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opstr != "HELLO" || !flag.IsNotAllowed() {
+		t.Fatalf("HELLO => opstr=%s flag=%d, want HELLO/FlagNotAllow", opstr, flag)
+	}
+
+	s := redistest.NewServer(t, func(args []string) *redistest.Resp {
+		t.Fatalf("HELLO reached backend: %v", args)
+		return nil
+	})
+	config := newProxyConfig()
+	config.BackendNumberDatabases = 1
+	router := NewRouter(config)
+	defer router.Close()
+	fillStreamSlot(t, router, "3", &models.Slot{BackendAddr: s.Addr()})
+	waitBackendConn(t, router, s.Addr(), false)
+
+	session := &Session{config: config}
+	r := &Request{
+		Multi:    redisMultiBulk("HELLO", "3"),
+		Batch:    &sync.WaitGroup{},
+		Database: session.getDatabase(),
+	}
+	err = session.handleRequest(r, router)
+	if err == nil || !strings.Contains(err.Error(), "command 'HELLO' is not allowed") {
+		t.Fatalf("HELLO error = %v, want not-allowed", err)
+	}
+	if s.CountCommand("HELLO") != 0 {
+		t.Fatalf("HELLO reached backend %d times", s.CountCommand("HELLO"))
+	}
+}
+
 func TestValkeyUnknownCommandLegacyPath(t *testing.T) {
 	opstr, flag, err := getOpInfo(redisMultiBulk("phunknown", "key", "arg"))
 	if err != nil {

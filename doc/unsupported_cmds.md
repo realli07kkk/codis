@@ -50,6 +50,7 @@ Codis Proxy returns a Redis error for rejected commands. With the default
 |                  | DEBUG            |
 |                  | FLUSHALL         |
 |                  | FLUSHDB          |
+|                  | HELLO (RESP2 only; rejected so SDKs fall back cleanly without switching shared backend connections to RESP3) |
 |                  | LASTSAVE         |
 |                  | LATENCY          |
 |                  | MONITOR          |
