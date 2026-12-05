@@ -1,0 +1,7 @@
+# Python SDK dependencies for real-machine validation scripts under scripts/validation/.
+# Existing stdlib-only scripts still work without installing these; new scripts
+# (valkey/run_valkey_engine.py, mirror/run_mirror.py) use the official redis-py SDK.
+#
+# Install on the Linux validation host:
+#   pip3 install -r scripts/validation/requirements.txt
+redis>=5.0.0

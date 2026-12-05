@@ -158,7 +158,7 @@ def check_artifacts(evidence, repo, gate):
         if missing:
             case.fail(
                 "missing {} artifacts: {} (build them with `{}`)".format(
-                    gate, ", ".join(missing), spec["build_target"]
+                    gate, ", ".join(missing), " ".join(spec["build_argv"])
                 )
             )
 

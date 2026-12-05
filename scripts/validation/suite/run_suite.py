@@ -107,6 +107,12 @@ STEPS = (
         "needs_cluster": True,
     },
     {
+        "id": "valkey",
+        "title": "Valkey 9.2 引擎专项验收（A0-A8）",
+        "script": "valkey/run_valkey_engine.py",
+        "needs_cluster": True,
+    },
+    {
         "id": "cluster",
         "title": "集群管理功能（slot / group / 迁移）",
         "script": "cluster/run_cluster_functions.py",
@@ -128,6 +134,12 @@ STEPS = (
         "id": "qps",
         "title": "Proxy QPS 限流",
         "script": "qps/run_qps_limit.py",
+        "needs_cluster": True,
+    },
+    {
+        "id": "mirror",
+        "title": "Proxy 命令镜像（Mirror 一期）",
+        "script": "mirror/run_mirror.py",
         "needs_cluster": True,
     },
     {
@@ -185,10 +197,12 @@ TIMEOUTS = {
     "security": 90 * 60,
     "setup": 30 * 60,
     "env-cluster": 15 * 60,
+    "valkey": 60 * 60,
     "cluster": 60 * 60,
     "proxy": 60 * 60,
     "acl": 60 * 60,
     "qps": 60 * 60,
+    "mirror": 60 * 60,
     "pitr": 60 * 60,
     "rdb": 60 * 60,
     "migration": 90 * 60,
@@ -513,6 +527,8 @@ class Suite(object):
             return "skip (--skip)"
         if self.args.only and step_id not in self.args.only and not spec.get("infra"):
             return "skip (--only)"
+        if step_id == "valkey" and self.args.gate != "valkey":
+            return "skip (--gate {})".format(self.args.gate)
         if step_id == "browser" and not self.args.with_browser:
             return "skip (--with-browser not set)"
         if step_id == "benchmark" and not self.args.with_benchmark:
@@ -631,6 +647,9 @@ class Suite(object):
                 continue
             if only and step_id not in only and not spec.get("infra"):
                 self._note_skip(spec, "not selected by --only")
+                continue
+            if step_id == "valkey" and self.args.gate != "valkey":
+                self._note_skip(spec, "not applicable under --gate {}".format(self.args.gate))
                 continue
             if step_id == "browser" and not self.args.with_browser:
                 self._note_skip(spec, "not requested")
@@ -771,10 +790,12 @@ class Suite(object):
                 evidence,
             ]
         scenario_scripts = {
+            "valkey": "valkey/run_valkey_engine.py",
             "cluster": "cluster/run_cluster_functions.py",
             "proxy": "proxy/run_proxy_functions.py",
             "acl": "acl/run_acl.py",
             "qps": "qps/run_qps_limit.py",
+            "mirror": "mirror/run_mirror.py",
             "pitr": "pitr/run_pitr.py",
             "rdb": "rdb/run_rdb_analysis.py",
             "migration": "migration/run_migration.py",

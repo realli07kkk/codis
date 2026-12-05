@@ -2,7 +2,7 @@
 
 `scripts/validation/` 存放 Codis 真机验证的可执行部分：环境采集、单机验证集群的搭建与清理、各能力场景脚本、Playwright 浏览器用例。它们与 [真机验证进度索引](../../doc/validation/README.md) 配套使用：脚本负责跑场景、留证据，结论和遗留项仍写回 `doc/validation/`。
 
-约束：纯 Python 标准库、Python 3.10 兼容，Linux 真机（Ubuntu 22.04）与本地 macOS 都能直接运行；不引入 pytest 等额外依赖，不修改被测代码。
+约束：Python 3.10+ 兼容，Linux 真机（Ubuntu 22.04）与本地 macOS 都能直接运行，不修改被测代码。既有脚本仅依赖 Python 标准库；新增脚本（`valkey/run_valkey_engine.py`、`mirror/run_mirror.py`）按需使用官方 Python Redis SDK（`requirements.txt`：`pip3 install -r scripts/validation/requirements.txt`），缺失时以 `blocked`（退出码 2）显式提示安装命令。
 
 ## 用途与边界
 
@@ -16,6 +16,7 @@
 ```text
 scripts/validation/
 ├── README.md                    # 本文件：脚本总索引
+├── requirements.txt             # Python SDK 依赖（官方 redis-py，供 valkey / mirror 使用）
 ├── vlib.py                      # 共享库（进程/RESP/HTTP/证据/配置生成），不直接运行
 ├── env/
 │   ├── collect_env.py           # 采集 8 类环境字段 -> env-<run-id>.json
@@ -27,6 +28,8 @@ scripts/validation/
 │   └── run_functional_gate.py   # build / gotest / gate-artifacts / Tcl / e2e；默认 Valkey gate，--gate redis8 走基线
 ├── security/
 │   └── run_dependency_audit.py  # govulncheck / go build / go test / npm audit / Redis 3 移除断言
+├── valkey/
+│   └── run_valkey_engine.py     # Valkey 9.2 引擎专项验收 A0-A8（使用 redis-py），10 个 case
 ├── cluster/
 │   └── run_cluster_functions.py # 拓扑 / 路由 / slot 迁移（含负载）/ rebalance / 在线注册，8 个 case
 ├── proxy/
@@ -35,6 +38,8 @@ scripts/validation/
 │   └── run_acl.py               # Codis ACL，18 个 case
 ├── qps/
 │   └── run_qps_limit.py         # Proxy QPS 限流，11 个 case
+├── mirror/
+│   └── run_mirror.py            # Proxy 命令镜像（Mirror 一期，使用 redis-py），6 个 case
 ├── pitr/
 │   └── run_pitr.py              # PITR 数据闪回，12 个 case
 ├── rdb/
@@ -160,10 +165,12 @@ CODIS_CLUSTER=<本地改写为 EIP 的 cluster.json> npx playwright test --repor
 | `build/run_build_contract.py` | `build-contract-<run-id>.json`（套件内为 `build-<suite-run-id>.json`） |
 | `redis8/run_functional_gate.py` | `redis8-gate-<run-id>.json`（文件名沿用历史命名，`--gate` 决定内容；套件内为 `gate-<suite-run-id>.json`） |
 | `security/run_dependency_audit.py` | `security-audit-<run-id>.json` |
+| `valkey/run_valkey_engine.py` | `run_valkey_engine-<run-id>.json` |
 | `cluster/run_cluster_functions.py` | `run_cluster_functions-<run-id>.json` |
 | `proxy/run_proxy_functions.py` | `run_proxy_functions-<run-id>.json` |
 | `acl/run_acl.py` | `run_acl-<run-id>.json` |
 | `qps/run_qps_limit.py` | `run_qps_limit-<run-id>.json` |
+| `mirror/run_mirror.py` | `run_mirror-<run-id>.json` |
 | `pitr/run_pitr.py` | `run_pitr-<run-id>.json` |
 | `rdb/run_rdb_analysis.py` | `run_rdb_analysis-<run-id>.json` |
 | `migration/run_migration.py` | `run_migration-<run-id>.json` |
@@ -181,10 +188,12 @@ CODIS_CLUSTER=<本地改写为 EIP 的 cluster.json> npx playwright test --repor
 | 构建与 CLI 契约 | [build_and_release_zh.md](../../doc/build_and_release_zh.md) | `build/run_build_contract.py` | — | build-all / 各二进制 `--version` / `--default-config` 与 `config/*.toml` 逐行一致 / `--help` 无旧 coordinator 选项 token / `--filesystem`、`--zookeeper` 等已移除选项被拒 / host 平台 no-redis 产物；`gotest` 需 `--with-gotest` |
 | 功能 gate（默认 Valkey 9，Redis 8 基线可选） | [redis8_validation_zh.md](../../doc/redis8_validation_zh.md)（验证 Gate、必跑命令） | `redis8/run_functional_gate.py` | — | build / gotest / gate-artifacts / Tcl / e2e；默认 `--gate valkey` 用 `bin/codis-server` + `bin/valkey-cli` + `config/valkey.conf`（Valkey 树无 Codis Tcl，记为 skipped），Python gate |
 | 依赖与供应链安全 | [redis8_validation_zh.md](../../doc/redis8_validation_zh.md)（Redis 3 移除）、[build_and_release_zh.md](../../doc/build_and_release_zh.md) | `security/run_dependency_audit.py` | — | govulncheck / go build / go test / npm audit / Redis 3 移除断言 / codis-server 版本 |
+| Valkey 9.2 引擎专项（A0–A8） | [valkey_codis_server_zh.md](../../doc/valkey_codis_server_zh.md)、[valkey9_codis_server_contract_zh.md](../../doc/valkey9_codis_server_contract_zh.md) | `valkey/run_valkey_engine.py` | — | 10 个 case（使用 `redis-py`）：A0 配置与互斥、A1 1000-key 对拍 / DB15 / SWAPDB / swapdb 全量同步、A2 同步迁移与 wrapper、A3 异步迁移与围栏、A4 `SLOTSRESTORE` 7 类型与 AOF 绝对 TTL、A5 混合 v81 RDB 导出分析、A6 `io-threads 4` 功能共存、A7 14 条 Valkey 新命令与 `MSETEX` 拒绝、A8 裸 Valkey 准入拒绝 |
 | 集群基础功能 | [architecture_zh.md](../../doc/architecture_zh.md)、[tutorial_zh.md](../../doc/tutorial_zh.md) | `cluster/run_cluster_functions.py` | — | 8 个 case：拓扑视图、路由与落点、单 slot / 32 slot 范围迁移（带负载）、rebalance、在线注册、proxy 删除 / 重上线；不做 coordinator 故障注入 |
 | Proxy 能力 | [proxy_protocol_extensions_zh.md](../../doc/proxy_protocol_extensions_zh.md)、[proxy_hot_key_cache_zh.md](../../doc/proxy_hot_key_cache_zh.md)、[proxy_session_auth_bruteforce_zh.md](../../doc/proxy_session_auth_bruteforce_zh.md) | `proxy/run_proxy_functions.py` | — | 7 个 case：CLUSTER NODES all/self/disabled、CLUSTER 其它子命令拒绝、CLIENT LIST、Stream 路由、热 key + 跨 proxy 失效、AUTH 防暴破 |
 | Codis ACL | [codis_acl_zh.md](../../doc/codis_acl_zh.md) | `acl/run_acl.py` | [tests/acl.spec.js](browser/tests/acl.spec.js) | 18 个 case；浏览器覆盖新增 / 删除用户 |
 | Proxy QPS 限流 | [proxy_qps_rate_limit_zh.md](../../doc/proxy_qps_rate_limit_zh.md) | `qps/run_qps_limit.py` | [tests/qps-limit.spec.js](browser/tests/qps-limit.spec.js) | 11 个 case；浏览器 0 -> 3 -> 0 |
+| Proxy 命令镜像（Mirror 一期） | [proxy_mirror_zh.md](../../doc/proxy_mirror_zh.md)、[proxy_mirror_design_zh.md](../../doc/proxy_mirror_design_zh.md) | `mirror/run_mirror.py` | — | 6 个 case（使用 `redis-py`）：未启用隐身 / 自回环拒绝 / 密码脱敏、零丢失写入与多 DB 基线、过滤/触发模式与热 key 缓存、`SIGKILL` 故障隔离与恢复、`SIGSTOP` 背压与超时、ACL `NOPERM` 与 `ForcedDB` 联动 |
 | PITR 数据闪回 | [pitr_flashback_zh.md](../../doc/pitr_flashback_zh.md) | `pitr/run_pitr.py` | [tests/pitr.spec.js](browser/tests/pitr.spec.js) | 12 个 case；`pitr-cancel-in-truncate` 固定 skipped（S17） |
 | RDB Analysis | [rdb_analysis_zh.md](../../doc/rdb_analysis_zh.md) | `rdb/run_rdb_analysis.py` | [tests/rdb-analysis.spec.js](browser/tests/rdb-analysis.spec.js) | 7 个 case；覆盖导出端、remote fetch、upload、workspace、拒绝类 |
 | 数据迁移控制台 | [data_migration_zh.md](../../doc/data_migration_zh.md) | `migration/run_migration.py` | [tests/migration.spec.js](browser/tests/migration.spec.js) | 8 个 case：precheck / 残留清理、参数拒绝、standalone → codis（scan/rdb/sync）、codis → standalone、cluster-mode → codis、任务生命周期与并发上限 |
@@ -220,14 +229,14 @@ CODIS_CLUSTER=<本地改写为 EIP 的 cluster.json> npx playwright test --repor
 - 只覆盖单机布局（所有组件同机）；ENV-01 那种多机 / 双机布局未脚本化，多机结论要单独记录。
 - 不做 coordinator 故障注入：etcd 3.7 的 leader 切换、隔离成员、失去 / 恢复多数派、正常退出属于模块级验收（A6），见 [etcd 3.7 发布说明](../../doc/etcd_3_7_release_notes_zh.md) 与 [A6 真机验证](../../doc/validation/etcd_3_7_coordinator_a6_zh.md)，不在本目录脚本里。
 - 不判性能阈值：`perf/run_benchmark.py` 只记录吞吐与 p99 比值，没有 pass/fail 门槛；正式 Linux 性能基线需要固定机器与基线另行记录。
-- 不覆盖 Linux 专属行为：fork/RDB、复制断连恢复、cgo/jemalloc 构建、部署包装要在 Linux 真机确认；多平台交叉构建（linux/arm64）与发布目录结构也不在脚本里。macOS 结果只证明脚本流程。
+- 不覆盖 Linux 专属行为：fork/RDB、复制断连恢复与部署包装仍需在 Linux 真机确认（cgo/jemalloc 构建与发布目录结构已由 ENV-03 的 `build` 步骤和 `make build-platform-artifact` 覆盖）；多平台交叉构建（`linux/arm64`）不在脚本里。macOS 结果只证明脚本流程。
 - `pitr-cancel-in-truncate` 固定 skipped：S17 的取消语义未定稿，脚本不把"failed"当成稳定契约。
 - 场景脚本与浏览器用例会真实改状态：浏览器用例真实创建 / 删除 ACL 用户、改限流、创建 PITR 任务（真实 `SHUTDOWN NOSAVE` 并截断 AOF）、创建 RDB 与数据迁移任务，只能对一次性验证集群运行，不能指向业务集群。
 - 脚本只验证"功能与契约"，不做容量、稳定性或长稳压测；`head.dirty` 为 true 时证据只对工作区状态负责。
 
 ## 一键套件
 
-`suite/run_suite.py` 把上面所有步骤串成一条命令：起一次性 etcd 3.7 验证集群（默认 product `codis-validation-suite`、2 group × 1 master + 1 replica、2 proxy、带 FE）→ 按固定顺序跑 `env-host / build / gate / security / env-cluster / cluster / proxy / acl / qps / pitr / rdb / migration / [browser] / [benchmark] / ha` → 拆集群，产出 `suite-<run-id>.json` 与 `suite-<run-id>.md`。其中 `gate` 默认是 Valkey gate（`--gate valkey`），Redis 8.6.3 只通过 `--gate redis8` / `--baseline redis8` 显式进入；`--list` 打印计划（含 gate artifacts）但不执行。
+`suite/run_suite.py` 把上面所有步骤串成一条命令：起一次性 etcd 3.7 验证集群（默认 product `codis-validation-suite`、2 group × 1 master + 1 replica、2 proxy、带 FE）→ 按固定顺序跑 `env-host / build / gate / security / env-cluster / valkey / cluster / proxy / acl / qps / mirror / pitr / rdb / migration / [browser] / [benchmark] / ha` → 拆集群，产出 `suite-<run-id>.json` 与 `suite-<run-id>.md`。其中 `gate` 默认是 Valkey gate（`--gate valkey`），Redis 8.6.3 只通过 `--gate redis8` / `--baseline redis8` 显式进入（此时 `valkey` 步骤自动跳过）；`--list` 打印计划（含 gate artifacts）但不执行。
 
 ```bash
 PATH=$HOME/go/bin:$PATH python3 scripts/validation/suite/run_suite.py [--fast] [--with-browser] [--with-benchmark] [--with-gotest] [--gate valkey|redis8] [--baseline redis8] [--list] [--skip <step>] [--only <step>] [--cluster <cluster.json>]
