@@ -63,6 +63,7 @@ Codis 是基于代理的高性能 Redis 集群方案。本目录是项目的全�
 
 ## 性能
 
+- [performance_10x_optimization_design_zh.md](performance_10x_optimization_design_zh.md)：除 `codis-server` 外全组件（`codis-proxy` / `codis-dashboard` / `codis-shake` / `codis-fe` / `codis-ha` / `codis-admin` 及共享层）10x 性能优化技术方案（源码锚点、S1–S5 / P1–P9 / D1–D7 / K1–K6 / O1–O3 详细设计、M1–M4 实施路线与 V0-Pre–V8 验收矩阵）
 - [benchmark.md](benchmark.md)：2015–2016 年的历史基准测试（图表源文件在 [bench1/](bench1/)、[bench2/](bench2/)）。Linux 性能数字只有 Redis 8.6.3 切换期记录（见[回归手册](validation/functional_regression_zh.md) §6.5/§6.6）；Valkey 9.2.1 性能基线尚未执行，状态见[真机验证索引](validation/README.md)
 
 ## 仓库内的其他 README
