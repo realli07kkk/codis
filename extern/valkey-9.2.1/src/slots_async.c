@@ -1451,8 +1451,19 @@ static void slotsmgrtAsyncDeleteSourceKeys(client *c, batchedObjectIterator *it)
     }
 
     if (propargc > 1) {
+        /* Codis: slotsmgrtAsyncReadHandler() invokes slotsmgrtAsyncComplete()
+         * directly from the event loop (outside call()), so we must open and
+         * close an execution unit here to flush server.also_propagate to
+         * AOF/replicas immediately. Otherwise server.also_propagate.numops
+         * remains non-zero and triggers serverAssert(numops == 0) in
+         * handleClientsBlockedOnKeys() (blocked.c). When called from inside
+         * call() (execution_nesting > 0), postExecutionUnitOperations() is a
+         * no-op and the outer call() flushes as usual. */
+        enterExecutionUnit(1, 0);
         alsoPropagate(c->db->id, propargv, propargc, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
         preventCommandPropagation(c);
+        exitExecutionUnit();
+        postExecutionUnitOperations();
     }
     zfree(propargv);
 }
