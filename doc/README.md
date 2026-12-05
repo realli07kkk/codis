@@ -22,8 +22,8 @@ Codis 是基于代理的高性能 Redis 集群方案。本目录是项目的全�
 
 - [valkey_codis_server_zh.md](valkey_codis_server_zh.md)：**当前引擎的行为与运维文档**：内嵌 Valkey 9.2.1（`extern/valkey-9.2.1/`）的配置面、1024 slot 模型、tag 索引、25 条 `SLOTS*` 命令、同步/异步迁移、ACL、RDB HTTP 导出、线程约束、与 Redis 8 的差异清单与运维提示
 - [valkey9_codis_server_contract_zh.md](valkey9_codis_server_contract_zh.md)：Valkey 9.2.1 引擎替换实施契约（基线与范围、决策 D1–D15、补丁移植矩阵、proxy 新命令接入、实施顺序、验收表 A0–A9、未兼容清单）
-- [valkey9_implementation_record_zh.md](valkey9_implementation_record_zh.md)：Valkey 9.2 引擎替换实施记录（进度总览与闭环状态、各阶段提交、验证命令与结果、偏差、验收表状态；Linux 真机验证 A0–A8 待单独执行）
-- [redis8_codis_server_zh.md](redis8_codis_server_zh.md)：内嵌 Redis 8 codis-server 扩展（遗留基线：切换期行为基准，Linux 验收后随 Redis 8 树删除）
+- [valkey9_implementation_record_zh.md](valkey9_implementation_record_zh.md)：Valkey 9.2 引擎替换实施记录（进度总览与闭环状态、各阶段提交、验证命令与结果、偏差、验收表状态；Linux 真机功能与集成 A0–A8 已于 ENV-03 登记）
+- [redis8_codis_server_zh.md](redis8_codis_server_zh.md)：内嵌 Redis 8 codis-server 扩展（遗留基线：切换期行为基准；A0–A8 已于 ENV-03 登记，是否删除待负责人决策）
 - [rdb_analysis_zh.md](rdb_analysis_zh.md)：Dashboard RDB 分析（本地/远程拉取、RDB 解析器 fork）
 
 ## 历史背景
@@ -37,7 +37,7 @@ Codis 是基于代理的高性能 Redis 集群方案。本目录是项目的全�
 - [proxy_qps_rate_limit_zh.md](proxy_qps_rate_limit_zh.md)：QPS 限流
 - [proxy_session_auth_bruteforce_zh.md](proxy_session_auth_bruteforce_zh.md)：AUTH 防暴力破解
 - [proxy_mirror_design_zh.md](proxy_mirror_design_zh.md)：命令镜像（Mirror）技术设计方案（设计稿；含 Envoy 对照、触发时机与 ACL 边界、有界队列与防死锁传输层、分期与验证方案）
-- [proxy_mirror_zh.md](proxy_mirror_zh.md)：命令镜像（Mirror）使用手册（一期已实现：配置项、触发时机与过滤口径、统计字段与排障、使用禁忌与上线步骤；Linux 真机验证未执行）
+- [proxy_mirror_zh.md](proxy_mirror_zh.md)：命令镜像（Mirror）使用手册（一期已实现：配置项、触发时机与过滤口径、统计字段与排障、使用禁忌与上线步骤；Linux 真机功能与 ACL 联动已于 ENV-03 通过）
 
 ## 管理与运维
 
@@ -49,17 +49,21 @@ Codis 是基于代理的高性能 Redis 集群方案。本目录是项目的全�
 
 - [build_and_release_zh.md](build_and_release_zh.md)：构建与发布指南（常用命令、Go modules 约定、codis-server 编译排障、多平台发布、测试约定）
 - [go_modernization_zh.md](go_modernization_zh.md)：历史文档。Go 现代化改造计划、行为兼容边界与逐项回归矩阵（含 etcd 移除前的历史约束）；etcd 3.7 新线以 [发布说明](etcd_3_7_release_notes_zh.md) 与新线文档为准
-- [redis8_validation_zh.md](redis8_validation_zh.md)：Redis 8 迁移验证与切换（验证 gate、Linux 正式验证、切换手顺、Go 组件兼容矩阵）
+- [redis8_validation_zh.md](redis8_validation_zh.md)：Redis 8 迁移验证与切换（遗留基线口径：验证 gate、Linux 正式验证、切换手顺、Go 组件兼容矩阵；当前引擎见 [valkey_codis_server_zh.md](valkey_codis_server_zh.md)）
 - [zookeeper_sdk_migration_zh.md](zookeeper_sdk_migration_zh.md)：历史文档（仅旧线 ≤ `c635ade0424a1448fb251f32b88d64ca7cf9a555` 适用）。ZooKeeper Go SDK 迁移说明
 
 ## 真机验证
 
 - [validation/README.md](validation/README.md)：真机验证进度索引（各能力在 Linux 真机上的验证状态、环境记录与遗留项；每个能力的详细验证记录在 `validation/` 下单独开文档）。真机验证脚本索引见 [scripts/validation/README.md](../scripts/validation/README.md)。
 - [validation/functional_regression_zh.md](validation/functional_regression_zh.md)：真机整体功能回归手册：模块↔脚本总表、一键套件、验证记录（长期维护）。
+- [validation/realmachine_checklist_zh.md](validation/realmachine_checklist_zh.md)：2026-12-04 轮次真机脚本验证清单与执行顺序（已于 ENV-03 执行完毕，结果见 6.7 节；不含性能测试），保留为可重复执行的参考。
+- [validation/valkey9_codis_server_zh.md](validation/valkey9_codis_server_zh.md)：Valkey 9.2.1 Codis Server A0–A8 的 Linux 真机验证记录（ENV-03，含两处真机发现并修复的产品缺陷与遗留边界）。
+- [validation/proxy_mirror_zh.md](validation/proxy_mirror_zh.md)：Proxy 命令镜像（Mirror）一期的 Linux 真机验证记录（ENV-03，含零丢失基线、故障隔离与 ACL 联动）。
+- [validation/etcd_3_7_coordinator_a6_zh.md](validation/etcd_3_7_coordinator_a6_zh.md)：etcd 3.7 coordinator A6 三成员 Linux 真机故障注入验收记录（ENV-02）。
 
 ## 性能
 
-- [benchmark.md](benchmark.md)：2015–2016 年的历史基准测试（图表源文件在 [bench1/](bench1/)、[bench2/](bench2/)）。现有 Linux 性能基线为 Redis 8 切换期数据，见[真机验证索引](validation/README.md)
+- [benchmark.md](benchmark.md)：2015–2016 年的历史基准测试（图表源文件在 [bench1/](bench1/)、[bench2/](bench2/)）。Linux 性能数字只有 Redis 8.6.3 切换期记录（见[回归手册](validation/functional_regression_zh.md) §6.5/§6.6）；Valkey 9.2.1 性能基线尚未执行，状态见[真机验证索引](validation/README.md)
 
 ## 仓库内的其他 README
 

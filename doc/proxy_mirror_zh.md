@@ -2,7 +2,7 @@
 
 > 本文是**运维使用手册**：怎么配、怎么观测、什么时候不能用。设计推导、Envoy 对照与分期规划见 [proxy_mirror_design_zh.md](proxy_mirror_design_zh.md)；能力边界见 [capability_boundaries_zh.md](capability_boundaries_zh.md) 的"命令镜像（Mirror）"一节。
 >
-> **实现状态**：一期（`proxy.toml` 静态配置）已实现并通过 `go test -race ./pkg/proxy`；**Linux 真机验证尚未执行**，见 [validation/README.md](validation/README.md)。二期（dashboard/coordinator/FE 动态控制）未实现。
+> **实现状态**：一期（`proxy.toml` 静态配置）已实现并通过 `go test -race ./pkg/proxy` 与 **Linux 真机功能/故障隔离/ACL 联动验证**（2026-12-04，ENV-03，详见 [validation/proxy_mirror_zh.md](validation/proxy_mirror_zh.md)；主路径延迟对比压测待后续性能窗口）。二期（dashboard/coordinator/FE 动态控制）未实现。
 
 ## 1. 这是什么
 
@@ -76,7 +76,7 @@ mirror_ping_period = "5s"           # 空闲 PING 保活，0 关闭
 - `dropped`：超预算、队列满、关闭或长时断连排空；`lost`：连接异常时仍在途未应答的命令。
 - `cmd` **只在请求带 `StatsCmds` 位时输出**（按 `opstr` 排序），1s 周期的 metrics 上报不含；per-op 槽位上限 256，超出归并到 `"<OTHER>"`。
 - `last_error` 截断到 256 字节并带 RFC3339 时间戳，绝不记录密码。
-- `POST /api/proxy/stats/reset`（`Proxy.ResetStats()`）会清零累计计数与 `cmd`，但保留 `queued`/`queued_bytes`/`inflight` 与连接状态。
+- `PUT /api/proxy/stats/reset/{xauth}`（`Proxy.ResetStats()`）会清零累计计数与 `cmd`，但保留 `queued`/`queued_bytes`/`inflight` 与连接状态。
 - InfluxDB / StatsD 在 `mirror` 可见时额外上报 `mirror_commands`、`mirror_written`、`mirror_replies`、`mirror_redis_errors`、`mirror_dropped`、`mirror_lost`、`mirror_connect_errors`、`mirror_reconnects`、`mirror_queued`、`mirror_queued_bytes`、`mirror_inflight`。
 
 排障提示：
@@ -108,4 +108,19 @@ mirror_ping_period = "5s"           # 空闲 PING 保活，0 关闭
 ## 6. 验证状态
 
 - 本地（macOS）：`go test -race ./pkg/proxy` 通过，覆盖 `mirror_test.go`（传输层：过滤、双预算、背压、断连排空、重连顺序、防死锁、统计与 `ResetStats`）与 `mirror_session_test.go`（接线层：本地拒绝不镜像、两种触发时机、多 key 单条镜像、多 DB 路由、hot key cache 命中不镜像、配置校验与脱敏、自回环拒绝）。
-- **Linux 真机：未验证**。设计稿 §7.2 的正确性基线、主路径延迟影响、故障注入与 ACL 联动四个场景尚未执行，也尚未提供 `scripts/validation/mirror/run_mirror.py`。
+- **Linux 真机（2026-12-04，ENV-03）：功能、故障隔离与 ACL 联动已通过**（`scripts/validation/mirror/run_mirror.py` 6/6 全过，详见 [validation/proxy_mirror_zh.md](validation/proxy_mirror_zh.md)）。主路径 P50/P99 延迟对比压测本轮按要求跳过，待后续性能专项窗口补测。
+
+## 7. 真机验证脚本
+
+- **脚本路径**：`scripts/validation/mirror/run_mirror.py`（依赖官方 Python Redis SDK：`pip3 install -r scripts/validation/requirements.txt`）。
+- **执行命令**：
+  ```bash
+  python3 scripts/validation/mirror/run_mirror.py --cluster <cluster.json>
+  ```
+- **覆盖 case（6 项，不含主路径延迟压测）**：
+  1. `mirror-precheck`：未开启时 `/proxy/stats` 不输出 `mirror` 块；`mirror_addr == proxy_addr` 自回环启动拒绝；启用后 `/proxy` 配置响应不泄露 `mirror_password`。
+  2. `mirror-baseline-write`：`mode=write` + `trigger=success` + `mirror_password` + DB 0/DB 2 多类型写入（含 Valkey `PHSET`/`INCREX`）与 `GET` 混跑，校验 `DBSIZE` 增量与值一致、`dropped == 0 && lost == 0`、`GET` 不镜像、`PUT /api/proxy/stats/reset/{xauth}` 清零累计计数。
+  3. `mirror-filter-and-trigger`：本地错参/denylist 绝不镜像；`WRONGTYPE` 在 `trigger=success` 不镜像、在 `trigger=dispatch` 镜像且 `redis_errors > 0`；`mode=all` 下未缓存 `GET` 镜像、命中 `hot_key_cache` 的 `GET` 不镜像。
+  4. `mirror-fault-kill-recover`：`SIGKILL` 镜像 Valkey 时客户端 0 失败、`connect_errors >= 3` 后排空陈旧队列、重启空镜像后 `reconnects >= 1` 且旧写入不重放、新写入恢复镜像。
+  5. `mirror-fault-stop-backpressure`：`SIGSTOP` 冻结镜像 + 小队列触发 `dropped > 0` 与 `mirror_io_timeout`、客户端 0 失败、`SIGCONT` 后恢复。
+  6. `mirror-acl-linkage`：`codis_acl_enabled=true` + `trigger=success` 下只读用户 `NOPERM` 不镜像（镜像端 `DBSIZE == 0`），`ForcedDB` 用户写流量落到绑定 DB。

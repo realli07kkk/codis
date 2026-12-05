@@ -9,7 +9,7 @@
 - **整体功能验证，不是模块内部验证。** 目标是"做完一次功能迭代后，在真实 Linux 环境把集群拉起来、把各功能跑一遍、确认迭代后整体集群 OK"。判据是端到端行为：集群能建、拓扑对、路由对、迁移对、各功能页面对。
 - **不做模块级故障注入。** etcd 内部故障（leader 切换、隔离成员、失去/恢复多数派、正常退出）属于 `doc/etcd_3_7_release_notes_zh.md` 的 A6 验收记录（[etcd_3_7_coordinator_a6_zh.md](etcd_3_7_coordinator_a6_zh.md)），由模块级临时脚本执行，不在本手册的套件里，也不提供仓库内脚本。
 - **真机 = Linux**（Ubuntu 22.04、Rocky 等），最好与发布目标同发行版、同架构。**macOS 只算"脚本流程冒烟"**：编排、参数、证据格式、浏览器用例可以验证，但不能作为真机结论。按 [进度索引的口径](README.md#口径)，macOS 结果不计入真机验证。
-- **当前状态**：全部能力目前只有 macOS 脚本冒烟（etcd 3.7 新线，2026-11-28）。Linux 真机脚本运行记录待用户下次提供机器后追加到第 6 节。
+- **当前状态**：已完成 2026-12-04 ENV-03 Linux 真机全量功能脚本回归（Valkey 9.2.1 + Proxy 命令镜像一期 + etcd 3.7，记录见第 6.7 节）。
 - **本手册长期维护**：每完成一次迭代验证，就在第 6 节追加一条记录；新增功能必须同步第 3 节总表与 [scripts/validation/README.md](../../scripts/validation/README.md) 的总表。
 - **浏览器验证从本地发起、直连真实地址**：Linux 真机上的 FE 用本地（开发机）的 Playwright 驱动，直接访问 `http://<EIP>:<fe_port>`，**不使用 SSH 端口转发**，安全组对本机出口 IP 的 `/32` 开放 FE 与 dashboard 的真实端口，模拟真实用户从外部访问；**服务器内不安装、不运行 Playwright/chromium**（见 2.5）。本地验证同样优先用 Playwright，不做手工点页。
 
@@ -25,7 +25,7 @@
 | node + Playwright chromium | **只装在本地开发机**：`scripts/validation/browser` 下 `npm install` + `npx playwright install chromium`，只需一次 | 浏览器用例从本地发起、直连 EIP（2.5）；服务器不需要 node/playwright |
 | 安全组规则（仅远端真机） | 对本机出口 IP `/32` 开放 FE 端口与 dashboard 端口 | 本地 Playwright 直连真实地址（2.5）；验证结束撤销 |
 | `govulncheck` | 在 `PATH` 中 | 安全审计步骤；本机实测安装在 `~/go/bin`，需要 `PATH=$HOME/go/bin:$PATH` |
-| python3 | ≥ 3.10 | 脚本纯标准库，不引入 pytest 等依赖 |
+| python3 | ≥ 3.10 + `scripts/validation/requirements.txt` | 既有脚本纯标准库；新增脚本（`valkey` / `mirror`）使用官方 `redis` Python SDK，Linux 上运行 `pip3 install -r scripts/validation/requirements.txt` 即可 |
 
 ### 2.2 一键运行（推荐）
 
@@ -33,7 +33,7 @@
 PATH=$HOME/go/bin:$PATH python3 scripts/validation/suite/run_suite.py
 ```
 
-默认行为：自建一次性 product `codis-validation-suite`，2 group ×（1 master + 1 replica）、2 proxy、带 FE；步骤顺序 `build → redis8-gate → security → setup → env-cluster → cluster → proxy → acl → qps → pitr → rdb → migration → [browser] → [benchmark] → ha → teardown`；产物是 `.runtime/realmachine/suite-<run-id>.json` 与 `suite-<run-id>.md`，其中 Markdown 表格可直接贴进第 6 节。
+默认行为：自建一次性 product `codis-validation-suite`，2 group ×（1 master + 1 replica）、2 proxy、带 FE；步骤顺序 `env-host → build → gate → security → setup → env-cluster → valkey → cluster → proxy → acl → qps → mirror → pitr → rdb → migration → [browser] → [benchmark] → ha → teardown`；产物是 `.runtime/realmachine/suite-<run-id>.json` 与 `suite-<run-id>.md`，其中 Markdown 表格可直接贴进第 6 节。
 
 常用开关（完整参数用 `--help` 看）：
 
@@ -57,10 +57,12 @@ PATH=$HOME/go/bin:$PATH python3 scripts/validation/suite/run_suite.py
 python3 scripts/validation/env/setup_cluster.py --product <name> --groups 2 --replicas 1 --proxies 2
 # stderr 会打印 cluster.json 路径，例如 .runtime/realmachine/<run-id>/cluster.json
 
+python3 scripts/validation/valkey/run_valkey_engine.py    --cluster <cluster.json>
 python3 scripts/validation/cluster/run_cluster_functions.py --cluster <cluster.json>
 python3 scripts/validation/proxy/run_proxy_functions.py   --cluster <cluster.json>
 python3 scripts/validation/acl/run_acl.py                 --cluster <cluster.json>
 python3 scripts/validation/qps/run_qps_limit.py           --cluster <cluster.json>
+python3 scripts/validation/mirror/run_mirror.py           --cluster <cluster.json>
 python3 scripts/validation/pitr/run_pitr.py               --cluster <cluster.json>
 python3 scripts/validation/rdb/run_rdb_analysis.py        --cluster <cluster.json>
 python3 scripts/validation/migration/run_migration.py     --cluster <cluster.json>
@@ -101,10 +103,12 @@ python3 scripts/validation/env/teardown_cluster.py --cluster <cluster.json>
 | 构建与 CLI 契约 | `make build-all`、各二进制 `--version`、`--default-config` 与 `config/*.toml` 逐行一致、`--help` 无旧 coordinator 选项 token、`--filesystem` / `--zookeeper` 被拒、host 平台 no-redis 产物清单、可选 `make gotest` | `build/run_build_contract.py` | — | `build-contract-<run-id>.json`（套件内 `build-<suite-run-id>.json`） | 运行时行为、性能、交叉 C 工具链构建 |
 | Redis 8 功能 gate | `make build-all`（可 `--skip-build`）、`make gotest`、Redis 8 Codis Tcl 五组套件（codis / codis_migration / codis_slotsrestore / codis_async_migration / codis_rdb_export）、e2e（semi-async + sync） | `redis8/run_functional_gate.py` | — | `redis8-gate-<run-id>.json` | 性能 gate；Linux fork/RDB、复制、部署包装 |
 | 安全依赖审计 | `govulncheck`、`go build`、`go test`、`npm audit`、Redis 3 移除断言、codis-server 版本 | `security/run_dependency_audit.py` | — | `security-audit-<run-id>.json` | 供应链以外的运行安全；AngularJS 1.8.3 high 为已知残留 |
+| Valkey 9.2 引擎专项（A0–A8） | 10 case（使用 `redis-py` SDK）：A0 配置与启动互斥守卫、A1 1000-key `SLOTSHASHKEY` 对拍 + DB15 + `SWAPDB`/`RELOAD` + `repl-diskless-load swapdb` 全量同步、A2 同步迁移与 `EXEC-WRAPPER`、A3 异步迁移 + `-DUMP` + key-aware 围栏 + ACK 失败保源、A4 `SLOTSRESTORE` 7 类型（含 HFE / `btree` zset / Path Hash）与 AOF 绝对 TTL、A5 `VALKEY081` 导出限速与混合 v81 RDB 分析、A6 `io-threads 4` 功能并发共存、A7 Proxy 14 条 Valkey 新命令与 `MSETEX` 拒绝、A8 裸 Valkey 准入拒绝 | `valkey/run_valkey_engine.py` | — | `run_valkey_engine-<run-id>.json` | 性能基线与 30 分钟长稳压测；`--gate redis8` 时自动跳过 |
 | 集群基础功能 | 8 case：precheck（dashboard 应答、各组 synced、1024 slot 已分配、proxy 在线）、拓扑视图、hash tag / 多库路由与 key 落点（master + replica）、单 slot 迁移、32 slot 范围迁移 + 持续负载零错误、rebalance、proxy 在线注册 + CLUSTER NODES all、proxy 删除 / 重上线（`--dashboard` 重启自动上线） | `cluster/run_cluster_functions.py` | — | `run_cluster_functions-<run-id>.json` | coordinator 故障注入（属 A6）；ACL / QPS / PITR / RDB / 迁移（各有脚本） |
-| proxy 能力 | 7 case：CLUSTER NODES all / self / disabled、CLUSTER 其它子命令拒绝、CLIENT LIST、Stream 单 key / 同 tag 多 key / 跨 tag CROSSSLOT 与 BLOCK 拒绝、热 key 缓存 + 跨 proxy 广播失效、AUTH 防暴破锁定 / 解锁 | `proxy/run_proxy_functions.py` | — | `run_proxy_functions-<run-id>.json` | ACL、QPS 限流、slot 路由（各自脚本） |
+| proxy 能力 | 7 case：CLUSTER NODES all / self / disabled、CLUSTER 其它子命令拒绝、CLIENT LIST、Stream 单 key / 同 tag 多 key / 跨 tag CROSSSLOT 与 BLOCK 拒绝、热 key 缓存 + 跨 proxy 广播失效、AUTH 防暴破锁定 / 解锁 | `proxy/run_proxy_functions.py` | — | `run_proxy_functions-<run-id>.json` | ACL、QPS 限流、命令镜像、slot 路由（各自脚本） |
 | ACL | 18 case：多账号、db 绑定、管理命令拒绝、revision 切换、`--acl-sync`、Redis 重启后重同步、明文密码拒绝等 | `acl/run_acl.py` | `browser/tests/acl.spec.js`（新增 + 删除用户） | `run_acl-<run-id>.json` | 浏览器只覆盖部分交互；proxy 认证路径的其它分支 |
 | QPS 限流 | 11 case：两 proxy 各 5/20 accepted、reinit 重放、负值拒绝、AUTH/QUIT 豁免与本地命令消耗预算 | `qps/run_qps_limit.py` | `browser/tests/qps-limit.spec.js`（0 → 3 → 0） | `run_qps_limit-<run-id>.json` | 被拒请求的后端 commandstats delta |
+| Proxy 命令镜像（Mirror 一期） | 6 case（使用 `redis-py` SDK）：未启用隐身 + 自回环启动拒绝 + 密码脱敏、`mode=write`+`trigger=success`+AUTH+多 DB 零丢失基线与 `ResetStats`、denylist/本地拒绝/`WRONGTYPE`（`success` vs `dispatch`）/`mode=all`+热 key 缓存过滤、`SIGKILL` 故障隔离与陈旧队列排空/重连、`SIGSTOP` 背压与 `mirror_io_timeout`、`codis_acl_enabled` 下 `NOPERM` 不镜像与 `ForcedDB` 路由 | `mirror/run_mirror.py` | — | `run_mirror-<run-id>.json` | P50/P99 主路径延迟对比压测；二期动态开关 |
 | PITR | 12 case（1 固定 skip）：happy path、并发锁、cancel-before、非 master / 未知 server / 非法 ts / 超出区间拒绝、AOF 关闭拒绝、xauth 守卫、清理 | `pitr/run_pitr.py` | `browser/tests/pitr.spec.js`（非法 ts、成功 9 步、未知 server、删除） | `run_pitr-<run-id>.json` | `pitr-cancel-in-truncate`（S17 语义未定稿，固定 skipped）；`stepResync` 复制结果核对 |
 | RDB 分析 | 7 case：导出端直连、remote fetch、upload、workspace、拒绝类、清理 | `rdb/run_rdb_analysis.py` | `browser/tests/rdb-analysis.spec.js`（upload + remote fetch） | `run_rdb_analysis-<run-id>.json` | 大文件 / 异常 RDB 变体 |
 | 数据迁移控制台 | 8 case：precheck 与 `validation-*` 残留清理、参数拒绝、standalone → codis（scan / rdb / sync）、codis → standalone scan、cluster-mode → codis scan、任务生命周期（stop / remove / log / 并发上限 2） | `migration/run_migration.py` | `browser/tests/migration.spec.js`（列表反映任务终态） | `run_migration-<run-id>.json` | FE 表单交互（浏览器用例只验证列表反映任务）；大数据量、增量同步失败恢复 |
@@ -133,10 +137,10 @@ python3 scripts/validation/env/teardown_cluster.py --cluster <cluster.json>
 
 ### 4.2 步骤顺序与原因
 
-`env-host → build → redis8-gate → security → setup → env-cluster → cluster → proxy → acl → qps → pitr → rdb → migration → [browser] → [benchmark] → ha → teardown`
+`env-host → build → gate → security → setup → env-cluster → valkey → cluster → proxy → acl → qps → mirror → pitr → rdb → migration → [browser] → [benchmark] → ha → teardown`
 
-- `build` 先跑，`redis8-gate` 复用它的产物（套件给 gate 传 `--skip-build`）；`security` 不依赖集群，放在 setup 之前。
-- 场景步骤按"改拓扑的在前、改配置的居中、破坏性的最后"排：`cluster` 会做 slot 迁移 / rebalance，`proxy` 会改 TOML 重启 proxy，`acl` / `qps` / `pitr` / `rdb` 各自在 `finally` 复位状态，`migration` 会起临时 Redis。
+- `build` 先跑，`gate` 复用它的产物（套件给 gate 传 `--skip-build`）；`security` 不依赖集群，放在 setup 之前。
+- 场景步骤按"引擎专项与改拓扑的在前、改配置的居中、破坏性的最后"排：`valkey` 在集群就绪后先验 A0–A8 引擎与准入，`cluster` 做 slot 迁移 / rebalance，`proxy` 改 TOML 重启 proxy，`acl` 在 pristine revision=0 下验证，`qps` 与 `mirror` 各自在 `finally` 复位配置与 ACL 状态，`pitr` / `rdb` 复位任务，`migration` 起临时实例。
 - `browser` 在 `ha` 之前：Playwright 用例会在一次性集群里真实种数据再删掉。该步骤只在集群与 Playwright 同机时开启；远端 Linux 真机的浏览器验证按 2.5 从本地直连真实地址单独发起，套件里用 `--skip browser`。
 - `ha` 最后，因为它会 SIGKILL 一个 Group Master 并恢复拓扑。
 - 迁移 / rebalance 会把接收组标 `out_of_sync`，只有显式 resync 才清除；`run_ha.py` 的 precheck 要求各组 synced。所以套件在 `ha` 前按需执行一次 `codis-admin --resync-group --all`（仅当检测到 `out_of_sync` 时），并记录到 `pre_steps` 与 notes。
@@ -289,7 +293,7 @@ python3 scripts/validation/env/teardown_cluster.py --cluster <cluster.json>
 - 补充：同一天另一轮 `--fast --with-browser --with-benchmark` 套件（`.runtime/realmachine/smoke-suite-fast.md`，product `codis-validation-suite2`）browser 14 用例全部通过、benchmark 4 case 通过；单次手工 `run_benchmark.py`（`.runtime/realmachine/smoke-perf.json`）GET 直连 909090 rps / 经 proxy 625000 rps（p99 0.151 ms / 0.415 ms）。这些数字只证明链路与编排可用，**不作为性能结论**。
 - 证据路径：`.runtime/realmachine/local-20261128-suite.json` 与 `local-20261128-suite.md`（本地证据；子证据为同目录 `<step>-20261128T142003Z.json`）。
 - 实测差异 / 遗留：`redis8-gate` 的 `build-all` 因套件传 `--skip-build` 而 skipped（预期）；`pitr` 因 S17 固定 skip 而整步显示 skipped；browser / benchmark 未开启；macOS 不走 Linux 的 cgo/jemalloc 构建，也没有 Linux 的 fork/RDB 与复制行为。
-- 结论：脚本流程全部跑通，**Linux 真机结论待记录**。
+- 结论：脚本流程全部跑通；当时的 Linux 真机结论待记录，后续已在 §6.5–§6.7 补齐。
 
 ### 6.5 LINUX-2026-11-28-host1（阶段一：Linux 单机套件，浏览器待本地直连）
 
@@ -365,7 +369,46 @@ python3 scripts/validation/env/teardown_cluster.py --cluster <cluster.json>
   - 远端浏览器复验（`setup_cluster.py --product codis-val-real2 ... --fe --listen 0.0.0.0 --dashboard-port 18080 --fe-port 8080`，`ss -ltnp` 显示 `*:8080` / `*:18080`）：本地 `npx playwright test --reporter=list,json` → **10 passed / 4 skipped**（skipped 全是 `@serverOnly`，`results.json` 里带原因文案）；pass 的 10 个含 fe-smoke 5 页（含 migration page）、acl 2、qps、pitr 非法 ts、pitr 不存在的 server。证据：`.runtime/codis-val-1128/real2/`（cluster.remote/local.json、playwright.log、results.json、sg_rule_*.json、sg_after_revoke.json）。
   - 安全组：本次出口 IP 与 6.6 记录时不同（以 `curl https://ipinfo.io/what-is-my-ip` 的当次结果为准，不要复用历史 IP），故新增规则按当次 IP：TCP 8080 与 TCP 18080 ← 当次出口 /32；另外原 TCP/22 规则只放行旧出口 /32，为进入 host1 临时开放 TCP/22 ← 当次出口 /32，用完即撤。全部验证后均已撤销，`ShowSecurityGroup` 复查只剩原 22 规则 + 同组规则 + 出方向规则；所有规则 ID 只记录在本地证据（`.runtime/codis-val-1128/real2/sg_rule_*.json`）。
 
-### 6.5 下次 Linux 真机记录
+### 6.7 LINUX-2026-12-04-ENV-03（Valkey 9.2.1 + Proxy 命令镜像一期全量回归，4 轮收敛）
+
+- 环境：华为云 `cn-east-3a` `s7.xlarge.2`（4C/8G，Intel Xeon Platinum 8378C @ 2.80GHz），Ubuntu 22.04.5 LTS x86_64（kernel `5.15.0-186-generic`），Go 1.27.4（`CGO_ENABLED=1`），gcc 11.4.0，Python 3.10.12，`redis-py 8.1.0`，etcd 3.7.4，Valkey 9.2.1（`bin/codis-server`，`malloc=jemalloc-5.3.0`）。单机验证集群（product `codis-validation-suite`，2 group × 1 master + 1 replica、2 proxy、FE + 本地单成员 etcd）；真实 IP / 云资源 ID / 安全组规则 ID 仅保留在本地证据。
+- 执行时 HEAD：`c667a50432de` + 本轮修复与脚本工作树（含 `extern/valkey-9.2.1/src/slots_async.c`、`pkg/proxy/mapper.go`、`scripts/validation/{valkey,mirror}`）；两处产品修复在执行时尚未提交，入库后须回填实际 commit。
+- 命令：`PATH="$HOME/go/bin:$PATH" python3 scripts/validation/suite/run_suite.py --skip browser --skip benchmark`（第 4 轮整轮耗时 222.8s；按要求跳过性能测试）。
+- 四轮收敛与关键修复：
+  - 第 1 轮（57 passed / 49 failed，1094.9s）：暴露 2 处真实产品缺陷——① `extern/valkey-9.2.1/src/slots_async.c` 事件回调内 `alsoPropagate` 未刷出导致 `blocked.c:431 'server.also_propagate.numops == 0'` 断言中止，引发 `cluster` 及后续步骤连锁失败；② `pkg/proxy/mapper.go` 未禁止 `HELLO`，导致 `redis-py 8.1.0` 透传 `HELLO 3` 切换共享后端连接为 RESP3（`bad resp type <unknown-0x25>`）。另暴露新增 `valkey`/`mirror` 脚本漏调 `ManagedProcess.start()`。
+  - 第 2 轮（97 passed / 9 failed，337.7s）：两处产品修复在真机全部确认生效——`codis-server` 0 崩溃，`cluster`/`proxy`/`acl`/`qps`/`migration`/`ha` 全绿，FE 远端直连 Playwright 10 passed / 4 `@serverOnly` skipped / 0 failed；剩余 8 处为新脚本断言细节（A2 密码探测、A3 二进制 `-DUMP`、A5 不可压缩载荷限速、A6 `INFO server` 段、A7 `expect` callable、`mirror` proxy 三元组 xauth 与 ACL 同步判定）+ 1 处既有 Linux flaky。
+  - 第 3–4 轮（103/3 → **105 passed / 1 failed / 4 skipped**，222.8s）：补齐 A3 同 tag 种子键 `{fence}:other` 与 `mirror-acl-linkage` 对 `redis-py 8.x` `NoPermissionError` 兼容后，`valkey` 10/10、`mirror` 6/6 全绿；快速复验（`--fast --only valkey --only mirror`）16/16 `EXIT=0`。
+- 第 4 轮整轮结果（原文自 `.runtime/codis-val-1204/round4/suite/suite-20261204T152914Z.md`）：
+
+| 步骤 | 脚本 | 结果 | passed/failed/blocked/skipped | 耗时(s) |
+| --- | --- | --- | --- | --- |
+| env-host | `env/collect_env.py` | passed | 0/0/0/0 | 0.3 |
+| build | `build/run_build_contract.py` | passed | 7/0/0/1 | 66.6 |
+| gate | `redis8/run_functional_gate.py` | failed（既有 Linux flaky） | 2/1/0/2 | 29.6 |
+| security | `security/run_dependency_audit.py` | passed | 6/0/0/0 | 23.5 |
+| setup / env-cluster | `env/setup_cluster.py` / `collect_env.py` | passed | 0/0/0/0 | 13.8 |
+| valkey | `valkey/run_valkey_engine.py` | passed | 10/0/0/0 | 11.7 |
+| cluster | `cluster/run_cluster_functions.py` | passed | 8/0/0/0 | 9.5 |
+| proxy | `proxy/run_proxy_functions.py` | passed | 7/0/0/0 | 6.0 |
+| acl | `acl/run_acl.py` | passed | 18/0/0/0 | 7.9 |
+| qps | `qps/run_qps_limit.py` | passed | 11/0/0/0 | 2.8 |
+| mirror | `mirror/run_mirror.py` | passed | 6/0/0/0 | 6.9 |
+| pitr | `pitr/run_pitr.py` | skipped（S17 固定 skip） | 11/0/0/1 | 14.9 |
+| rdb | `rdb/run_rdb_analysis.py` | passed | 7/0/0/0 | 1.0 |
+| migration | `migration/run_migration.py` | passed | 8/0/0/0 | 14.5 |
+| browser | `browser/playwright` | skipped（Round 2 本地直连 10/0/0/4 已验） | 0/0/0/0 | 0.0 |
+| benchmark | `perf/run_benchmark.py` | skipped（按要求不测性能） | 0/0/0/0 | 0.0 |
+| ha | `ha/run_ha.py` | passed | 4/0/0/0 | 12.7 |
+| teardown | `env/teardown_cluster.py` | passed | 0/0/0/0 | 1.1 |
+
+- 浏览器与发布产物：第 2 轮（已含全部产品修复）本地 Playwright 直连 `EIP:8080/18080` **10 passed / 4 `@serverOnly` skipped / 0 failed**，`fe-remote-stats.txt` 确认显示 `server_name=valkey valkey=9.2.1`，临时安全组规则已撤销；`make build-platform-artifact` 已校验 `bin/linux-amd64/` 完整目录结构（第一轮留证 `phase3-artifact.txt`）。
+- 证据路径（本地，不入库）：`.runtime/codis-val-1204/ROUND4.md`、`round4/suite/`（46 个证据与日志）、`round2/browser/`、`phase3-artifact.txt`、`fe-remote-stats.txt`、`RELEASED.md`（环境已销毁，远端 187 个文件已保全至 `released/realmachine/`）。详细专项记录见 [valkey9_codis_server_zh.md](valkey9_codis_server_zh.md) 与 [proxy_mirror_zh.md](proxy_mirror_zh.md)。
+- 实测差异 / 遗留：
+  - 唯一失败为 `gate` → `make gotest` → `TestACLDBUnboundUserSelectTakesEffect`（`pkg/proxy/acl_db_routing_test.go:226`），对照实验在同机纯 HEAD 与修复树各跑 10 次均 7 过 3 败（macOS 20/20 全过），确认系既有 Linux flaky，单开 issue 追踪；
+  - 性能测试、Mirror 延迟对比、A6 30 分钟长稳压测本轮按要求未执行；`linux/arm64` 与多机跨网段布局未覆盖。
+- 结论：**功能与集成面通过**（产品零崩溃，所有功能脚本与远端浏览器均通过）。
+
+### 6.8 下次 Linux 真机记录
 
 （按 6.1 模板追加；至少记录：机器与网络（EIP/私网/安全组）、发行版与内核、CPU / 内存、Go / Node 版本、etcd 来源与 sha256、HEAD、`run_suite.py` 参数与整份步骤表、本地 Playwright 驱动远端 FE 的结果（2.5）、证据路径、与 LOCAL 冒烟的差异、问题清单。规则：真机过程中出现的问题先记录到本节，再统一修复。）
 

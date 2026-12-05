@@ -15,7 +15,7 @@
 | `make codis-proxy` | 只构建 proxy（带 `cgo_jemalloc`），并重写 `config/proxy.toml`；Linux 上会先跑 `jemalloc-config` |
 | `make codis-shake` | 构建数据迁移 worker `bin/codis-shake` |
 | `make codis-server` | 构建内嵌 Valkey 9.2.1，产出 `bin/codis-server` 与 `valkey-*` helper，并重写 `config/valkey.conf`、`config/sentinel.conf` |
-| `make codis-server-redis8` | 遗留基线目标：独立配方（不依赖 `codis-server`），从 `extern/redis-8.6.3` 产出 `bin/codis-server-redis8`、`bin/redis-*-redis8` 与 `config/redis8.conf`、`config/sentinel8.conf`；Linux 真机验收登记后随 Redis 8 树删除 |
+| `make codis-server-redis8` | 遗留基线目标：独立配方（不依赖 `codis-server`），从 `extern/redis-8.6.3` 产出 `bin/codis-server-redis8`、`bin/redis-*-redis8` 与 `config/redis8.conf`、`config/sentinel8.conf`；A0–A8 已于 ENV-03 登记，是否随 Redis 8 树删除待负责人决策 |
 | `make build-platforms` / `make release-platforms` | 按 `TARGET_PLATFORMS` 矩阵构建平台产物到 `bin/<os>-<arch>/` |
 | `make build-no-redis-platform` | 只构建 Go 入口与 FE assets 到 `bin/<os>-<arch>-no-redis/`，不含 Redis Server |
 | `make clean` | 删除 `bin/`、`scripts/tmp/` 和 `pkg/topom/gotest.tmp` |
@@ -47,7 +47,7 @@ go build -tags cgo_jemalloc -o bin/codis-proxy ./cmd/proxy
 
 ## 编译 codis-server（内嵌 Valkey 9.2.1）
 
-`make codis-server` 进入 `extern/valkey-9.2.1` 用 `make -j4` 构建上游 Valkey 9.2.1，然后拷贝 `valkey-server`、`valkey-benchmark`、`valkey-cli`、`valkey-sentinel`、`valkey-check-aof`、`valkey-check-rdb` 到 `bin/`，并断言 `bin/codis-server --version` 含 `v=9.2.1`。遗留的 Redis 8.6.3 基线由 `make codis-server-redis8` 从 `extern/redis-8.6.3` 构建，只用于 Linux 验收前的行为对拍，验收登记后删除。
+`make codis-server` 进入 `extern/valkey-9.2.1` 用 `make -j4` 构建上游 Valkey 9.2.1，然后拷贝 `valkey-server`、`valkey-benchmark`、`valkey-cli`、`valkey-sentinel`、`valkey-check-aof`、`valkey-check-rdb` 到 `bin/`，并断言 `bin/codis-server --version` 含 `v=9.2.1`。遗留的 Redis 8.6.3 基线由 `make codis-server-redis8` 从 `extern/redis-8.6.3` 构建，只用于行为对拍；A0–A8 已于 ENV-03 登记，是否删除待负责人决策。
 
 ### 依赖工具链
 
@@ -138,7 +138,7 @@ python3 scripts/validation/build/run_build_contract.py --skip-build --with-gotes
 ```
 
 - 证据：`build-contract-<run-id>.json`（默认 `.runtime/realmachine/`）；退出码 0 = 全部 case passed、1 = 有 failed、2 = 仅 blocked / skipped（操作者主动跳过的 case 不降级）。
-- 当前状态：2026-11-28 macOS 本地冒烟通过；Linux 真机记录见 [validation/functional_regression_zh.md](validation/functional_regression_zh.md) §6，Linux 真机待记录（第 6.5 节待追加）。
+- 当前状态：2026-12-04 ENV-03 Linux 真机通过（`build/run_build_contract.py` 7/7，`make build-all` 含 cgo/jemalloc 与工作树零污染；`make build-platform-artifact` 已核对 `bin/linux-amd64/`）；2026-11-28 macOS 冒烟只作预检。记录见 [validation/functional_regression_zh.md](validation/functional_regression_zh.md) §6.7。
 
 ## 目录与路径约定
 
@@ -149,7 +149,7 @@ python3 scripts/validation/build/run_build_contract.py --skip-build --with-gotes
 | `config/` | 运行期默认配置，`make` 相关 target 会自动刷新；`valkey.conf`、`sentinel.conf` 是正式产物，`redis8.conf`、`sentinel8.conf` 是遗留基线生成物 |
 | `doc/` | 文档与图片 |
 | `extern/valkey-9.2.1/` | 内嵌 Valkey 9.2.1 源码（当前引擎），必须被 git 跟踪 |
-| `extern/redis-8.6.3/` | 遗留 Redis 8.6.3 源码，只服务 `codis-server-redis8`，也必须被 git 跟踪，直到 Linux 验收后删除 |
+| `extern/redis-8.6.3/` | 遗留 Redis 8.6.3 源码，只服务 `codis-server-redis8`，也必须被 git 跟踪，直到删除决策落地 |
 | `third_party/` | 本地 replace 的依赖副本（`jemalloc-go`、`rdb`） |
 | `bin/` | 构建产物，`make clean` 直接删除，不要手工编辑 |
 | `scripts/tmp/` | 构建中间产物（含 host 侧默认配置生成用的二进制） |

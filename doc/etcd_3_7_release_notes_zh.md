@@ -52,9 +52,9 @@
 | `ansible/` | **已适配** | 角色变量与模板改为 etcd 连接参数 |
 | `example/` | **已适配** | 示例配置与启动命令按新线再生 |
 | `deploy/Makefile` | **未动** | 按仓库约定本次未改 |
-| `scripts/validation/vlib.py`、`scripts/validation/env/*`（含 `setup_cluster.py`）、`scripts/redis8_local_validation.py` | **已适配** | 统一生成 etcd 3.7 连接配置（`--etcd-config` 连接文件 / 本地单成员 etcd / `--etcd-endpoints` 外部 etcd），不再写旧线 coordinator 配置；2026-11-28 macOS 本地冒烟通过（HEAD `bcfc31e9` + 未提交脚本改动，etcd 3.7.4 darwin-arm64 单成员），**Linux 真机验证待记录**。脚本总表与运行记录见[真机整体功能回归手册](validation/functional_regression_zh.md)（§3 总表、§6 记录，Linux 记录待追加到 §6.5） |
+| `scripts/validation/vlib.py`、`scripts/validation/env/*`（含 `setup_cluster.py`）、`scripts/redis8_local_validation.py` | **已适配** | 统一生成 etcd 3.7 连接配置（`--etcd-config` 连接文件 / 本地单成员 etcd / `--etcd-endpoints` 外部 etcd），不再写旧线 coordinator 配置；2026-11-28 macOS 本地冒烟通过（HEAD `bcfc31e9` + 未提交脚本改动，etcd 3.7.4 darwin-arm64 单成员）；Linux 真机已在 ENV-02（三成员 etcd A6）与 ENV-03（单成员套件全量回归）执行。脚本总表与运行记录见[真机整体功能回归手册](validation/functional_regression_zh.md)（§3 总表、§6.6、§6.7） |
 
-脚本已全部适配 etcd 3.7（不再生成旧线 coordinator 配置）；逐文件状态、一键套件与冒烟清单见[真机整体功能回归手册](validation/functional_regression_zh.md)：2026-11-28 macOS 本地冒烟通过，Linux 真机验证待记录（记录追加在该手册 §6.5）。
+脚本已全部适配 etcd 3.7（不再生成旧线 coordinator 配置）；逐文件状态、一键套件与冒烟清单见[真机整体功能回归手册](validation/functional_regression_zh.md)：2026-11-28 macOS 冒烟通过后，Linux 真机已在 ENV-02（三成员 A6，2026-11-28）与 ENV-03（单成员全量套件，2026-12-04）执行，记录见该手册 §6.2、§6.6、§6.7。
 
 ## 6. 验证状态
 
@@ -76,7 +76,7 @@ A6 已于 **2026-11-28 在 Linux 三成员真机上通过并签收**（华为云
 新线验证脚本的入口是一键套件 `scripts/validation/suite/run_suite.py` 与建群脚本 `scripts/validation/env/setup_cluster.py`（默认自己拉起单成员 etcd 3.7，也可用 `--etcd-endpoints` / `--etcd-config` 接外部 etcd）；第 5 节列出的三个脚本都在这一套里，不再生成旧线 coordinator 配置。运行命令、case 清单与退出码约定见[真机整体功能回归手册](validation/functional_regression_zh.md) §2–§3。
 
 - 证据：`.runtime/realmachine/` 下的 `suite-<run-id>.json` / `suite-<run-id>.md`（本地证据，不入库）。
-- 当前状态：2026-11-28 macOS 本地冒烟通过；Linux 真机验证待记录（记录追加在[手册](validation/functional_regression_zh.md) §6.5）。
+- 当前状态：2026-11-28 macOS 冒烟通过；Linux 真机已在 ENV-02（三成员 A6）与 ENV-03（单成员全量套件）执行，记录见[手册](validation/functional_regression_zh.md) §6.2、§6.6、§6.7。
 
 ## 7. 相关文档
 

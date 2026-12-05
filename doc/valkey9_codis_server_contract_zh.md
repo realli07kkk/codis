@@ -193,6 +193,8 @@ Proxy 规则回顾（`pkg/proxy/mapper.go`）：`opTable` 只有 `Name` 与 `Fla
 | A8 | Go 组件集成 | 建群、添加 server（裸 Valkey 与旧 Redis 8 codis-server 都被准入拒绝，且不会进入复制 / HA 流程）、slot 迁移（迁移前校验）、HA 主从切换、PITR（`valkey-check-aof`）、ACL 同步、数据迁移控制台 scan 模式全流程通过；RedisShake sync 模式对 Valkey 源是唯一允许"部分通过"的项，结果如实记录 | 真机 |
 | A9 | 文档与清理 | 文档改写/改名与索引完成；实施记录与发布说明就位；删除 Redis 8 树；非历史文档中 `grep -r "redis-8.6.3\|codis-server-redis8\|redis8.conf"` 零引用 | 本机 |
 
+> **执行状态（2026-12-04）**：A0–A8 的功能与集成面已在 ENV-03 完成 Linux 真机登记（记录见 [validation/valkey9_codis_server_zh.md](validation/valkey9_codis_server_zh.md)，索引见 [validation/README.md](validation/README.md)）；A6 的 30 分钟长稳压测与性能基线延后。A9 中「删除 Redis 8 树」的动作条件已满足，实际执行时点由负责人决策。
+
 ## 10. 风险
 
 - 内核 API 持续漂移（unstable 已 +330 提交）：锁 tag；每次基线升级重做 §3 对照。

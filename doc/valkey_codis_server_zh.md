@@ -4,7 +4,7 @@
 
 来源：决策与不变量见 [Valkey 9.2 实施契约](valkey9_codis_server_contract_zh.md)（D1–D15、§4、§7、附录 A/B），实际落地与偏差见 [实施记录](valkey9_implementation_record_zh.md)。`extern/redis-8.6.3` 与 `make codis-server-redis8` 只作为**切换期行为基准**保留，见 [Redis 8 Codis Server 扩展（遗留基线）](redis8_codis_server_zh.md)。
 
-验证状态：**macOS 预检通过，Linux 真机验证待完成**（验收表 A0–A8 待登记，见[真机验证索引](validation/README.md)）。macOS 上的构建、Tcl 级与 e2e 冒烟都不计入真机结论。
+验证状态：**2026-12-04 已在 ENV-03 完成 Linux 真机 A0–A8 功能与集成验证**（A6 30 分钟长稳与性能基线延后，见[真机验证记录](validation/valkey9_codis_server_zh.md)与[真机验证索引](validation/README.md)）。macOS 上的构建、Tcl 级与 e2e 冒烟只作预检，不计入真机结论。
 
 ## 概览
 
@@ -57,7 +57,7 @@ Codis 模式固定 1024 slot，与 Valkey Cluster 的 CRC16/16384 是两套独�
 - keyspace：`serverDb.keys` / `serverDb.expires` 是 `kvstore`，Codis 模式以 `slot_count_bits = 10` 加 `KVSTORE_FREE_EMPTY_HASHTABLES` 创建（`createDatabase()` `src/server.c:3053-3071`，tempDb 同样由此创建），per-slot dict 就是主 keyspace。不存在额外的 `hash_slots[1024]` 平行索引。
 - 异步 flush 的复用点：`emptyDbAsync()`（`src/lazyfree.c:217-234`）用同样的 bits 建库并换入新索引；`dbExpandGeneric()` 在 Codis 模式按 `db_size / 1024` 扩容（`src/db.c:2349`），否则 RDB 加载会预分配 1024 个超大 hashtable。
 - tag 规则：key 中第一个 `{...}` 子串是 hash tag，`{}` 空 tag 也算 tag，`{a` 这类不闭合的不算；对 tag 或整 key 做 IEEE CRC32 再 `& 0x3ff`。与 Go 侧 `pkg/proxy/mapper.go` 的 `Hash()`（`crc32.ChecksumIEEE(hashTagOrKey(key)) % 1024`）等价，CRC32 表在 `src/slots.c:30-60`（Valkey 无 `crc32.c`）。
-- `SLOTSHASHKEY` ↔ Go `Hash()` 对拍 1000 个 key（plain / `{tag}:x` / `{}` / 多 tag / unicode / 长 key）在 macOS 预检 `mismatches=0`。
+- `SLOTSHASHKEY` ↔ Go `Hash()` 对拍 1000 个 key（plain / `{tag}:x` / `{}` / 多 tag / unicode / 长 key）在 macOS 预检与 ENV-03 Linux 真机均为 `mismatches=0`（真机证据见 [validation/valkey9_codis_server_zh.md](validation/valkey9_codis_server_zh.md)）。
 
 | 模式 | `slot_count_bits` | slot 空间 | slot 计算 |
 |---|---:|---:|---|
@@ -256,7 +256,7 @@ Dashboard 侧配置键（`rdb_analysis_remote_fetch_enabled` / `_auth` / `_timeo
 - 可选运维能力（`repl-compression`、priority clients、服务端热 key、`maxmemory-scripts`、`extended-redis-compatibility`）默认关闭、随包不开启；开启前需评估资源与兼容性代价。
 - 迁移认证建议配置命名用户（`codis-migration-auth-user` / `-pass`），否则所有迁移连接共用 `requirepass`。
 - RDB 导出默认关闭；开启后必须设置 auth，并依赖网络隔离、TLS 或外层访问控制，限速只是进程级 body 预算。
-- 验证状态：macOS 预检通过，**Linux 真机验证待完成**。A0–A8 的登记与证据放[真机验证索引](validation/README.md)；本地结果不能当作真机结论。
+- 验证状态：**2026-12-04 已在 ENV-03 完成 Linux 真机 A0–A8 功能与集成验证**（见 [validation/valkey9_codis_server_zh.md](validation/valkey9_codis_server_zh.md) 与[真机验证索引](validation/README.md)）；A6 30 分钟长稳压测与性能基线按要求延后。
 
 ## 已知限制
 
@@ -268,5 +268,17 @@ Dashboard 侧配置键（`rdb_analysis_remote_fetch_enabled` / `_auth` / `_timeo
 - Codis 模式不支持 forkless BGSAVE；`bgiteration.c` 的桶判定修正后才可能放开。
 - RDB HTTP 导出默认关闭、只导出 `dbfilename`，不支持 Range、断点续传、压缩、加密，没有独立端口或 TLS 终止；限速不承诺多连接公平。
 - `MSETEX`、`HGETDEL`、`DELEX` 与事务类/Cluster-only 命令不在本次支持范围，见 [unsupported_cmds.md](unsupported_cmds.md)。
+
+## 真机验证脚本
+
+- **脚本路径**：`scripts/validation/valkey/run_valkey_engine.py`（已接入 `suite/run_suite.py` 的 `valkey` 步骤；依赖官方 Python Redis SDK：`pip3 install -r scripts/validation/requirements.txt`）。
+- **执行命令**：
+  ```bash
+  # 配合验证集群跑完整 A0–A8（功能与集成，不含性能与 30 分钟长稳）
+  python3 scripts/validation/valkey/run_valkey_engine.py --cluster <cluster.json>
+  # 仅跑单机引擎项（A0–A6，跳过依赖集群的 A7/A8）
+  python3 scripts/validation/valkey/run_valkey_engine.py --standalone-only
+  ```
+- **覆盖 case（10 项）**：`valkey-a0-config-and-guards`、`valkey-a1-slot-hash-and-tagindex`、`valkey-a1-replication-swapdb`、`valkey-a2-sync-migration-wrapper`、`valkey-a3-async-migration-fence`、`valkey-a4-slotsrestore-types-ttl`、`valkey-a5-mixed-rdb-export-parse`、`valkey-a6-iothreads-coexistence`、`valkey-a7-proxy-valkey-commands`、`valkey-a8-node-admission`。
 
 相关文档：[valkey9_codis_server_contract_zh.md](valkey9_codis_server_contract_zh.md)（契约与验收表）、[valkey9_implementation_record_zh.md](valkey9_implementation_record_zh.md)（实施记录与偏差）、[redis8_codis_server_zh.md](redis8_codis_server_zh.md)（遗留基线）、[rdb_analysis_zh.md](rdb_analysis_zh.md)（dashboard RDB 分析）、[unsupported_cmds.md](unsupported_cmds.md)（proxy 命令边界）、[tutorial_zh.md](tutorial_zh.md)（集群部署与运维）。

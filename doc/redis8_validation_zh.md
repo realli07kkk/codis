@@ -1,6 +1,8 @@
-# Redis 8 验证与切换
+# Redis 8 验证与切换（遗留基线）
 
-当前 `codis-server` 只内置 Redis 8（`extern/redis-8.6.3`）。本文给出 Redis 8 的验证门槛、Linux 正式验证要求和切换手顺；本地 macOS 结果只能证明验证编排与协议协作路径，不能替代 Linux 上的性能、fork/RDB、复制和部署包装结论。
+> **遗留基线文档**：本文的 gate、Linux 正式验证要求与切换手顺针对 `make codis-server-redis8` 产出的 Redis 8.6.3 基线。当前默认引擎是 Valkey 9.2.1，其实机状态见[真机验证索引](validation/README.md)与 [valkey_codis_server_zh.md](valkey_codis_server_zh.md)；Redis 8 树与目标的删除时点由负责人决策。
+
+本文给出 Redis 8 遗留基线的验证门槛、Linux 正式验证要求和切换手顺；本地 macOS 结果只能证明验证编排与协议协作路径，不能替代 Linux 上的性能、fork/RDB、复制和部署包装结论。
 
 历史背景：项目早期曾基于 Redis 3.2 内核；Redis 3 源码、构建目标和兼容性测试已从仓库移除，当前不再提供 Redis 3 fallback。
 
@@ -151,7 +153,7 @@ bin/redis-benchmark -h 127.0.0.1 -p <codis-proxy-port> -t get,set -n <N> -c <C> 
 - 证据：`redis8-gate-<run-id>.json`、`env-<run-id>.json`、`security-audit-<run-id>.json`，默认在 `.runtime/realmachine/`；退出码 0 / 1 / 2 分别对应 passed / failed / blocked|skipped。
 - 一键入口：`../scripts/validation/suite/run_suite.py` 按固定顺序编排 build → redis8-gate → security → setup → 各能力场景 → ha → teardown，产出 `suite-<run-id>.json` 与 `suite-<run-id>.md`；套件给 gate 传 `--skip-build`，所以 gate 的 `build-all` case 记 skipped（操作者主动跳过不降级：gate 顶层仍为 passed，套件步骤显示 passed 并在 notes 注明）。
 - 性能 gate 按要求暂未脚本化：`redis-benchmark` 的参数与执行未入脚本，性能结论仍按上文手工执行并记录（`../scripts/validation/perf/run_benchmark.py` 只记录吞吐 / p99，不判阈值）。
-- 当前状态：2026-11-28 macOS 本地冒烟通过（脚本流程与编排可用），Linux 真机待记录，见 [`validation/functional_regression_zh.md`](validation/functional_regression_zh.md) §6。
+- 当前状态：Redis 8 基线 gate 已在 ENV-01（2026-11-21）与 2026-11-28 Linux 轮次执行；ENV-03（2026-12-04）只跑 Valkey gate（`--gate valkey`），Redis 8 基线未在该轮复验。记录见 [`validation/functional_regression_zh.md`](validation/functional_regression_zh.md) §6。
 - 脚本总索引见 [`../scripts/validation/README.md`](../scripts/validation/README.md)。
 
 ## 相关文档

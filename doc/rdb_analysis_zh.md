@@ -79,4 +79,5 @@ rdb_analysis_remote_fetch_max_concurrent = 1
 - 浏览器：[`../scripts/validation/browser/tests/rdb-analysis.spec.js`](../scripts/validation/browser/tests/rdb-analysis.spec.js)，覆盖 upload 与 remote fetch 两条 FE 入口。
 - 证据：`run_rdb_analysis-<run-id>.json`（默认 `.runtime/realmachine/`），退出码 0 = passed、1 = failed、2 = 仅 blocked / skipped。
 - 实测差异：非法 regex 不是 create 阶段 800，而是 job `status=error`、`error="illegal regex expression: ..."`；导出端在首次 `SAVE` 之前返回 404。
+- 当前状态：2026-12-04 ENV-03 Linux 真机通过（`rdb/run_rdb_analysis.py` 7/7，`VALKEY081` 导出与 dashboard 远程拉取，Valkey 9.2.1）；2026-11-28 macOS 冒烟只作预检。记录见 [validation/functional_regression_zh.md](validation/functional_regression_zh.md) §6.7。
 - 脚本总索引见 [`../scripts/validation/README.md`](../scripts/validation/README.md)。

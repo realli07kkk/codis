@@ -141,4 +141,5 @@ cancel 只是停止后续步骤并终止 `valkey-check-aof` 子进程的信号�
 - 实测差异：`pitr_enabled=false` 时 `/api/topom/pitr/*` 返回 HTTP 800 + `{"Cause":"pitr is disabled"}`，不是 503。
 - 实测差异：非 master / 不存在的 server 不是 create 阶段 800，而是 create 返回 200 + job_id，随后在 `validate` 步失败、`state=failed`；同步拒绝只有 `truncate_ts<=0`、锁冲突、并发上限、`valkey-check-aof` 缺失。
 - 实测差异：`#TS:` 注解只在该秒有写入时产生，`truncate_ts=int(time.time())` 在空闲 ≥ 1s 后会落在最后 segment 区间之外；脚本用 before → marker → ts → after → marker 构造，或取区间 max。
+- 当前状态：2026-12-04 ENV-03 Linux 真机通过（`pitr/run_pitr.py` 11 passed / 1 固定 skip，`valkey-check-aof` 真机截断，Valkey 9.2.1）；2026-11-28 macOS 冒烟只作预检。记录见 [validation/functional_regression_zh.md](validation/functional_regression_zh.md) §6.7。
 - 脚本总索引见 [`../scripts/validation/README.md`](../scripts/validation/README.md)。

@@ -89,7 +89,7 @@ flowchart LR
 ### 构建与发布层
 
 - `go.mod` 声明 `go 1.26.1` 和 `toolchain go1.27.4`。Go 组件的构建与测试都使用 Go modules，`cgo_jemalloc` 依赖通过 `replace github.com/spinlock/jemalloc-go => ./third_party/jemalloc-go` 指向仓库内的模块。
-- `Makefile` 产出 `codis-dashboard`、`codis-proxy`、`codis-admin`、`codis-ha`、`codis-fe`、`codis-shake` 和嵌入式 `codis-server`，并刷新 tracked 的 `config/dashboard.toml`、`config/proxy.toml`、`config/valkey.conf`、`config/sentinel.conf`；默认 `make`/`make codis-server` 从 `extern/valkey-9.2.1` 构建正式 Valkey 9.2.1 Codis Server，复制为 `bin/codis-server`、`bin/valkey-cli`、`bin/valkey-benchmark`、`bin/valkey-sentinel`；Redis 8.6.3 基线仅保留 `make codis-server-redis8`（Linux 验收后删除）。
+- `Makefile` 产出 `codis-dashboard`、`codis-proxy`、`codis-admin`、`codis-ha`、`codis-fe`、`codis-shake` 和嵌入式 `codis-server`，并刷新 tracked 的 `config/dashboard.toml`、`config/proxy.toml`、`config/valkey.conf`、`config/sentinel.conf`；默认 `make`/`make codis-server` 从 `extern/valkey-9.2.1` 构建正式 Valkey 9.2.1 Codis Server，复制为 `bin/codis-server`、`bin/valkey-cli`、`bin/valkey-benchmark`、`bin/valkey-sentinel`；Redis 8.6.3 基线仅保留 `make codis-server-redis8`（A0–A8 已于 ENV-03 登记，删除时点待负责人决策）。
 - 显式平台矩阵：`make build-platforms` / `make release-platforms`，默认 `TARGET_PLATFORMS` 为 `darwin/arm64 linux/amd64 linux/arm64`，产物落在 `bin/<os>-<arch>/`；`build-platform-artifact` 先做 target allowlist、unsafe label 校验与 C/cgo cross toolchain guard，非 host full build 缺少 `ALLOW_CROSS_FULL_BUILD=1` 与对应 `PLATFORM_CC_<os>_<arch>` 时 fail-fast。`build-no-redis-platform` 只产出 `bin/<os>-<arch>-no-redis/` 下的 Go 入口、FE assets 和配置副本，不构建 Redis Server 与 helper，也不承诺纯 Go（非 jemalloc allocator 路径仍使用 cgo）。
 - 版本元数据由 `pkg/utils/version.go` 提供 clean checkout 兜底，`version` 脚本生成 `bin/version` 与 `bin/version.ldflags`，Makefile 通过 `-ldflags -X` 注入；本地示例入口为 `example/server.py`。
 
@@ -242,7 +242,7 @@ flowchart LR
 - 数据迁移控制台（`pkg/migration` + `pkg/shake` + `codis-shake`）不在 proxy 请求路径中，也不经过 coordinator：Codis 源端/目标端都直连 codis-server，因为 proxy 不允许 `RESTORE`、`SCAN`、`PSYNC`，且 proxy 默认不提供 `CLUSTER NODES`（只有启用 `cluster_nodes_compat` 时才返回伪节点清单）。
 - Codis 端拓扑是创建任务时的静态快照（Group Master + 1024 slot 归属），之后不会被跟随；迁移期间不要做 slot 迁移/重平衡或 failover，拓扑变化会导致迁移到错误分片或任务失败。
 - 数据迁移任务不支持断点续传：dashboard 重启后运行中的任务被标记 `failed`，需要重新创建；任务记录只保存在 dashboard 本地 workspace，不写 coordinator。
-- 默认 `make`/`make codis-server` 构建内嵌 Valkey 9.2.1 Codis Server，`config/valkey.conf` 显式 `codis-enabled yes`，但仍不启用 Valkey Cluster 协议；`make codis-server-redis8` 是保留的遗留基线目标（独立配方、`config/redis8.conf`/`sentinel8.conf`），Linux A0–A8 登记后删除。
+- 默认 `make`/`make codis-server` 构建内嵌 Valkey 9.2.1 Codis Server，`config/valkey.conf` 显式 `codis-enabled yes`，但仍不启用 Valkey Cluster 协议；`make codis-server-redis8` 是保留的遗留基线目标（独立配方、`config/redis8.conf`/`sentinel8.conf`），A0–A8 已于 ENV-03 登记，删除时点待负责人决策。
 - 本地 macOS validation gate 不产出性能、fork/RDB、复制或网络栈的正式结论；所有 throughput/latency、RDB/fork、replication 和生产 cutover 判断以 Linux 验证为准（见[真机验证索引](validation/README.md)）。
 
 ### 配置管理与运维语义
@@ -283,7 +283,7 @@ flowchart LR
 
 codis-ha 的整体功能验证由 [`../scripts/validation/ha/run_ha.py`](../scripts/validation/ha/run_ha.py) 覆盖，4 个 case：`ha-precheck`（各组有副本且 synced、dashboard 应答、`bin/codis-ha` 就位）、`ha-process-starts`（进程启动并发现 dashboard）、`ha-promotes-replica`（SIGKILL master 后副本提升，实测 2.6–3.6s，proxy 恢复读写）、`ha-restores-topology`（宕掉的 master 以副本身份拉回并重新 synced）。运行 `python3 scripts/validation/ha/run_ha.py --cluster <cluster.json>`，或直接用一键套件 `scripts/validation/suite/run_suite.py`（ha 是最后一步）。
 
-恢复拓扑前必须先停 codis-ha：它会把重同步中的副本 `group-del`，所以 `ha-restores-topology` 自己先停 ha 再恢复。该脚本会 SIGKILL 一个 Group Master，只能对一次性验证集群跑；多副本选择策略、dashboard 的 server/proxy 修复路径与 coordinator 故障注入不在它的范围。当前状态：2026-11-28 macOS 本地冒烟通过；Linux 真机记录见 [validation/functional_regression_zh.md](validation/functional_regression_zh.md) §6，Linux 真机待记录（第 6.5 节待追加）。
+恢复拓扑前必须先停 codis-ha：它会把重同步中的副本 `group-del`，所以 `ha-restores-topology` 自己先停 ha 再恢复。该脚本会 SIGKILL 一个 Group Master，只能对一次性验证集群跑；多副本选择策略、dashboard 的 server/proxy 修复路径与 coordinator 故障注入不在它的范围。当前状态：2026-12-04 ENV-03 Linux 真机通过（`ha/run_ha.py` 4/4，含 SIGKILL Valkey master 自动提升与拓扑恢复）；2026-11-28 macOS 冒烟只作预检。记录见 [validation/functional_regression_zh.md](validation/functional_regression_zh.md) §6.7。
 
 ## 相关文档
 

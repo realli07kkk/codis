@@ -20,15 +20,15 @@
 | P1 引擎：纯导入 / 构建切换 / 批次 1–5 | 完成（含各批审阅修正） | `3334c550` `4252699b` `fcf9c09e` `b4c8f06a` `caf70d0b` `249dc294` `07138c8d` `84e837d7` |
 | P2 Go 侧与工具链 | 完成（含负责人四处修正） | `5fb7389e` `7e0d91fc` `f6d8e253` `2e15518b` `27692304` |
 | P3 文档 | 完成 | `611ed50d`（`valkey_codis_server_zh.md` 及索引/教程/边界/构建/架构/unsupported/AGENTS.md）；`bb97e47c`（proxy stream 表删 `XCFGSET`/`XIDMPRECORD`） |
-| **Linux 真机验证 A0–A8** | **未开始——单独起会话执行；本文所有 macOS 结果只是预检，不计入验收** | — |
-| 验收后收尾 | 未开始（依赖 Linux 验收登记） | — |
+| **Linux 真机验证 A0–A8** | **功能与集成通过（2026-12-04，ENV-03）**；详见 [valkey9_codis_server_zh.md](validation/valkey9_codis_server_zh.md)（A6 30 分钟长稳与性能基线按要求延后） | 真机修复：`slots_async.c`（`alsoPropagate` 执行单元刷出）、`pkg/proxy/mapper.go`（`HELLO` 拒绝） |
+| 验收后收尾 | 待负责人拍板是否立即删除 `extern/redis-8.6.3/` | — |
 
 实施分支 `valkey9-codis-server` 自 `master`（停在导入提交 `3334c550`）切出；默认引擎切换随本分支整体合入主线。
 
 ### 未闭环事项
 
-1. **Linux 真机验证 A0–A8**（唯一硬门禁）：`python3 scripts/validation/suite/run_suite.py`（默认 Valkey gate；`--list` 看计划，`--baseline redis8` 走 legacy 基线），按 `doc/validation/README.md` 的证据约定新建 `doc/validation/valkey9_codis_server_zh.md` 登记环境字段与证据，并把该文件与本文「验收表状态」改为真实结果。重点场景：大 group 的 BGSAVE/全量同步下 tag 索引一致性（A1）、同步/异步迁移在真实网络下的握手分步与 ACK 中途失败（A3/A4）、`io-threads 4` 下导出与迁移并存（A3/A6）、dashboard 远程拉取与分析真机大文件（A5）、proxy 14 条命令真机 e2e（A7）、shake 真机 sync 全量编排（A8）。
-2. **验收后收尾**：删除 `extern/redis-8.6.3/`、`make codis-server-redis8` 目标与 `config/redis8.conf`/`sentinel8.conf`、`--baseline redis8` gate 与 `scripts/redis8_local_validation.py`、`doc/redis8_codis_server_zh.md`/`redis8_validation_zh.md`；`third_party/rdb` 的 `REDIS` 魔数分支按契约保留与否再定；`ansible` role 目录/inventory 名与 `{{ workdir }}/redis_{{ port }}` pidfile 命名统一改 valkey。
+1. **Linux 真机验证 A0–A8（功能与集成已登记，ENV-03）**：2026-12-04 已在 Linux（Ubuntu 22.04.5 x86_64，Go 1.27.4，jemalloc-5.3.0）完成全量脚本回归（`valkey/run_valkey_engine.py` 10/10、全量功能套件 105 passed / 1 既有 Linux flaky `TestACLDBUnboundUserSelectTakesEffect`、FE 远端直连 10/10），详见 [valkey9_codis_server_zh.md](validation/valkey9_codis_server_zh.md)。验证期间发现并修复两处真实缺陷：`slots_async.c` 异步迁移完成回调缺少 `enterExecutionUnit/exitExecutionUnit` + `postExecutionUnitOperations()` 触发 `blocked.c:431` 断言中止；`pkg/proxy/mapper.go` 未禁止 `HELLO` 导致新版 SDK 透传 `HELLO 3` 污染 RESP2 后端连接。**仍未跑**：A6 30 分钟长稳压测与性能基线（本轮按要求跳过性能测试）、跨机网络布局、`linux/arm64`。
+2. **验收后收尾（是否立即执行待负责人拍板）**：删除 `extern/redis-8.6.3/`、`make codis-server-redis8` 目标与 `config/redis8.conf`/`sentinel8.conf`、`--baseline redis8` gate 与 `scripts/redis8_local_validation.py`、`doc/redis8_codis_server_zh.md`/`redis8_validation_zh.md`；`third_party/rdb` 的 `REDIS` 魔数分支按契约保留与否再定；`ansible` role 目录/inventory 名与 `{{ workdir }}/redis_{{ port }}` pidfile 命名统一改 valkey。
 3. **已知缺口（不阻塞验收）**：proxy 14 条命令的 `ForwardSync`/`ForwardSemiAsync` 两条迁移路径断言（A7 部分）；shake 的 sentinel/cluster 读取器、`PreferReplica`、diskless EOF 帧 sync（A8 部分）；standalone 守卫实际覆盖 22/25（`SLOTSHASHKEY`、`SLOTSRESTORE`、`SLOTSMGRT-EXEC-WRAPPER` 不报 `codis mode is disabled`，已在行为文档标注）；forkless 在 Codis 模式被拒（`bgiteration.c` 桶判定未修，不推荐）。
 4. 沙箱限制备注：`make gotest` 在本机沙箱因禁止绑定 loopback 无法整套通过，各包测试已分别运行通过；真机以 `make gotest` 整套为准。
 
@@ -261,7 +261,7 @@
 
 ### 下一步
 
-P2 已完成（见下节与进度总览）；当前唯一下一步是 Linux 真机验证 A0–A8，之后执行验收后收尾。
+P2 已完成（见下节与进度总览）；Linux 真机 A0–A8 已于 ENV-03（2026-12-04）完成功能与集成登记，剩余动作是验收后收尾（`extern/redis-8.6.3/` 遗留树的删除时点待负责人决策）。
 
 ## P2 Go 侧与工具链（已提交，见进度总览）
 
@@ -315,7 +315,7 @@ P2 已完成（见下节与进度总览）；当前唯一下一步是 Linux 真�
 
 - 新增 `doc/valkey_codis_server_zh.md`（当前引擎的行为/运维文档：配置面、slot 模型、tag 索引、25 条命令真实签名、同步/异步迁移语义、ACL、RDB HTTP 导出、IO 线程钉定、与 Redis 8 的差异清单、运维提示、已知限制），`doc/README.md` 索引切换并把 `redis8_codis_server_zh.md` 标为切换期基线；后者仅加一行表头注记。
 - `AGENTS.md`：内嵌引擎改为 Valkey 9.2.1（`extern/valkey-9.2.1/`），构建增加 `python3` 要求，Redis 8 树与 `make codis-server-redis8` 标注为 Linux 验收前保留的 legacy 基线。
-- `doc/unsupported_cmds.md`（14 条新命令已支持、`MSETEX` 显式拒绝、`HGETDEL`/`DELEX` 仍不支持）、`tutorial_zh/en.md`（产物名）、`capability_boundaries_zh.md`（Valkey 9.2.1；验证状态只写 macOS 预检、Linux 待验证；列出已知缺口）、`build_and_release_zh.md`（工具链含 python3、两个构建目标、默认 gate）、`architecture_zh.md`（代码地图指向 Valkey 树与 Codis 源文件）、`doc/validation/README.md`（Valkey 引擎行：macOS 预检、A0–A8 待登记）、`codis_acl_zh.md`（配置文件名一行）。
+- `doc/unsupported_cmds.md`（14 条新命令已支持、`MSETEX` 显式拒绝、`HGETDEL`/`DELEX` 仍不支持）、`tutorial_zh/en.md`（产物名）、`capability_boundaries_zh.md`（Valkey 9.2.1；P3 当时只写 macOS 预检，ENV-03 后已更新为 Linux 真机结果；列出已知缺口）、`build_and_release_zh.md`（工具链含 python3、两个构建目标、默认 gate）、`architecture_zh.md`（代码地图指向 Valkey 树与 Codis 源文件）、`doc/validation/README.md`（Valkey 引擎行：P3 当时为 macOS 预检、A0–A8 待登记，ENV-03 后已回填真机结果）、`codis_acl_zh.md`（配置文件名一行）。
 - 顺带按契约 §7 从 proxy stream 表删除 `XCFGSET`、`XIDMPRECORD`（Valkey 9.2.1 无此命令；`XACKDEL`/`XDELEX` 仍存在，保留）。
 - 文档与代码的差异以代码为准并已标注：standalone 守卫实际覆盖 22/25（`SLOTSHASHKEY`、`SLOTSRESTORE`、`SLOTSMGRT-EXEC-WRAPPER` 不报 `codis mode is disabled`）；`PHSCAN`/`PHPATHSCAN` 为 `FlagMasterOnly`。
 
@@ -323,14 +323,14 @@ P2 已完成（见下节与进度总览）；当前唯一下一步是 Linux 真�
 
 | 编号 | 状态 | 说明 |
 |---|---|---|
-| A0 | 预检部分通过 | macOS：构建、版本断言、`codis-enabled yes` 启动、互斥报错、`CONFIG GET/SET/REWRITE`；Linux 真机待验证 |
-| A1 | 预检部分通过 | 桶位校验 + tag 索引生命周期（含 SWAPDB / 全量同步 tempDb 交换 / discardTempDb）在 macOS 通过；`SLOTSHASHKEY`↔Go `Hash()` 1000 key 对拍（批次 3）macOS 预检通过；Linux 真机待验证 |
-| A4 | 预检部分通过 | 7 种类型 `SLOTSRESTORE`（含 field TTL / btree zset / Path Hash）在 macOS 通过；Linux 真机待验证 |
-| A6 | 预检部分通过 | RDB HTTP 导出字节兼容、限速、`io-threads 4` 下与 RESP 流量及异步迁移并存在 macOS 通过；Linux 真机待验证 |
-| A3 | 预检部分通过 | 异步家族全链路、ACK 中途失败不删源、key-aware 围栏、`io-threads 4` 在 macOS 通过；Linux 真机待验证 |
-| A2 | 预检通过（macOS） | wrapper 四种 status（含 key-aware `1`）齐备 |
-| A5 | 预检通过（macOS） | `third_party/rdb` 解析混合类型 Valkey v81 夹具（含 `HASH_2`、Path Hash、btree 落盘为 `ZSET_2`）计数正确；Linux 真机待验证 |
-| A7 | 预检部分通过 | proxy 14 条命令路由与 `MSETEX` 拒绝单测通过；两条迁移路径断言待 P3 |
-| A8 | 预检部分通过 | shake scan PASS；sync：RDB 加载→重放、真实 `SyncStandaloneReader` PSYNC 全量 + 增量追平、生产 worker 双分片落点与 key 过滤均 PASS；sentinel/cluster 读取器、`PreferReplica`、diskless EOF 帧未验证；Linux 真机待验证 |
-| A9 | 未开始 | Linux 真机 `scripts/validation` 套件整体登记，单独起会话 |
-| A0–A8 真机 | 未开始 | 全部只有 macOS 预检；Linux 真机验证单独起会话，结果登记 `doc/validation/valkey9_codis_server_zh.md` 后回填本表 |
+| A0 | **Linux 通过（ENV-03）** | Linux 原生 `make build-all`（`Valkey server v=9.2.1 malloc=jemalloc-5.3.0`、工作树零污染）、`valkey-a0-config-and-guards` 通过（6 项默认值、immutable 拒绝、`CONFIG REWRITE` 重启重载、3 项互斥守卫） |
+| A1 | **Linux 通过（ENV-03）** | `valkey-a1-slot-hash-and-tagindex`（1000-key 对拍 `mismatches=0`、DB 15、`SWAPDB`/`RELOAD`/`FLUSHDB ASYNC`）与 `valkey-a1-replication-swapdb`（`repl-diskless-load swapdb` 全量同步后 `OK keys=700 tagged=600`）全过 |
+| A2 | **Linux 通过（ENV-03）** | `valkey-a2-sync-migration-wrapper`（同步迁移全家族、目标 AUTH/SELECT 失败保源、wrapper -1/0/2）与 `e2e-local` sync 路径通过 |
+| A3 | **Linux 通过（ENV-03）** | `valkey-a3-async-migration-fence`（全家族、`-DUMP`、key-aware 围栏 `1/1/2`、目标 `SIGKILL` 中断保源 60/60）与 `cluster` 32-slot 带负载迁移全绿；修复 `slots_async.c` 传播队列刷新后 0 崩溃 |
+| A4 | **Linux 通过（ENV-03）** | `valkey-a4-slotsrestore-types-ttl`（7 种对象含 HFE/`btree` zset/Path Hash、重复 key 覆盖、损坏 payload 报错存活、AOF 重放前后 `PEXPIRETIME` 差值为 0）通过 |
+| A5 | **Linux 通过（ENV-03）** | `valkey-a5-mixed-rdb-export-parse`（`VALKEY081`、1.57MB sha256 一致、`valkey-check-rdb`、限速 `0.007s→2.026s`、混合 v81 样本 `objects_read=14`）与 `rdb/run_rdb_analysis.py` 7/7 通过 |
+| A6 | **Linux 部分通过（ENV-03）** | `valkey-a6-iothreads-coexistence`：`io-threads 4`、`io_threads_active=1` 下并发 HTTP 导出 + RESP 读写 + 400 key 异步迁移 + PubSub 收发 0 错、`SLOTSCHECK` OK；30 分钟长稳压测本轮按要求跳过 |
+| A7 | **Linux 通过（ENV-03）** | `valkey-a7-proxy-valkey-commands`（14 条新命令路由与 slot 迁移回读、`MSETEX` 拒绝）通过；真机补充 `HELLO` 拒绝防止新版 SDK 污染 RESP2 后端连接；`ForwardSync`/`ForwardSemiAsync` 单测断言仍待补 |
+| A8 | **Linux 通过（功能，ENV-03）** | `valkey-a8-node-admission`（裸 Valkey 准入拒绝、`valkey_version=9.2.1`）与全量套件 `cluster`/`proxy`/`acl`/`qps`/`pitr`(`valkey-check-aof`)/`rdb`/`migration`(scan/rdb/sync)/`ha` + FE 远端直连全绿；shake sentinel/cluster 读取器、`PreferReplica`、diskless EOF 帧未验证 |
+| A9 | 进行中 | 文档索引与 Linux 验收记录 [valkey9_codis_server_zh.md](validation/valkey9_codis_server_zh.md) 已落盘；删除 `extern/redis-8.6.3/` 遗留树待负责人确认后执行 |
+| A0–A8 真机 | **功能与集成已登记（ENV-03）** | 详见 [valkey9_codis_server_zh.md](validation/valkey9_codis_server_zh.md)；A6 30 分钟长稳压测、性能基线、`linux/arm64` 与多机跨网段待后续专项窗口 |
