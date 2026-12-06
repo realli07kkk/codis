@@ -38,7 +38,7 @@ flowchart LR
   - dashboard 关闭（`Topom.Close` → `DataMigrationManager.Close`）：对非终态任务打 shutdown 标记后**并行**向所有 worker 发 SIGTERM，宽限只有 5 秒，超时 SIGKILL 后再等最多 5 秒；所有 worker 同时停止，因此总耗时最多约 10 秒，与任务数无关（不是“任务数 × 5 秒”），终态记为 `failed`（见“终态判定”）。
   - API stop 路径下，超过宽限期被 SIGKILL 的任务仍记为 `stopped`，`error` 写明 `worker stopped with exit code -1`。
 - 孤儿保护：worker 每 5 秒检查一次 `parent_pid`。检测到 dashboard 退出后，worker 发起取消并按优雅停止流程排空已入队写入。
-- 为什么不在 dashboard 进程内直接调用 RedisShake：RedisShake 是“一个进程一个任务”的模型，全局 `config.Opt` / status 状态、任何致命错误 `log.Panicf → os.Exit(1)`、`ChdirAndAcquireFileLock` 切换工作目录并用 `pid.lockfile` 加锁、scan_reader 预分配 1 亿 key 的队列，都不适合共享 dashboard 进程。
+- 为什么不在 dashboard 进程内直接调用 RedisShake：RedisShake 是“一个进程一个任务”的模型，全局 `config.Opt` / status 状态、任何致命错误 `log.Panicf → os.Exit(1)`、`ChdirAndAcquireFileLock` 切换工作目录并用 `pid.lockfile` 加锁、scan_reader 持有每分片有界的 dump 队列（默认 65536 key），都不适合共享 dashboard 进程。
 
 任务目录布局：
 
@@ -54,7 +54,7 @@ flowchart LR
 
 `jobs/<id>/`、`jobs/` 与 workspace 根目录都按 0700 创建，整个 workspace 目录树只有 dashboard 运行账户能进入；因此即使 `shake.log` 以 0666 & ~umask 创建、其他用户能看到它的权限位，也读不到目录里的任何内容。已存在的目录不会被重新 chmod，需要时自行收紧。
 
-`spec.json` 是 `pkg/migration.Spec` 的 JSON：`id`、`name`、`mode`、`source` / `target`（内部 `kind` 为 `standalone` / `cluster` / `static`，含地址、凭据、`shards` 与 slot 区间）、`filter`、`advanced`（`restore_behavior`、`target_redis_max_qps`、`pipeline_count_limit`、`empty_db_before_sync`、`status_port`、`log_level = info`）和 `parent_pid`；API 层的 `kind = codis` 在 spec 里落成 `static`（显式分片列表）。
+`spec.json` 是 `pkg/migration.Spec` 的 JSON：`id`、`name`、`mode`、`source` / `target`（内部 `kind` 为 `standalone` / `cluster` / `static`，含地址、凭据、`shards` 与 slot 区间）、`filter`、`advanced` 和 `parent_pid`；API 层的 `kind = codis` 在 spec 里落成 `static`（显式分片列表）。`advanced` 含 `restore_behavior`、`target_redis_max_qps`、`pipeline_count_limit`、`empty_db_before_sync`、`status_port`、`log_level = info`，以及读取/写入调优字段 `scan_count`、`scan_dump_parallel`、`scan_queue_size`、`writer_parallel`、`stream_rdb`、`redis_client_buffer_size`（其中 `redis_client_buffer_size` 不在 dashboard 创建请求里，dashboard 生成的 spec 不会设置它；见下文“配置项”与“读写端调优与保序”）。
 
 ## 支持矩阵
 
@@ -80,6 +80,54 @@ flowchart LR
 - `codis` 端会忽略请求里的 `address` 字段（只使用 `shards` 或当前拓扑），`prefer_replica` 对 `codis` 端无效（只对 standalone / cluster 生效）。
 - `rdb` 在实现上复用 sync reader，只是把 AOF 同步关掉，因此仍然需要源端支持 PSYNC。
 - 写入路径按 RedisShake 的命令表识别 key。表里未登记的命令（以及模块命令）会被当成“无 key”命令**广播到所有分片**，可能重复写入；多 key 命令的 key 落在不同分片时按上游 CROSSSLOT 语义 `log.Panicf`。
+
+## 读写端调优与保序
+
+以下字段属于 `spec.advanced`，由 dashboard 创建请求透传（`redis_client_buffer_size` 例外，见下）。`0` 或缺省保持 reader / writer 默认值，负值在 `Spec.Validate` 被拒绝。
+
+| 字段 | 默认 | 语义 |
+| --- | --- | --- |
+| `scan_count` | `2000` | SCAN 每次游标往返的 COUNT 提示（`pkg/shake/reader/scan_standalone_reader.go:27-29,59-60`） |
+| `scan_queue_size` | `65536` | scan reader 每分片有界 dump 队列的 key 数，约数 MB，替代了旧的 1 亿容量队列（`pkg/shake/reader/scan_standalone_reader.go:30-33,61-64`） |
+| `scan_dump_parallel` | `4` | 并行执行 DUMP/PTTL 的连接数，上限 16（`pkg/shake/reader/scan_standalone_reader.go:34-38,65-67`） |
+| `writer_parallel` | `4` | 每目标分片的有序写连接数，取值 1..16；0 保持默认（`pkg/shake/writer/redis_standalone_writer.go:21-25,52-55,388-397`；`pkg/migration/spec.go:304-312`） |
+| `stream_rdb` | 按模式 | K6 流式 RDB：`rdb` 模式默认开，`sync` 模式默认关；显式 true/false 覆盖（`pkg/migration/spec.go:124-129`；`pkg/shake/reader/sync_standalone_stream.go:285-299`） |
+| `redis_client_buffer_size` | `256 KiB` | 每条 Redis 连接双向 bufio 大小；上限 1 MiB，非正值回退 256 KiB。dashboard 创建请求不暴露该字段，只有 spec.json 的 `advanced` 能设置（`pkg/shake/config/config.go:78-83`；`pkg/shake/client/redis.go:24-28,50-78`；`pkg/topom/topom_data_migration.go:274-296` 无该字段） |
+
+`scan` 模式的读取路径：
+
+- SCAN 游标按 `scan_count` 批量取 key，DUMP/PTTL 由 `scan_dump_parallel` 条连接并行执行，每条连接一次最多批量发送 256 个 key 的 DUMP/PTTL（`pkg/shake/reader/scan_standalone_reader.go:39-42`）。
+- 队列是有界的 `chan dbKey`（typed，不做 `interface{}` 装箱）。队列满时生产者（SCAN 循环）阻塞，因此内存上界由 `scan_queue_size` 决定，而不是把整个 keyspace 预分配进内存（`pkg/shake/reader/scan_standalone_reader.go:96-160`）。
+
+`rdb` / `sync` 模式的流式 RDB（K6）：
+
+- 开启时网络收到的 RDB 字节通过默认 64 MiB 的有界内存管道直接送入 `rdb.NewLoader`，不再先整份落盘再重读，省掉两倍磁盘 I/O（`pkg/shake/reader/sync_standalone_stream.go:1-16,32-40`）。
+- 解析器跟不上时，接收端在默认 5 秒的 stall 超时后把剩余字节追加写入受控临时文件，并由 feeder 把“已缓冲前缀 + 落盘后缀”拼成同一字节流继续解析；这是无损的自动落盘回退。平台无法用 `/dev/fd/<n>` 暴露管道（或建管道失败）时同样回退经典落盘路径（`pkg/shake/reader/sync_standalone_stream.go:114-116,195-283,317-371`）。
+- 相关配置是 `stream_rdb`、`stream_rdb_buffer_bytes`（默认 67108864）与 `stream_rdb_stall_timeout_secs`（默认 5）（`pkg/shake/config/config.go:89-102`）。
+
+写入端（K5）：
+
+- 单 key 命令按 `FNV-1a(key) % writer_parallel` 固定到一条车道，同一个 key 永远走同一条连接，因此同 key 严格 FIFO（`pkg/shake/writer/redis_standalone_writer.go:52-55,459-470`）。
+- 四类顺序敏感边界分别处理（“排空”指等待本目标分片全部车道 Flush 并收完全部 inflight 应答）：
+  1. 无 key 全局命令（`FLUSHALL` / `FLUSHDB` / `SWAPDB` / `SCRIPT` 等）；
+  2. key 落在不同车道的多 key 命令（`MSET` / `DEL` / `RENAME` 等）；
+  3. DB 切换：每条车道独立维护 `currentDB`，在车道内单独 `SELECT`，不需要全局栅栏；
+  4. RDB → AOF 阶段边界：sync reader 在 RDB 全部发出后插入 `BarrierEntry`，writer 收到后排空全部车道，保证增量 AOF 不会先于全量 RESTORE 生效。
+  代码位置：`pkg/shake/writer/redis_standalone_writer.go:206-220,476-537`（`switchDbTo`、`route`、`processWrite` 的四类分支）；`pkg/shake/reader/sync_standalone_reader.go:217-249`。
+- 周期保活 PING 在车道间轮询（不固定 0 号车道），且不触发全局栅栏；它不改变 keyspace，因此不破坏上述顺序（`pkg/shake/writer/redis_standalone_writer.go:511-526`；`pkg/migration/worker.go:256-260`）。
+- 明确**不使用 `CLIENT REPLY OFF`**：`off_reply` 仅保留兼容，配置后只打印告警并被忽略；writer 始终校验每条回复，`Close()` 始终等待全部车道排空（`pkg/shake/writer/redis_standalone_writer.go:46-50,335-356,419-435`）。
+
+限速：
+
+- 每个目标分片只有一个 `shardRateLimiter`，由该分片的全部 `writer_parallel` 条车道共享；配置的 `target_redis_max_qps` 是**整个分片**的上限，不会乘以车道数（`pkg/shake/writer/redis_standalone_writer.go:406-414`；`pkg/shake/writer/shard_rate_limiter.go:8-13,30-40`）。
+- 车道按小批量从共享虚拟时间线借用 slot，批量大小随 QPS 自适应（低频时为 1，高频时最多 16），避免低 QPS 下单条车道长时间占住预算（`pkg/shake/writer/shard_rate_limiter.go:42-59,78-116`）。
+- 显式 0（手写 spec.json 的 `target_redis_max_qps: 0` 或字符串 `"unlimited"`）表示**不限速**，限速器为 nil、wait 直接返回；缺省则保留 300000。注意 dashboard 创建请求里该字段是普通 int、无法表达“显式 0”，因此通过 console 传 `0` 仍然表示保留默认 300000（`pkg/shake/writer/shard_rate_limiter.go:61-67`；`pkg/migration/spec.go:91-108,149-175,232-238`；`pkg/topom/topom_data_migration.go:281-283`）。
+
+K3 的 slot 计算：
+
+- worker 只为每个 key 计算 CRC16 slot（`e.ComputeSlots()`），当且仅当满足任一条件：目标是原生 Redis Cluster、配置了 slot 过滤器（`filter.allow_slot` / `filter.block_slot`）、或配置了 Lua function（`filter.function`）。standalone / Codis 静态目标在这三者都不满足时只解析 argv，不计算 CRC16（`pkg/migration/worker.go:96-111,125-128`）。
+- `allow_slot` / `block_slot` / `function` 是 RedisShake 原生配置项，Codis 创建请求与 `pkg/migration.Filter` 都不暴露它们（`pkg/migration/spec.go:78-86`），所以 console 任务实际上只在目标是原生 `cluster` 时计算 CRC16。
+- Codis 静态目标的路由用的是 `CodisSlot(key)`（CRC32）而不是 CRC16，因此它不构成需要 CRC16 slot 的条件（`pkg/migration/worker.go:96-102`；`pkg/migration/topology.go:18-23`）。
 
 ## 配置项
 
@@ -160,9 +208,14 @@ data_migration_max_jobs_retained = 50
 | `shards` | 仅 `codis` 使用：`[{address, slot_start, slot_end}]`。目标端必须无重叠地覆盖 0..1023；源端只校验地址，slot 字段不参与校验 |
 | `filter` | `allow_key_prefix`、`block_key_prefix`、`allow_db`、`block_db`、`allow_command`、`block_command`（RedisShake 过滤器原样生效） |
 | `restore_behavior` | `rewrite`（默认）、`skip`、`panic`，控制 `RESTORE` 遇到同名 key 的行为 |
-| `target_redis_max_qps` | 目标端 QPS 上限；`0` 或缺省表示不覆盖 RedisShake 默认值 300000 |
+| `target_redis_max_qps` | 每个目标分片所有写车道共享的 QPS 上限；`0` 或缺省表示不覆盖默认值 300000。dashboard 请求是普通 int，无法表达“显式 0 = 不限速”，该语义只对 spec.json 生效（见“读写端调优与保序”） |
 | `pipeline_count_limit` | writer pipeline 上限；`0` 或缺省表示不覆盖默认值 1024 |
 | `empty_db_before_sync` | 任务写入前向目标发送一次 `FLUSHALL`；默认关闭 |
+| `scan_count` | `scan` 模式的 SCAN COUNT；`0`/缺省 = 2000 |
+| `scan_dump_parallel` | `scan` 模式的 DUMP/PTTL 连接数；`0`/缺省 = 4，上限 16 |
+| `scan_queue_size` | `scan` 模式每分片 dump 队列容量；`0`/缺省 = 65536 |
+| `writer_parallel` | 每目标分片有序写连接数；`0`/缺省 = 4，取值 1..16 |
+| `stream_rdb` | K6 流式 RDB；缺省按模式（`rdb` 开、`sync` 关），`true`/`false` 显式覆盖 |
 
 创建校验规则（全部在 dashboard 侧完成，失败不创建 job、不写任务目录）：
 
@@ -176,6 +229,9 @@ data_migration_max_jobs_retained = 50
 - `codis` + `manual`：`shards` 至少一个；地址必须是 `host:port` 且不重复（`duplicate shard address x`）；目标端必须无重叠地覆盖 0..1023（`slot N is not covered by any shard` / `slot N is owned by both A and B`）。
 - `restore_behavior` 不在 `rewrite|skip|panic` → `invalid restore_behavior "x"`。
 - `target_redis_max_qps` / `pipeline_count_limit` 为负 → `advanced limits must not be negative`（`ncpu` 不在创建请求里，固定为 0）。
+- `scan_count` / `scan_dump_parallel` / `scan_queue_size` 为负 → `advanced scan limits must not be negative`。
+- `writer_parallel` 不在 0..16 → `invalid writer_parallel N (valid values are 1..16, 0 keeps the default)`。
+- `redis_client_buffer_size` 为负 → `invalid redis_client_buffer_size N`；该字段只在 spec.json 的 `advanced` 生效，创建请求不暴露它。
 
 请求示例（Codis → 另一个 Codis，手动分片）：
 
@@ -287,7 +343,7 @@ pending → starting → running → succeeded | failed | stopped
 
 ## Codis 拓扑规则
 
-- 拓扑快照在**创建任务时**从 topom 生成：遍历 1024 个 slot，`Action.State != ActionNothing` 计入 slot action，`GroupId == 0` 计入未分配 slot；每个拥有 slot 的 Group 按 group id 排序，Master 取 `servers[0]`，slot 列表合并成连续区间。
+- 拓扑快照在**创建任务时**从 topom 生成：遍历 1024 个 slot，`Action.State != ActionNothing` 计入 slot action，`GroupId == 0` 计入未分配 slot；每个拥有 slot 的 Group 按 group id 排序，Master 取 `servers[0]`，slot 列表合并成连续区间（`pkg/topom/topom_data_migration.go:362-399`；`pkg/topom/context.go:235-240`；`pkg/topom/topom_data_migration.go:336-347`）。它读取已发布的拓扑快照（`readTopoSnapshot`，不持 `Topom.mu`），因此创建任务不会被拓扑写阻塞。
 - 源端 Codis（`current`）：每个拥有至少一个 slot 的 Group 的 Master 各建一个 PSYNC / SCAN reader。slot 归属仅用于选择实例，reader 会读取选中实例的 keyspace，再应用任务过滤器。若这些实例留有未分配 slot 的残留 key，也可能被读入。
 - 目标端 Codis：要求 1024 个 slot 全部分配到 Group。
 - 两端使用 `current` 时都会检查进行中的 slot action、已分配 slot 的 Group 是否有 master，以及当前 product 是否有 Group 拥有 slot。`manual` 使用请求提供的分片。
@@ -340,7 +396,7 @@ pending → starting → running → succeeded | failed | stopped
 - CROSSSLOT 是 fatal：多 key 命令（`MSET` / `MGET` / `DEL` 多个 key、Lua 脚本的 `KEYS`、`MULTI` 事务）的 key 落在不同分片时 `log.Panicf`，worker 退出 1。不带 hash tag 的 key 会按 key 自身 hash 分散到各分片，因此来自非 Codis 源的这类命令很容易触发。
 - RedisShake 过滤器（`allow_*` / `block_*` 前缀、db、命令）照常生效；过滤器只影响写入，不改变 `read_count`。
 - TLS 只做 `InsecureSkipVerify`（上游行为），控制台只暴露 `tls` 布尔值，不提供 CA/客户端证书配置。
-- `scan` 模式会预分配可容纳 1 亿 key 的队列，内存占用高；不适合超大 keyspace。
+- `scan` 模式的 dump 队列是每分片有界的（默认 65536 key，`scan_queue_size`），不再预分配 1 亿 key；内存上界由该配置决定。`stream_rdb` 开启时另有一条默认 64 MiB 的有界内存管道。
 - 不做目标端数据备份或自动回滚：`empty_db_before_sync` 一旦启用即对目标执行 `FLUSHALL`，不可撤销。
 - 不提供 `codis-admin` 子命令，也没有独立 CLI；所有操作只能通过 codis-fe 页面或 dashboard HTTP API。
 
@@ -426,39 +482,42 @@ python3 scripts/validation/migration/run_migration.py --cluster <cluster.json>
 
 ## 与上游 RedisShake 的差异
 
-RedisShake 源码取自上游仓库 `v4` 分支、tag `v4.8.0` 之后的第 2 个提交 `ec0b08a`（`git describe = v4.8.0-2-gec0b08a`，两个提交都是上游修复）。Go 的 internal 包规则不允许其它 module 导入上游 `internal/`，因此其 `internal/` 被逐文件拷贝到 `pkg/shake/`，import path 改为 `github.com/CodisLabs/codis/pkg/shake/...`。
+RedisShake 源码取自上游仓库 `v4` 分支、tag `v4.8.0` 之后的第 2 个提交 `ec0b08a`（`git describe = v4.8.0-2-gec0b08a`，两个提交都是上游修复），来源与提交的完整记录见 [pkg/shake/README.md](../pkg/shake/README.md)（`pkg/shake/README.md:7-19`）；`codis-shake --version` 打印 `redis-shake v4.8.0`（`cmd/shake/main.go:52-55`）。Go 的 internal 包规则不允许其它 module 导入上游 `internal/`，因此其 `internal/` 被逐文件拷贝到 `pkg/shake/`，import path 改为 `github.com/CodisLabs/codis/pkg/shake/...`（初始 vendor 提交为 `2298133d`）。
+
+**`pkg/shake/` 不是上游的逐字节副本**：M2 的 K1–K6 性能改动改写了多个上游文件，随后又删除了 `utils/UniqueQueue.go`、新增了 Codis 自己的文件。权威清单是 README 的“与上游的差异”和“M2 性能改动”两张表（`pkg/shake/README.md:21-39,70-83`），升级上游时必须按表人工合并。核对方式：把每个文件的 `github.com/CodisLabs/codis/pkg/shake/` 前缀替换回 `RedisShake/internal/` 后与上游逐文件 `diff`，并排除表中列出的文件（`pkg/shake/README.md:26-28`）。仓库不保存上游 RedisShake 快照（`extern/`、`third_party/` 下都没有），因此“与上游一致”只能在有上游 checkout 时现场验证，不能写死文件数。
 
 差异清单（维护在 [pkg/shake/README.md](../pkg/shake/README.md)）：
 
 | 文件 | 差异 | 原因 |
 | --- | --- | --- |
-| 全部 `.go` | `RedisShake/internal/...` → `github.com/CodisLabs/codis/pkg/shake/...` | 包路径迁移 |
-| 上游 `*_test.go` | 未拷贝；`pkg/shake/shake_test.go` 是 Codis 自己写的默认值/命令表测试 | 上游测试依赖 `testify`，Codis 侧集成测试在 `pkg/migration` / `pkg/topom` |
-| `client/proto/license.txt` | 未拷贝（一行来源说明） | 纯注释，不影响构建 |
-| `config/config.go` | 去掉 viper/TOML 的 `LoadConfig` / `envWithFallback`，改为 `Default()`（`defaults.SetDefaults`） | `codis-shake` 通过 JSON spec 接收配置，避免引入 viper |
-| `log/func.go` | `Panicf` 的栈帧前缀调整为 `github.com/CodisLabs/codis/cmd/shake/main.go`（显示为 `codis/cmd/...`） | 栈日志指向真正入口；`os.Exit(1)` 语义不变 |
-| `status/handler.go` | 状态端口只绑定 `127.0.0.1` | 状态由同机 dashboard 轮询，不对网络暴露 |
-| 格式化 | 上游文件一律不 gofmt（`gofmt -l pkg/shake` 会列出 7 个文件，其中 5 个是 import 改写后顺序变化，2 个上游本身未格式化） | 保持与上游可 diff |
+| 全部 `.go` | `RedisShake/internal/...` → `github.com/CodisLabs/codis/pkg/shake/...` | 包路径迁移（`pkg/shake/README.md:32`；`grep -rn "RedisShake/internal" pkg/shake` 只剩文档里的说明） |
+| 上游 `*_test.go` | 未拷贝；本目录的 `*_test.go` 全部是 Codis 自己写的（默认值/命令表、`utils` 解析、`status` 计数、K1–K6 性能与一致性等） | 上游测试依赖 `testify`；Codis 侧集成测试在 `pkg/migration` / `pkg/topom`（`pkg/shake/README.md:33`） |
+| `client/proto/license.txt` | 未拷贝（上游只有一行来源说明） | 纯注释，不影响构建（`ls pkg/shake/client/proto/` 只有 reader.go / strconv.go / writer.go） |
+| `config/config.go` | 去掉 viper/TOML 的 `LoadConfig` / `envWithFallback`，改为 `Default()`（内部只调 `defaults.SetDefaults`） | `codis-shake` 通过 JSON spec 接收配置，避免引入 viper（`pkg/shake/config/config.go:128-135`） |
+| `log/func.go` | `Panicf` 的栈帧前缀调整为 `github.com/CodisLabs/codis/cmd/shake/main.go`（显示为 `codis/cmd/...`） | 栈日志指向真正入口；`os.Exit(1)` 语义不变（`pkg/shake/log/func.go:45,54`） |
+| `status/handler.go` | 状态端口只绑定 `127.0.0.1:<status_port>` | 状态由同机 dashboard 轮询，不对网络暴露（`pkg/shake/status/handler.go:31-36`） |
+| `utils/UniqueQueue.go` | **已删除**：K2 用有界强类型 `chan dbKey` 队列替代后再无调用方 | 清理 M2 遗留死代码（`pkg/shake/README.md:38`；替代实现见 `pkg/shake/reader/scan_standalone_reader.go:105-160`） |
+| 格式化 | **已变化**：M2 之前不对上游文件执行 `gofmt`（保持可 diff）；M2 起按 `AGENTS.md` 要求，**对本次改动过的文件执行了 `gofmt`**，因此 `gofmt -l pkg/shake` 现为空。代价是这些文件与上游不再逐字节可 diff | 升级上游时：未改动的文件仍保持上游原样（不要顺手 gofmt），已改动文件按表人工合并（`pkg/shake/README.md:39`） |
 
-除此之外，把 import path 前缀替换回上游后逐文件 `diff`，其余 64 个 `.go` 文件与上游逐字节一致。
+除上表外，K1–K6 性能改动还改写了 `reader` / `writer` / `status` / `client` / `config` / `log` / `entry` 下的多个上游文件，并新增了 `reader/sync_standalone_stream.go`、`writer/shard_rate_limiter.go`（K6/K5）与 `rdb/types/pathhash.go`（Valkey 9.2 path hash 解码，提交 `f6d8e253`）；逐项见 README 的“M2 性能改动”表（`pkg/shake/README.md:75-83`）。未列入任何表的文件与上游只差 import path。
 
 Codis 侧新增的胶水层（不属于上游）：
 
 | 文件 | 内容 |
 | --- | --- |
-| `pkg/migration/spec.go` | `Spec`、`Endpoint`、`Mode`、`Validate`、`ValidateSlotCoverage`、`SlotRouter`、`ShakeOptions()`；spec JSON 含 `parent_pid` / `status_port` |
-| `pkg/migration/topology.go` | `StaticClusterReader`（每个分片一个 standalone sync/scan reader，合并 channel）、`StaticClusterWriter`（按 Codis slot 路由，无 key 命令广播，多 key 跨分片 `log.Panicf`）、`CodisSlot` |
-| `pkg/migration/worker.go` | `Run` 复刻上游 `cmd/redis-shake/main.go` 流水线（reader → filter → lua function → writer、状态计数、周期日志、每秒 PING 保活），`LoadSpec`、`watchParent`（5 秒） |
-| `cmd/shake` | `codis-shake` 二进制：`--spec=FILE`（必填）、`--version`、`--help`；参数/spec 错误退出码 2，运行期错误退出码 1；第一次 SIGINT/SIGTERM 取消 context 等待 writer 排空（正常退出 0），第二次 SIGINT 强制退出 |
+| `pkg/migration/spec.go` | `Spec`、`Endpoint`、`ModeSync` / `ModeScan` / `ModeRDB`、`Validate`、`ValidateSlotCoverage`、`SlotRouter`、`ShakeOptions()`；spec JSON 含 `parent_pid` / `status_port`（`pkg/migration/spec.go:39-43,66,101,202-218,272,377,445-469`） |
+| `pkg/migration/topology.go` | `NewStaticSyncReader` / `NewStaticScanReader`（每个分片一个 standalone sync/scan reader，合并 channel，返回内部 `staticClusterReader`）、`StaticClusterWriter`（按 Codis slot 路由，无 key 命令广播，多 key 跨分片 `log.Panicf`）、`CodisSlot`（`pkg/migration/topology.go:21,41,60,113,171`） |
+| `pkg/migration/worker.go` | `Run` 复刻上游 `cmd/redis-shake/main.go` 流水线（reader → filter → lua function → writer、状态计数、周期日志、每秒 PING 保活），`LoadSpec`、`watchParent`（5 秒）（`pkg/migration/worker.go:44,170,455-456`） |
+| `cmd/shake` | `codis-shake` 二进制：`--spec=FILE`（必填）、`--version`、`--help`；参数/spec 错误退出码 2，运行期错误退出码 1；第一次 SIGINT/SIGTERM 取消 context 等待 writer 排空（正常退出 0），第二次 SIGINT 强制退出（`cmd/shake/main.go:41-96`） |
 
-新增依赖来自 RedisShake 上游：`go-stack/stack`、`gofrs/flock`、`mcuadros/go-defaults`、`rs/zerolog`、`yuin/gopher-lua`、`go.uber.org/ratelimit`、`natefinch/lumberjack.v2`；没有引入 viper。
+新增依赖来自 RedisShake 上游：`go-stack/stack`、`gofrs/flock`、`mcuadros/go-defaults`、`rs/zerolog`、`yuin/gopher-lua`、`natefinch/lumberjack.v2`，没有引入 viper（`go.mod:30-31,40,43,46,67`；`grep -n viper go.mod` 无结果）。写入端的 QPS 限速已改为内嵌的每目标分片共享限速器（`pkg/shake/writer/shard_rate_limiter.go`），不再使用 `go.uber.org/ratelimit`（`grep -rn "uber.org/ratelimit" pkg/shake pkg/migration cmd/shake` 无结果；`go.mod:52` 仍把它列为间接依赖，因为本仓库不跑全量 `go mod tidy`）。
 
 与上游运行方式的差异：
 
 | 方面 | 上游 redis-shake | Codis 数据迁移 |
 | --- | --- | --- |
-| 配置 | TOML（viper，文件内支持 `${ENV}` 替换） | dashboard 生成 `spec.json`，worker 用 `Default()` + spec 覆盖 |
-| 拓扑 | Redis Cluster 用 `CLUSTER NODES` 自动发现 | 保留 cluster 自动发现；Codis 使用 dashboard 导出的静态分片拓扑 |
-| 生命周期 | 单进程单任务，失败 `Panicf` 退出 | dashboard 监管子进程，退出码映射 `succeeded` / `failed`，手动停止映射 `stopped` |
-| 状态端口 | 由配置决定，绑定全部网卡 | 只绑定 `127.0.0.1`，由 dashboard 选空闲端口 |
-| 任务记录 | 无 | dashboard workspace 的 `jobs.json`（脱敏）与任务目录 |
+| 配置 | TOML（viper，文件内支持 `${ENV}` 替换） | dashboard 生成 `spec.json`，worker 用 `Default()` + spec 覆盖（`pkg/shake/config/config.go:128-135`；`pkg/migration/spec.go:218`） |
+| 拓扑 | Redis Cluster 用 `CLUSTER NODES` 自动发现 | 保留 cluster 自动发现（`pkg/shake/utils/cluster_nodes.go:13-15` 发 `cluster nodes`，`pkg/shake/reader/scan_cluster_reader.go:16-17` 用它建 reader）；Codis 使用 dashboard 导出的静态分片拓扑（`pkg/migration/topology.go:25-28`） |
+| 生命周期 | 单进程单任务，失败 `Panicf` 退出 | dashboard 监管子进程，退出码映射 `succeeded` / `failed`，手动停止映射 `stopped`（`pkg/topom/topom_data_migration.go:31-38,1103-1138`） |
+| 状态端口 | 由配置决定，绑定全部网卡 | 只绑定 `127.0.0.1`，由 dashboard 选空闲端口（`pkg/shake/status/handler.go:31`；`pkg/topom/topom_data_migration.go:623-628`） |
+| 任务记录 | 无 | dashboard workspace 的 `jobs.json`（脱敏）与任务目录（`pkg/topom/topom_data_migration.go:46-53`） |

@@ -1,6 +1,6 @@
 # Codis 全组件（除 Codis Server）10x 性能优化技术方案
 
-> **文档状态**：v6（定稿：已完成五轮源码复核与同行评审，M1 第一批 4 项与 D4 第二批均已按最终签字口径收口，待用户确认后开始实施，2026-12-05）。本文覆盖当前仓库除内嵌 `codis-server`（Valkey 9.2.1）外的全部 Go 组件：`codis-proxy`、`codis-dashboard`、`codis-shake`、`codis-fe`、`codis-ha`、`codis-admin` 及共享基础包（`pkg/models`、`pkg/models/etcd`、`pkg/utils/{rpc,httpx,redis,bufio2,unsafe2}`）与构建/运行时层。所有瓶颈与代码锚点均来自仓库源码逐行审计；实施不触碰 `extern/valkey-9.2.1/` 与 `extern/redis-8.6.3/`，并严格遵守 [能力边界](capability_boundaries_zh.md) 与 [架构总览](architecture_zh.md) 的协议、安全与状态不变量。性能验收严格以 Linux 真机 Valkey 9.2.1 基线与端到端压测为准（遵循 [真机验证进度索引](validation/README.md) 口径）。
+> **文档状态**：v10（**M1–M4 全部阶段任务已按最终签字口径实施完成并通过本地验收**，2026-12-06；**Linux 真机验收（V0-Pre–V8）统一后置**，尚未执行；本文其余设计口径与不变量不变。实施记录见 [§8 M1 第一批/第二批](#m1-第一批实施记录2026-12-05)、[M1 决策点结论](#m1-决策点结论2026-12-06)、[M2](#m2-实施记录2026-12-06)、[M3](#m3-实施记录2026-12-06)、[M4](#m4-实施记录2026-12-06)）。本文覆盖当前仓库除内嵌 `codis-server`（Valkey 9.2.1）外的全部 Go 组件：`codis-proxy`、`codis-dashboard`、`codis-shake`、`codis-fe`、`codis-ha`、`codis-admin` 及共享基础包（`pkg/models`、`pkg/models/etcd`、`pkg/utils/{rpc,httpx,redis,bufio2,unsafe2}`）与构建/运行时层。所有瓶颈与代码锚点均来自仓库源码逐行审计；实施不触碰 `extern/valkey-9.2.1/` 与 `extern/redis-8.6.3/`，并严格遵守 [能力边界](capability_boundaries_zh.md) 与 [架构总览](architecture_zh.md) 的协议、安全与状态不变量。性能验收严格以 Linux 真机 Valkey 9.2.1 基线与端到端压测为准（遵循 [真机验证进度索引](validation/README.md) 口径）。
 
 ---
 
@@ -417,7 +417,7 @@ flowchart TB
 - **设计方案**：
   - `pkg/shake/log` 暴露原子级 `IsDebugEnabled()`，全部热路径 `Debugf` 加守卫跳过 `e.String()`；
   - `config.Opt.Filter.Function == ""` 时跳过 `luaRuntime.RunFunction(e)` 与第二次 `e.Parse()`；
-  - 仅目标为原生 Redis Cluster 时计算 CRC16 `CalcSlots`。
+  - 仅目标为原生 Redis Cluster 时计算 CRC16 `CalcSlots`。**（实施期修正，见下）**
 
 ### K4. 零拷贝 RESP 直写与大 I/O 缓冲（`entry/entry.go`、`client/redis.go`）
 - 为 `proto.Writer` 增加 `WriteStringSlice(argv []string) (int64, error)` 直接写入 `bufio.Writer`，彻底消除 `Entry.Serialize()` 的 `bytes.Buffer` + `proto.Writer` + `[]interface{}` 三次堆分配；
@@ -485,18 +485,201 @@ flowchart TB
   8. **D3 + D4 + D5 + D6 + D7**：Slot 迁移去锁与准入缓存、`Topom` 无锁读 + `topoWriteMu` + Proxy 级 `maxEpoch` 任期拦截 & per-slot `DispatchSeq` 防护（限定 Dashboard `FillSlots`、首版移出在线 `--force`、提高任期恢复并单列受控重启手顺）、ACL 并发+Pipeline 发布、PITR Reflink 快照
   9. **S2 + S3 + S4 + O1 + O2**：`rpc` 紧凑 JSON + Transport 调优、`httpx` Gzip 池、FE 异步无锁路由 + API 免探盘、HA 修复 30m 超时 + 并发修复 + 联动 Dashboard 快速健康端点
 
+#### M1 第一批实施记录（2026-12-05）
+
+> 状态：**4 项全部实施完成并通过本地验收**（改动保留在工作树，未提交）。所有倍数均为 macOS/arm64（Apple M2 Pro）本地实测，**不构成 Linux 真机验收结论**；正式倍数仍以 V0-Pre–V8 矩阵在 Linux 真机 Valkey 9.2.1 上的对照数据为准。
+
+| 项 | 实施内容（文件） | 本地实测 | 验收方式 |
+| :--- | :--- | :--- | :--- |
+| **M1-1（D1a）** | `pkg/topom/topom_rdb_analysis.go`：运行中仅 `updateProgress`（`BytesRead`/`ObjectsRead`/`TotalSize`/`DBCount`，仍按 128 节流），`TypeSummary`/`DBSummary`/`TopBigKeys`/`TopHotKeys`/`PrefixSummary`/`FlameGraph` 改为 `parseJob` 结束时一次性导出；TopN 改为容量 `TopN` 的 `container/heap` 最小堆 + 递增 `seq`，比较器严格复现原三层顺序（指标 → `Key` → `seq`）；`HumanString()` 全部移出每 key 热循环。**`prefixStats` 与 `flameRoot` 未合并**（保留分隔符归一化与精确前缀统计） | 16,384 小 key 基准：`36.3 ms → 15.6 ms`（≈**2.3x**），`625,915 → 395,184 allocs/op`（−37%） | 与旧稳定排序逐条对拍（含 TopN 边界、`Size`/`Frequency` 平局、**跨 DB 同名 key 的 `seq` tie-break**、随机对拍）；`foo`(10B)+`foo:bar`(20B) 仍为 `db0:foo:*`=20B/1key、火焰节点=30B |
+| **M1-2（S1a）** | `pkg/models/client.go` 新增只读可选接口 `PrefixReader`；`pkg/models/etcd/client.go` 实现单次 `Get(dir+"/", WithPrefix())`，对「直接子键缺失但存在深层嵌套键」显式保留 `nil` 标记；`pkg/models/store.go` 的 `SlotMappings()` 走 1 RTT 且**仍严格按 `SlotPath(i)` 解码、缺失补 `&SlotMapping{Id:i}`**，`ListGroup()`/`ListProxy()` 命中前缀读、遇 `nil` 标记**立即回退旧 `List`+`Read(...,true)`** 以复现 `ErrNotExist`；`ValidateProduct` 正则提升为包级；`modelstest` 同步实现 | 1024 槽 `SlotMappings()`：1024 次串行 Get → **1 次前缀扫描** | 同一存量数据新旧路径对照：**稀疏槽位 / 嵌套深层键（仅 `group/group-0001/legacy`）/ 坏 JSON / etcd 错误** 四类边界全部一致，并断言非 `PrefixReader` 客户端回退 |
+| **M1-3（D2a）** | `pkg/topom/topom_slots.go`：`SlotCreateActionSome` / `SlotCreateActionRange` / `SlotsRebalance` 三处批量循环的 `maxSlotActionIndex()` 移至循环前计算一次后递增；遍历顺序、etcd 写入顺序与失败行为不变 | 1024 槽序号计算阶段：`941 µs → 2.2 µs`（≈**421x**，超过 ≥100x 判据）；端到端耗时未单独度量 | 与「逐次重算最大值」的旧算法对拍（`SlotCreateActionRange` + `SlotsRebalance` 真实路径），并断言索引在升序槽位上严格递增 |
+| **M1-4（P9a）** | `pkg/proxy/cluster_nodes.go`：`setNodes()` 刷新时一次性构建不可变 bulk `*redis.Resp` 并以 `atomic.Pointer[clusterNodesState]` 发布（节点切片 + 响应对象同批替换）；请求路径**保留现有鉴权、参数校验与编码器**；完整 RESP 字节直写按设计留给 P9b | 32 节点 `CLUSTER NODES`：`267 allocs / 11.5 µs` → **`0 allocs / 12.2 ns`** | 与冻结的旧格式化逻辑逐字节比对，覆盖 **`self` / `all` / 刷新失败保留旧结果 / 空结果回退 `self`**；并发刷新 `-race` 通过 |
+
+**验收命令与结论**：`gofmt -l pkg cmd` 无输出；`go vet ./pkg/models/... ./pkg/topom/... ./pkg/proxy/...` 通过；`go build ./cmd/... ./pkg/...` 通过；`go test -race -count=1 ./cmd/... ./pkg/...` 中**本次改动涉及的 `pkg/models`、`pkg/models/etcd`、`pkg/models/modelstest`、`pkg/proxy`、`pkg/topom` 及全部 `cmd/*` 全部 ok、0 data race**。
+
+**偏差与遗留（必须知悉）**：
+1. **D1a 的 18.7x 原型数字未在本机复现**：文档中 `637 ms → 34 ms` 来自另一份样本与口径；本机 16,384 小 key 基准为 `36.3 ms → 15.6 ms`（2.3x）。高基数大样本的平方级放大仍需按 V4 在 Linux 真机复测。
+2. **行为变化（设计内）**：RDB 分析任务**运行中不再导出部分摘要**（仅进度字段按原节流更新），摘要类字段在任务完成前为空；FE 运行中预览需据此适配。
+3. **既有竞态阻塞 V0 判据（与本次改动无关）**：`go test -race` 全量运行时 `pkg/shake`（`TestShakeSyncStandaloneReaderIncremental`）与 `pkg/migration`（`TestRunPathHashRoutesPerShard`）报 DATA RACE，根因同一处——`pkg/shake/reader/sync_standalone_reader.go` 中 `sendReplconfAck`（L622）与 `receiveAOF`（L530）并发读写同一字段。已在 `git archive HEAD` 解出的干净副本（补 `bin/codis-server` 使集成用例不被跳过）上复现，确认**先于本次改动存在**；该用例仅在 `bin/codis-server` 已构建时执行。修复属 `pkg/shake` 范畴（K 项在 M2），**在修复前 V0「100% 通过、0 data race」无法达成**。
+4. **S1a 的 `nil` 标记语义**：etcd 将「空存储值」同样编码为 nil `Value`，因此 `nil` 标记同时覆盖「仅嵌套深层键」与「存在的空值子键」两种情形；两者都触发 `List`+`Read(...,true)` 回退，行为与旧路径一致（已在 `pkg/models/client.go` 与 `store.go` 注释中固化该契约）。
+5. **未纳入本批（按设计留在后续）**：`prefixStats`/`flameRoot` 分字段精确合并、4MB 读取缓冲（D1c）、`max_children_per_node` opt-in（D1c）、`SLOTSMAPPING` 预编码（P9b）、`BatchReader`/`BatchWriter`（S1b）。
+
+#### M1 第二批实施记录（2026-12-05）
+
+> 状态：**除 D3 外全部实施完成并通过本地验收**（改动保留在工作树，未提交）。所有倍数均为 macOS/arm64（Apple M2 Pro）本地实测，**不构成 Linux 真机验收结论**；正式倍数仍以 V0-Pre–V8 矩阵在 Linux 真机 Valkey 9.2.1 上的对照数据为准。凡未达文档目标者均如实标注。
+
+| 项 | 实施内容（主要文件） | 本地实测 | 备注 |
+| :--- | :--- | :--- | :--- |
+| **P9b** | `pkg/proxy/router.go` + `session.go`：`Router.topoVersion` 在 `fillSlot`（含 `FillSlots` 中途失败前已生效槽位）与 `SwitchMasters` 持写锁递增并置空缓存；`slotsMappingCacheEntry{version, resp, rawBytes}`；懒重建在 `Router.mu` 下二次核对版本后才发布（杜绝旧回填）；`rawBytes` 直写客户端 | 1024 槽全量：`466,587 ns/op / 17,315 allocs` → **`1,108 ns/op / 0 allocs`**（相对本机旧路径 ≈421x；相对文档 245µs 原型基线 ≈221x，**≥10x 达标**） | 直写前强制 `Flush(true)` 以保序；与旧编码逐字节比对 + 真实管道测试 |
+| **P5-1** | `pkg/proxy/hot_key_cache.go` + `proxy.go`：64 分片 + 每分片 `RWMutex` + Clock 近似 LRU（命中仅原子置 `accessed`）；缓存不可变预编码 RESP，命中零拷贝；`FillSlots` 以 `[16]uint64` 位图**整批只做 1 次失效扫描** | 命中 64B：`56ns/1 alloc` → `36.5ns/0 alloc`；命中 64KB：`6.45µs` → `47.6ns`（≈135x）；`FillSlots` 1024 槽 + 失效：`6.25ms`（1024 次全表扫描）→ **`68.5µs`（1 次）**（≈91x，**≥10x 达标**） | 小 value 命中延迟仅 1.5x（收益是消除分配与全局写锁）；淘汰victim 身份由精确 LRU 变为 Clock 近似（设计要求） |
+| **P5-2** | `pkg/proxy/qps_limiter.go`：小限额（`<1024`）单全局 CAS 精确扣减；高限额 64 条 cache-line 隔离分片批量预借；`gen` 单调递增 + 分片 `localGen` 校验，**降额/关闭后旧 token 即时作废** | 小限额 `20.3ns → 13.2ns`（1.5x）；高限额并行 `131.8ns → 70.8ns`（1.86x） | **未达 ≥10x**：进程级精确预算的下限是单次共享 cache-line CAS（≈75M ops/s，已远超 Proxy 需求）；与旧浮点桶做 5000 次决策 × 6 限额差分对拍一致 |
+| **P5-3** | `pkg/proxy/session_auth.go` + `router.go`：`SessionACLIdentity` 不可变化（`Stale` 抽为 `atomic.Bool`），`getACLIdentity()` 无锁返回只读指针；`Router.acl.snapshot` 与 `userPools` 改 COW `atomic.Pointer` | 每命令身份读取：`38.4ns / 2 allocs / 88B` → **`0.33ns / 0 allocs / 0B`**（≈118x，**≥10x 达标**） | 明文口令缓冲不再就地清零（不可变身份可能仍被在途请求引用）；并发 `SetACL` 由互斥串行改为原子交换线性化 |
+| **P5-4** | `pkg/proxy/mapper.go` + `mirror.go`：新增 `FlagMirrorDeny` 位（已知命令 O(1) 位判）；`opmap` 改已知命令固定原子数组 + 未知命令慢路径；连接缓冲 8KB → 128KB | 命令查找 `27.5ns → 9.8ns`（2.8x）；未知命令冷路径 `29.8ns → 37.1ns`（**0.8x 回归**） | 未知命令回归是为保持「按命令名精确判定」语义；全量 230 条已知命令与旧实现逐一比对一致 |
+| **S5** | `pkg/proxy/proxy.go`：`runtime.ReadMemStats`（STW）→ `runtime/metrics.Read`；新增可选 `proxy_memory_limit` → `debug.SetMemoryLimit`（`proxy_heap_placeholder` 与 `GOGC` 不变）；`Makefile` 增加 `PGO_PROFILE` / `check-pgo` / `pgo-info` | —（STW 消除为尾延迟性质，Linux 真机验证） | `general.lookups` 无 `runtime/metrics` 等价项，恒为 0；`gc.total_pausems` 由直方图桶中点推导（偏差 0.09%）；`gc.cpu_fraction` 口径改为含暂停；`config/proxy.toml` 已按 `--default-config` 重新生成 |
+| **D1b** | `cmd/fe/assets/rdb-analysis.js`（`options` 先于 `file`）+ `topom_rdb_analysis_api.go`（`MultipartReader` 逐 part 消费；options 先到 → 零落盘流式解析；旧顺序 → 仅落**一次**受控临时文件）+ `topom_rdb_analysis_remote_fetch.go`（`rsp.Body` + `LimitedReader` + `bufio` 直喂 decoder） | 39.2MB 上传：旧路径 **2 文件 / 78.4MB** → options 先到 **0 文件**、旧顺序 **1 文件 / 39.2MB**；远程拉取零中间落盘 | **行为变化**：options 先到时上传请求时长包含解析；远程拉取在无 `Content-Length` 时超限由同步 `800` 变为任务错误（同文案）；`rdbAnalysisMultipartMemoryMax` 已不再使用 |
+| **D1c** | `topom_rdb_analysis.go`：`bufio.NewReaderSize(source, 4<<20)` | 16K key（≈1.3MB）本地文件：`15.78ms → 16.03ms`，**无可测收益**，且 `+4.19MB/op` | 结论：本样本下 4MB 缓冲**无收益**；大样本/网络流仍需按 V4 复测。是否保留请运维确认 |
+| **S1b + D2b** | `pkg/models/client.go` 新增 `BatchReader`/`BatchWriter`；`etcd/client.go` 实现 `ReadBatch`（≤`maxTxnOps` 分批只读 Txn）与 `UpdateBatch`（**op 数 ≤128 且序列化字节 ≤1MiB 双上限**、失败即中止后续批次并返回显式错误）；`store.go` 新增 `UpdateSlotMappings` + 脏项 `*Into` 回填；`topom_cache.go`/`topom_slots.go` 接入并**仅在全部批次成功后写穿**，失败则整操作标脏 + 线性一致 `ReadPrefix` 回读 | 按 250µs/RTT 模型（内存 client，**非真实 etcd**）：`SlotMappings` 读 1024→1 RTT（端到端 ≈284x）；1024 槽写 1024→8 txn（≈95x）；本地 CPU 反而 +1.15–1.21x（构建 map/排序/编码），收益全部来自 RTT | **两处错误文案变更**（多键事务无法归因到单键）：`restore slots failed`、`store: update slots failed`；逐键回退路径仍输出原文案 |
+| **O3** | `cmd/admin/admin.go` + `dashboard.go`：`--config-dump` 走 3 次前缀扫描、`--config-restore` 走批量写、`--dashboard-list` 走 `List` + `ReadBatch`；去掉 `newTopomClient()` 冗余 `XPing`；`--list-group`/`--list-proxy` 改用 `Stats()` 而非全量 `Overview()` | `--config-dump` ≈186x、`--config-restore` ≈59x（同一 RTT 模型） | CLI 输出仍为缩进 JSON，逐字节比对一致 |
+| **S2** | `pkg/utils/rpc/api.go`：`apiMarshalJson` 改紧凑 `json.Marshal`；Transport `MaxIdleConns 512 / PerHost 64 / Idle 90s / 读写缓冲 64KB`；移除每分钟全清协程（保留 `CloseDefaultClient()`）；`ApiPutJsonWithTimeout` 复用全局 client + `context.WithTimeout` | 代表性 proxy-stats 载荷 `387B → 184B`（−52.5%） | 已核实无调用方依赖缩进形式；`/api/*` 路径、`xauth`、`800`、字段名不变 |
+| **S3** | `pkg/utils/httpx/httpx.go`：包级 `sync.Pool` 复用 `gzip.NewWriterLevel(io.Discard, BestSpeed)`（`Reset`/`Close`/`Reset(io.Discard)`） | 单响应 `67–74µs / 1.08MB` → **`4.7–4.9µs / 4.5KB`**（≈15x，分配字节 ≈240x 下降） | **偏差**：设计要求「极短响应避免无意义压缩分配」，实现以池化 + 惰性获取消除分配，**未跳过 gzip**（跳过会改变 `Content-Encoding` 线上行为）；需确认口径 |
+| **S4** | `pkg/utils/redis/client.go`：`InfoFull()` 改单次 pipeline（`INFO` + `CONFIG GET maxmemory`，2 RTT → 1 RTT）并提供纯 `InfoOnly()`；`Pool` 增加每地址空闲上限（默认 16） | 往返数 2 → 1（管道探针证明） | 结果与旧串行计算 `reflect.DeepEqual` |
+| **D5** | `pkg/topom/topom_stats.go` + `topom.go` + `config.go`：每秒仅 `InfoOnly()`，`CONFIG GET maxmemory` 降频至 30s 并缓存合并；`newRedisStats`/`newProxyStats` 传 `context.WithTimeout` 真正取消挂起调用；每地址至多一个在途采集（不再堆叠 goroutine）；新增 `stats_refresh_period`（默认 1s，下限 100ms） | 字段与 `InfoFull()` 结果 `reflect.DeepEqual` | `maxmemory` 最长 30s 陈旧（设计内）；采集路径每 server 保留一条受预算约束的连接 |
+| **O2（HA）** | `cmd/ha/main.go`：故障从库 `SHUTDOWN` 由 30m 同步改为 **2s 短超时 + 异步 goroutine**；`Maintains()` 不再修单个即 `return`，独立故障 proxy 与不同 group 的 slave/master **并发修复**；疑似故障先经 `?probe=1` 定向复检再 promote | 黑洞 IP 下 `Maintains` `709.6µs`（旧为同步 30m 超时）；真实 `SHUTDOWN` 实测 `2.0019s`；多故障（3 故障 + 2 promote）单轮 `103.2ms`（旧串行约 25s） | 保留不重复 promote、不 promote 不健康节点、`Promoting.State` 守卫；HA 稳态仍拉全量 `Stats()`（改用 `/health` 需轻量拓扑源，列为后续）；`cmd/ha` 新用例在全量并发跑中偶发失败 1 次（单独跑稳定），需复测 |
+| **O2（Dashboard 侧）** | `pkg/topom/topom_api.go`：新增 `GET /api/topom/health/{xauth}`（仅 proxy 在线状态 + 各 server `role`/`master_addr`/`master_link_status`/`master_link_down_since_seconds`/`error`/`timeout`），支持 `gid=` 与 `?probe=1`（200ms 定向即时复检） | health 载荷 `379B` vs `Stats()` `39,469B`（≈104x 更小）；`?probe=1` 往返 `201.8ms` | 端到端切换估算：轮询 ≤250ms + 探活 200ms + promote RPC ≈ <450ms（**未在真机集群实测**）；`?probe=1` 对 >200ms 慢节点偏激进，仅在缓存已判故障后触发 |
+| **D6** | `pkg/topom/topom_acl.go`：Stage 1 复用 `redis.Pool` + **有界并发 16** fan-out，单节点合并 service user + 全部 `ACL SETUSER` + `ACL DELUSER` 为**一条 pipeline**（N+1 RTT → 1 RTT），逐条校验回包；Stage 3 并发 fan-out 并汇总全部失败 token；**三阶段顺序严格不变** | 16 节点 × 20 用户 × 8 Proxy：Stage 1 `336 → 16` RTT、`109.5ms → 2.46ms`（≈44x）；Stage 3 `8 → 1` RTT、`19.6ms → 2.63ms`（≈7.4x）；端到端 `130.6ms → 5.1ms`（≈25x） | 单节点内「首错即停」粒度变化：整批已发出，后续命令可能已生效（pipeline 固有）；错误文案在原前缀后追加 `: <命令>: <redis 错误>` |
+| **D7** | `pkg/topom/topom_pitr_clone.go` + `clone_linux.go`（`FICLONE`）/ `clone_darwin.go`（`clonefile`）/ `clone_other.go`（透明回退 4MB 缓冲复制） | 128MB 末段：clone `0.31–0.56ms` vs 旧流式复制 `60–110ms`；强制回退 `102–213ms`（字节一致） | 本机 APFS **支持 reflink**；非 reflink 文件系统上回退路径与旧实现同量级（设计内）。`golang.org/x/sys` 已在 `go.mod`，未新增依赖、未跑 `go mod tidy` |
+| **O1** | `cmd/fe/main.go` + `assets.go`（新）：后台 5s 刷新 + `atomic.Pointer` 无锁发布 routes/names；发现走 `List("/codis3")` + `ReadBatch`（`1 + ceil(M/maxTxnOps)` RTT，无 slot value）；Transport `512/128/90s` 并移除每分钟清连接；`/list` 与 `?forward=` 免探盘；静态资源启动时载入只读内存缓存（含预压缩 gzip + `ETag`/`Cache-Control`） | 6 并发、注入 etcd 延迟：0ms 抖动 `1084 → 1095 rps`（≈1.0x）；250ms 抖动 `809 → 1095 rps`（≈1.34x，p99 `17.6ms → 9.3ms`）；1s 抖动 `11 → 1095 rps`（≈100x，p99 `5.01s → 7.2ms`）；FE→dashboard 建连 `3058 → 5` | **≥10x 仅在 1s 抖动场景达成**；健康 etcd 下吞吐持平，收益体现在「etcd 抖动零阻塞」与连接复用；权威 ≥10x 结论仍需 Linux 真机 `wrk`/`hey`。内存代价：83MB 资源树常驻（gzip 双份，RSS≈193MB，启动 +1.9s）；首个快照改为异步发布，首个刷新周期内可能返回空表 |
+| **D4 前半** | `pkg/topom/topom_snapshot.go`（新）+ `topom.go`/`topom_cache.go` 等：不可变 `topoSnapshot` 存 `atomic.Pointer`，`Stats()`/`Slots()`/`Overview()`/`GetACL()`/`hotKeyCacheFanoutTargets()`/`codisTopologySnapshot()` **100% 无锁**；slot/group/proxy/sentinel 拓扑写经 `topoWriteMu` 串行，RDB 分析 / PITR / 数据迁移 / Stats 采集 / 槽位搬迁循环**均在 `topoWriteMu` 之外**；锁序 `topoWriteMu → mu → context.hosts` | 700ms 慢写进行中：旧路径 `Health` 阻塞 `701ms` → `Stats()` `331ns`、`Overview()` `1.28µs`、`GetACL()` `113ns`、`Slots()` `49.1µs`、`/api/topom/stats` `0.40ms`（V6 判据 <50ms 达标） | `Health` / QPS-limit 等仍持锁（未在要求列表内）；每次已提交写操作会深拷贝 1024 槽发布快照（写路径数十 µs，不在读路径） |
+| **D4 后半** | `pkg/models/slots.go`（`DispatchEpoch`/`DispatchSeq`）+ `pkg/proxy/{slots,router,proxy}.go`（`proxyMaxEpoch` 任期拦截 + 每槽 `(lastEpoch,lastSeq)` 校验 + 幂等/冲突判定）+ `pkg/topom/{topom,topom_proxy}.go`（`CreateRevision` 为 epoch、进程内单调 `dispatchSeq`，每次 `FillSlots` 意图递增）+ `cmd/admin`（在线 `--force` 改路由入口移出） | **7 条强制验收路径全部通过**（`Prepared`→超时→`Preparing` 回滚→迟到 `Prepared` 被拒；仅 Group 变化；Proxy 级任期拦截；同版本幂等/异内容冲突；无版本防绕过；提高任期恢复后旧高版本被拒；Sentinel `SwitchMasters` 不受阻断）+ `blockAndWait` 栅栏用例 | **运维可见变更**：① `proxyMaxEpoch > 0` 后拒绝一切无版本 HTTP `FillSlots`；② 在线 `--force` 改路由入口移出（本树 proxy 模式本就未允许，已固化为契约测试）；③ 新错误 token `stale_epoch` / `stale_seq` / `dispatch_conflict`；④ 恢复路径：协议级 `--bump-revision` 提高任期 + 全量同步，与「受控重启 Proxy」运维兜底严格区分（后者安全性依赖旧发送方已彻底隔离排空） |
+| **D3** | `pkg/topom/topom_admission.go`（新）+ `topom_valkey_check.go` + `topom_action.go` + `topom_slots.go` + `topom_group.go`：独立锁的 `serverAdmissionCache`（`addr -> {verifiedAt, runID}`，TTL 60s），`GroupAddServer` / `SlotActionPrepare` **首次进入仍强制实时校验（D12 防线）**，迁移循环命中缓存**零 RPC**；重启（`run_id` 变化）/断连（stats 报 error/timeout 或批次失败）**立即失效重检**；全部校验网络 I/O 移出 `Topom.mu`；`processSlotAction` 循环内仅原子检查 `action.disabled` 与拓扑快照指针，**完全不抢 `Topom.mu`**；默认 `migration_async_maxbulks 200→500`、`migration_async_numkeys 500→2000`（仍可配） | 每批准入 RPC `4 → 0`（热态）；单批耗时冷态 `≈105µs` → 热态 `≈20–28µs`（≈4.2–5.4x）；迁移进行中 `/api/topom/stats` 最坏 `1.49–2.29ms`（`-race` 下 `18.4ms`），**V6 判据 <50ms 达标** | 真实 keys/s **未测**（无 Linux 真机与真实 Valkey 后端，伪造数字无意义，须按 V6 在 Linux Valkey 9.2 复测）；准入缓存为**进程级**（按后端地址键控，进程重启即空）；`Preparing` 入口的准入校验提前到 resync 之前（更严格，双失败路径下准入错误优先）；`config/dashboard.toml` 已按 `--default-config` 重新生成 |
+
+**验收命令与结论**：`gofmt -l pkg cmd` 无输出；`go vet` 各包通过；`go build ./cmd/... ./pkg/...` 通过；`go test -race -count=1 ./cmd/... ./pkg/...` 中本次改动涉及的 `pkg/models`、`pkg/models/etcd`、`pkg/models/modelstest`、`pkg/proxy`、`pkg/proxy/etcdonline`、`pkg/proxy/redis`、`pkg/topom`、`pkg/utils/*` 与全部 `cmd/*` 均 `ok`、0 data race（`pkg/proxy`、`pkg/topom` 已连续 3–4 轮复跑）。
+
+**既有阻塞项已解除（2026-12-06）**：`pkg/shake`（`TestShakeSyncStandaloneReaderIncremental`）与 `pkg/migration`（`TestRunPathHashRoutesPerShard`）的 DATA RACE 已修复，**全量 `go test -race ./cmd/... ./pkg/...` 现已 100% 通过、0 data race，V0 判据达成**。根因与修法见 [§8 M1 决策点结论](#m1-决策点结论2026-12-06) 第 1 项：读者侧 `stat` 结构加 `statMu` + 整体快照（保持状态端口 JSON 逐字节不变），写者侧数值计数改 `sync/atomic` 快照读取，cluster writer 的可变 `stat` 切片改为每次新建；测试侧改为每协程独占一个 `*redis.Client`（`pkg/utils/redis.Client` 仍为单协程契约，未改）。
+
+#### M1 决策点结论（2026-12-06）
+
+> M1 实施完成后共暴露 6 个需决策点，其中第 1 项为**既有缺陷**（与本次改动无关），其余 5 项为设计口径与实现取舍。结论如下，**真机（Linux）验收统一推迟到 M1–M4 全部阶段任务跑完之后**。
+
+| # | 决策点 | 结论 | 依据 |
+| :--- | :--- | :--- | :--- |
+| 1 | `pkg/shake` / `pkg/migration` 既有 DATA RACE 阻塞 V0「0 data race」 | **立即修复**（2026-12-06，M2 之前先行落地） | 根因：`sync_standalone_reader.go` 的 `stat` 字段被 `receiveAOF`（写）/ `sendReplconfAck`（读）/ `status` 1s ticker（`StatusString`/`StatusConsistent` 读）跨协程无锁访问；测试侧另有单 `*redis.Client` 被多协程共享（`Client.Do` 写 `c.LastUse`）。先于本次全部改动存在，已在干净 HEAD 副本复现 |
+| 2 | S3「极短响应避免无意义压缩分配」是否跳过 gzip | **保留现状：始终 gzip，以 `sync.Pool` 池化 + 惰性获取消除分配** | 跳过压缩会改变 `Content-Encoding` 线上行为，违反本文「不得改变 wire 可见行为」不变量；设计原意（消除分配）已达成（单响应 `1.08MB → 4.5KB`） |
+| 3 | D1c 4MB 读取缓冲实测无收益且 `+4.19MB/op` | **保留** | 成本为每 parse 任务一次 4MB 分配（有并发上限）；本地 16K 小 key 样本无收益属预期，大 RDB / 远程流场景收益须由 V4 实测裁定，保留不改变任何语义 |
+| 4 | D1b 行为变化（options 先到时上传请求含解析；远程拉取无 `Content-Length` 时超限改为任务错误） | **接受** | 零落盘流式是设计明确要求；旧客户端顺序仍走单次受控落盘兼容路径，错误文案不变 |
+| 5 | D4 运维可见变更（`proxyMaxEpoch > 0` 后拒绝无版本 `FillSlots`、移出在线 `--force`、新增 `stale_epoch`/`stale_seq`/`dispatch_conflict`） | **接受** | 设计最终签字口径；恢复手顺已在 `pkg/proxy/router.go` 注释与本节固化：协议级 `--bump-revision` 提高任期 + 全量同步，与「受控重启 Proxy」运维兜底严格区分 |
+| 6 | 两处错误文案变更（`restore slots failed`、`store: update slots failed`） | **接受** | 多键事务无法归因到单键；逐键回退路径（无 `BatchWriter` 的客户端）仍输出原逐槽文案 |
+
 ### Milestone 2（M2）：`codis-shake` 全量提速包
 - **优先落地序列**：
   1. **K2（SCAN 批处理 + 有界类型队列）**：`SCAN COUNT=2000` + `UniqueQueue` 从 1.6GB/分片缩至有界队列 + `DUMP/PTTL` 批量 Flush + 多连接并行 dump
   2. **K1 + K3 + K4**：无锁分片统计替换 `chan func()` + `IsDebugEnabled()` 守卫消灭 `e.String()` + 去重 `Parse()` + 零拷贝直写序列化 + 256KB 缓冲
   3. **K5 + K6**：保序多连接写（含跨 key/全局/RDB→AOF 栅栏 + 分片共享限速，不含 `OffReply`）+ 可选流式 RDB
 
+#### M2 实施记录（2026-12-06）
+
+> 状态：**K1–K6 全部实施完成并通过本地验收**（改动保留在工作树，未提交）。所有倍数均为 macOS/arm64（Apple M2 Pro）本地实测，**不构成 Linux 真机验收结论**；正式倍数仍以 V7 在 Linux 真机 Valkey 9.2.1 上的对照数据为准。凡未达文档目标或与设计字面不一致者均如实标注。
+
+| 项 | 实施内容（主要文件） | 本地实测 | 备注 |
+| :--- | :--- | :--- | :--- |
+| **K1** | `pkg/shake/status/status.go` + `handler.go`：废除全局单消费者 `chan func()`；常见 128 条命令映射为 `[128]atomic.Uint64` 固定槽，其余走 `sync.Map`；热路径零闭包、零跨协程串行点；1s ticker 原子聚合 OPS | `AddReadCount`/`AddWriteCount`：`84.9–87.6 ns / 1 alloc` → **`8.2–9.3 ns / 0 alloc`**（≈10x）；12 协程并行 `288 ns → 5.6 ns`（聚合 ≈**50x**） | 状态 JSON 逐字节不变（含未知命令）；**移除**了原先仅因串行消费者才可能触发的 3s `408` 分支；每命令 `read_ops`/`write_ops` 仍恒为 0（沿用旧实现的 map 值拷贝缺陷，为保持 JSON 一致未改） |
+| **K2** | `scan_standalone_reader.go` + `client/redis.go` + `pkg/migration/spec.go`：`COUNT` 默认 `1 → 2000`（`Spec.Advanced.ScanCount` 可配）；`NewUniqueQueue(100000000)` 换为有界强类型 `chan dbKey`（默认 **65536**）；`SendNoFlush`/`SendStringsNoFlush` + 每 128–256 key 统一 `Flush`；`ScanDumpParallel` 默认 4；KSN 去重改为**有界** | 每分片队列内存 **`1.49 GiB → 1.50 MiB`（1017x，>100x 达标）**；2 万 key×256B：SCAN 往返 `20000 → 10`、写 syscall `60000 → 79`、loopback `713ms → 118ms`（6.1x）；**1ms 游标 RTT 下 `6.31s → 24ms`（260x，≥50x 达标）**；真实 `codis-server` 2 万 key×1KiB：`253ms → 36ms`（7x），端到端迁移 `75.6ms`、`DBSIZE=20000`、TTL 与值逐字节一致 | **与设计字面不一致（数据一致性优先）**：设计要求「非 KSN 模式不维护去重集合」，实现仅在 `RESTORE` 带 `REPLACE` 时移除；`restore_behavior=panic|skip` 下重复 key 会变 `BUSYKEY → Panicf`，故保留（现已受队列容量约束）。dashboard 默认 `rewrite`，主路径仍享全部收益。`pkg/shake/utils/UniqueQueue.go` 现已无人使用（未删除） |
+| **K3** | `pkg/shake/log`（原子 `IsDebugEnabled()` + `atomic.Pointer` logger）+ `writer/redis_standalone_writer.go`（热路径 `Debugf` 守卫）+ `pkg/migration/worker.go`（`commandPipeline`：`Filter.Function==""` 时跳过 `RunFunction` 与第二次 `Parse()`）+ `pkg/shake/entry`（`ParseWithoutSlots()` / `ComputeSlots()`） | worker 每命令（1KiB RESTORE、Codis/standalone 目标）：`265.9 ns / 88B / 8 allocs` → **`83.2 ns / 40B / 3 allocs`**（≈3.2x）；原生 Cluster 目标 `1.84x`；`Debugf` 守卫：`400–423 ns / 2592B / 8 allocs` → **`2.7–2.9 ns / 0 / 0`** | **设计修正（重要）**：设计原文「仅目标为原生 Redis Cluster 时计算 CRC16 `CalcSlots`」**不可按字面实施**——`filter_slot.go` 在 `e.Slots` 为空时 `filtered==0` 会**静默 fail-open**（`block_slot` 失效），Lua `SLOTS` 全局也会变空。**已实施规则**：目标为原生 Cluster **或** 配置了 `allow_slot`/`block_slot` **或** 配置了 Lua function 时才计算。当前 `Spec.Filter` 尚不能表达后两者，生产上等价于「仅原生 Cluster」；后续暴露配置后自动生效 |
+| **K4** | `client/proto/writer.go`（`WriteStringSlice` / `AppendStringSlice` / `StringSliceSize`）+ `entry/entry.go`（`Serialize()` 单次精确分配、`WriteTo(*proto.Writer)` 零分配）+ `client/redis.go`（缓冲 `4KB/32KB → 256KB`，可配至 1MB） | `Serialize` `18 allocs → 1`；`WriteTo` **0 allocs**；1KiB 载荷 `593–668 ns → 148–179 ns`；256KiB 载荷 `41.8–44.6µs → 4.29–4.41µs`（≈10x） | 线字节与旧序列化逐字节一致（含空 argv、CRLF、二进制、512KiB RESTORE、2000 参数）；缓冲配置目前是**编程接口**（`SetRedisBufferSizes`），**未接入 TOML/spec 字段**；`Entry.WriteTo` 尚未被 writer 调用（K5 未用），当前收益来自 `Serialize` |
+| **K5** | `writer/redis_standalone_writer.go`（`WriterParallel` 默认 4、可配 1..16；单 key 按 `FNV-1a(key)%N` 固定车道；四类栅栏；每车道独立 `currentDB`；智能 Flush + `sync.Cond` 反压）+ `writer/shard_rate_limiter.go`（新，每目标分片**共享**限速器，小批量借用）+ `entry.Barrier`（`json:"-"`）+ `reader/sync_standalone_reader.go`（RDB→AOF 边界发 `BarrierEntry`）+ `spec.go`（`writer_parallel`） | 4KiB 载荷（≈RESTORE 尺寸）目标写吞吐 **+24%**、syscall 数不变；64B 小值**无收益**（受单生产者与 loopback 限制，且队列空即 Flush 使 syscall 增多）；**QPS 上限守恒已验证**（cap 1000/s、4 车道实测 959/s；30 万 QPS 默认档 4 车道 297k/s，未被放大 4 倍） | **九项对抗性顺序测试全通过**（同 key FIFO、全局命令栅栏、跨车道多 key、DB 切换、RDB→AOF 边界、限速守恒、写错误仍上报、优雅排空、智能 Flush）+ 2000 步随机模型对拍 + **变异测试**（去掉栅栏即失败）。**明确不使用 `CLIENT REPLY OFF`**。风险：每分片连接数 ×4（`4·S`）；`BarrierEntry` 携带 `PING` argv，若配置了 `block_command=PING` 等会被过滤掉（顺序仍由车道亲和与跨车道栅栏保证）；无 key 命令会串行排空；`go.uber.org/ratelimit` 已不再被该包使用（未跑 `go mod tidy`） |
+| **K6** | `reader/sync_standalone_stream.go`（新）+ `sync_standalone_reader.go` + `config/config.go`：`StreamRDB` 开关（**`ModeRDB` 默认开、`ModeSync` 默认关可显式开**）；有界内存管道（默认 64MiB）边收边喂 `rdb.NewLoader`；解析跟不上时**自动回退**到磁盘溢出文件 | 128MiB RDB：磁盘模式 `649ms` / 峰值堆 `156.5MiB` / 落盘 `134MB`；流式（64MiB 管道）`571ms` / `352.2MiB` / **落盘 0**；8MiB 管道 `544ms` / `228.9MiB` / **落盘 0** | loopback+APFS 下页缓存掩盖了磁盘收益，墙钟仅 1.14–1.19x；真实磁盘/受限网络收益未测。**缺失管道**：`pkg/migration/spec.go` 无 `stream_rdb` 字段、worker 未透传 ⇒ dashboard 无法切换（`ModeRDB` 仍自动开启）。因 `rdb.NewLoader` 只接受路径，实现经 `/dev/fd/<n>` 喂解析器（无 `/dev/fd` 平台自动回退磁盘）。新增状态字段 `rdb_streaming` / `rdb_stream_fallback`（FE 未展示） |
+
+**验收命令与结论**：`gofmt -l pkg cmd` 无输出；`go vet ./cmd/... ./pkg/...` 通过；`go build ./cmd/... ./pkg/...` 通过；**`go test -race -count=1 ./cmd/... ./pkg/...` 全量 38 个包全部 `ok`、0 data race**（`pkg/shake/...`、`pkg/migration` 已连续 3–4 轮复跑）。所有 K5 顺序测试另做变异验证（移除栅栏即失败）。
+
+**遗留项**：① K6 的 `stream_rdb` 未接入 `spec.go`/dashboard；② K4 的缓冲大小与 K2/K5 的 `scan_count`/`scan_dump_parallel`/`scan_queue_size`/`writer_parallel` 已进 `Spec.Advanced`，但 FE/dashboard API 尚未暴露；③ `pkg/shake/utils/UniqueQueue.go` 已无人使用待清理；④ K3 的 `allow_slot`/`block_slot`/`function` 尚无法由 `Spec.Filter` 表达；⑤ `doc/data_migration_zh.md` 未登记新增 Advanced 字段。
+
 ### Milestone 3（M3）：`codis-proxy` 热路径重构与零拷贝直通
 - **落地内容**：P1（无锁 Session + 1ms 时钟 + 惰性 Deadline）、P2（Striped-RCU 强一致路由栅栏）、P3（SPSC RequestChan + MPSC 批量 BackendConn + 按 DB 懒建连 + 默认 `ncpu=NumCPU()`）、P4（稳定槽位同后端多 key 聚合，带兼容开关）、P5（HotKeyCache 分片无锁 + QPS generation 降额失效 + ACL/Mirror 无锁化）、P6（Raw RESP 帧直通）、P7（显式生命周期/refcount 对象池）、PGO。
 - **M3 → M4 决策门禁（Go/No-Go Gate）**：完成 M3 后必须在 Linux 真机（Valkey 9.2.1 多分片集群）跑完 V0-Pre 对标压测并采集 `cpu.pprof` / `allocs.pprof`；根据实测瓶颈分布决定是否启动 M4。
 
+#### M3 实施记录（2026-12-06）
+
+> 状态：**P1 / P2 / P3 / P4 / P6 / P7 全部实施完成并通过本地验收**（P5 已在 M1 第二批完成；PGO 管道已在 S5 就绪，真实 profile 需 Linux 真机）。改动保留在工作树，未提交。所有倍数均为 macOS/arm64（Apple M2 Pro）本地实测，**不构成 Linux 真机验收结论**；正式倍数以 V2/V3 在 Linux 真机 Valkey 9.2.1 多分片集群上的对照数据为准。
+
+| 项 | 实施内容（主要文件） | 本地实测 | 备注 |
+| :--- | :--- | :--- | :--- |
+| **P1** | `pkg/proxy/clock.go`（新）+ `redis/conn.go` + `session.go` + `client_list.go` + `proxy.go`（一行）：全局 1ms 粗粒度原子时钟（随 Proxy 生命周期启停）；`connReader`/`connWriter` 惰性 Deadline（仅跨秒边界才 `SetDeadline`）；`Session` 的 `Ops`/`LastOpUnix`/`database`/`authorized`/`lastOpStr` 改单写者 + 原子读，**消除每请求 4 次 `Session.mu`** | Session 每请求状态：`118 ns → 7.5 ns`（≈16x）；连接写 `74 ns + 1.0 setwrite/op` → **`6.4 ns + 0 setwrite/op`**；时钟读 `33 ns → 1.85 ns` | **超时语义**：`timeout ≥ 2s` 走惰性路径，有效界为 `timeout−1s < 实际 ≤ timeout`（实测 2.001s），**绝不晚于标称超时**；`timeout < 2s` 保持逐次刷新（实测 501ms）；`timeout == 0` 仍为无 deadline。`client_list.go` 因字段类型变更被适配（围栏外必要改动）。请求耗时统计改为 1ms 量化（无偏但单样本噪声大）；QPS 限流改用粗粒度时钟（≤1ms 陈旧，GCRA 保守处理） |
+| **P2** | `pkg/proxy/slots.go`（重写）+ `forward.go` + `request.go` + `backend.go` + `router.go` + `acl_backend.go` + `hot_key_cache.go`：**Per-Stripe Atomic In-Flight Counter + COW Snapshot**（`slotStripeCount=64`，每条带独占 64B cache line）；热路径「先 `inflight.Add(1)` → 再 `state.Load()` → locked 则立即回退」；`blockAndWait()` 发布 `locked` 快照后等待**全部 64 条带 inflight 总和归零**才释放旧 `sharedBackendConn` | 路由临界区：串行 `19.0 ns → 9.5 ns`（≈2x）；**12 核并行同槽 `235 ns → 3.2 ns`（≈70x）** | 栅栏不逃逸已用**确定性测试**证明（请求停在快照加载后、`PushBack` 前，`FillSlot` 必须等待）；计数在成功/后端错误/取消/后端关闭/会话关闭/路由中止/内联迁移应答 7 条路径均精确归零。代价：`Slot` 增至 4160 B，`Router` ≈4.27 MB（+4.1 MB/进程）。`forwardSemiAsync` 重试循环期间持有快照（`fillSlot` 需等整个重试结束）。`acl_backend.go` 因字段移除被适配 |
+| **P3** | `request.go`（SPSC 无锁环 + `PopBatch`）+ `backend.go`（Vyukov MPSC 环 + 原子 `closed` 状态机，`loopWriter` 每次批量出队 ≤256 一次编码写出；**按 DB 懒建连** `conns [MaxDB]atomic.Pointer[[]*BackendConn]`）+ `session.go` + `cmd/proxy/main.go`（默认 `ncpu = runtime.NumCPU()`） | `RequestChan` push+pop `99 ns → 41 ns`（0 alloc）；后端写 **1 flush/req → 0.0039（512 请求 2 次 flush）**；仅用 DB0 时连接 **`16×parallel=32` → `2`** | 显式 `closed` 状态机 + `entrants` 屏障保证关闭时不丢请求；P2 条带计数在新队列下仍精确一次。**行为变化（设计内）**：客户端 `SELECT n` 不再立即让后端收到 `SELECT n`，直到真正有命令路由到该 DB。`backend_primary_parallel` 默认仍为 1（调优留给运维）；session/slot 连接亲和未实现（`parallel=1` 下无意义）。`SO_REUSEPORT` 因监听点在 `proxy.go`（当时围栏外）被阻塞，已在 P4 任务中补齐 |
+| **P6** | `pkg/proxy/redis/frame.go`（新：`FrameScanner` / `RespFrameScanner` / `FrameDecoder` / `RawBuffer`）+ `redis/encoder.go`（`EncodeRaw` / `WriteRaw`）+ `session.go` + `backend.go` + `config.go`（`proxy_raw_passthrough`，**默认 true**）：单 key 常规命令跳过 `[]*redis.Resp` AST，直接把 `rawFrameBytes` 写后端；回包经帧边界与首字节错误标记校验（识别 `MASTERDOWN`/`LOADING`）后直写客户端 | 单 key 透传 **`0.00 allocs/op`（V2 判据 ≤1 达成并超越）**；微基准 `158 ns / 159 B / 3 allocs` → **`129 ns / 0 B / 0 allocs`**；端到端每请求 `15 → 11 allocs`、`−232 B` | 22 项命令矩阵 + `MASTERDOWN`/`LOADING` + 200 命令管道与 AST 路径**逐字节一致**；混合 raw/AST 管道 FIFO 保序；`proxy_raw_passthrough=false` 逐字恢复旧路径。**有意收窄**：启用 Mirror 或热 key 缓存时**不走 raw 路径**（二者需要 P6 刻意不构造的 argv/回包 AST），因此 P7 第 6/7 项（mirror 引用计数、缓存回填拷贝）在结构上不可达、**未接线**（`RawBuffer.Retain/Release` 已实现并单测，后续接线是小改动） |
+| **P7** | `request.go`（`Request`+`WaitGroup` 合并池化，`releaseRequest` 在 `Encode/Flush`+`incrOpStats`+`mirrorResponded` **全部完成后**才清零归还）+ `backend.go` + `session.go`（放弃路径）+ `redis/conn.go`（`Begin/Release` 显式释放）+ `pkg/utils/unsafe2/cgo_slice.go`（**移除 `runtime.SetFinalizer`**） | 引用计数在 8 条生命周期路径（正常/后端错误/解码错误/取消/后端关闭/会话关闭/Proxy 关闭/Mirror 开关与丢弃）均精确归零；`Conn.Close()` 显式释放后 off-heap 字节回到基线（**无需 GC**） | `RawReq` 由「后端写出后 / `setResponse` / 会话放弃」三者之一 `Swap(nil)` 赢得释放权；`RawResp` 由写客户端或放弃路径释放；`Release()` 负计数有保护。**`unsafe2` 语义变更**：现在任何使用方都必须显式释放（审计确认当前仅 `pkg/proxy/redis/conn.go` 使用） |
+| **P4** | `config.go`（`proxy_multikey_aggregate`，**默认 false**）+ `forward.go`（`aggregateTarget` / `multiKeyPlan`，按**实际 `*BackendConn` 指针**分组）+ `session.go`（`resolveMultiKey` / `forwardParentAsOneShard` / `dispatchMGetAggregated` / `dispatchSumPlan`）+ `request.go`（`aggFences`）+ `backend.go` + `hot_key_cache.go` + `reuseport_linux.go`/`reuseport_other.go`（新，`proxy.go` 监听点改用 `listenProxy`） | 100 key `MGET`：单分片 `238 µs → 57 µs`（≈4.2x）、allocs `1604 → 534`；4 分片 `267 µs → 89 µs`（≈3.0x）；**后端命令数 `100 → 1`（单分片）/ `4`（4 分片）** | 仅稳定槽位且同一实际 `*BackendConn` 才合并；迁移中槽位**整条命令回退**逐 key `slotsmgrt`；`origIdx` 保留重复 key 原样下发（`MGET k k` → `*2`、`EXISTS k k` → `:2`、`DEL k k` → `:1`）；`DEL`/`EXISTS` 求和改用 `redis.Btoi64`（顺带修复旧的单字符假设）；ACL 下合并 `MSET` 整条拒绝、零半写、透传后端原生 `NOPERM`；单分片零拆分快速路径 0 子请求、Mirror 仍只镜像原始 argv 一次。`SO_REUSEPORT` 仅 Linux 生效（已交叉编译验证，darwin 走 `net.Listen` 回退） |
+
+**验收命令与结论**：`gofmt -l pkg cmd` 无输出；`go vet ./cmd/... ./pkg/...` 通过；`go build ./cmd/... ./pkg/...` 通过（含 `GOOS=linux`/`GOOS=darwin` 交叉编译）；**`go test -race -count=1 ./cmd/... ./pkg/...` 全量 36 个包全部 `ok`、0 data race**（`pkg/proxy` 已连续 5 轮复跑）。
+
+**遗留项**：① P6/P7 在 Mirror 与热 key 缓存同时启用时不生效（设计上的 raw 路径与二者互斥），需后续里程碑决定是否接线；② P4 开关默认关闭，灰度前须核对合并组的错误文案变化（原生错误 vs 旧 `bad mset/del/mget resp`）与 MSET 单分片原子性；③ P1 的 1ms 量化使单样本耗时统计噪声变大；④ PGO 仍缺 Linux `cpu.pprof`；⑤ M3→M4 的 Linux Profile 门禁因真机验收后置而**尚未执行**。
+
 ### Milestone 4（M4，由 M3 Profile 门控）：`codis-proxy` Sharded Reactor 引擎
 - **落地内容**：P8（`proxy_engine = "reactor"`，Per-Core epoll + 核内独占后端池 + `pendingRing` 跨后端 FIFO 重排 + 慢客户端 `EPOLLIN` 背压与超时隔离 + 慢路径卸载）。
+
+#### M4 实施记录（2026-12-06）
+
+> 状态：**P8 全部实施完成并通过本地验收**（`proxy_engine` **默认仍为 `legacy`**，非 Linux 自动回退）。改动保留在工作树，未提交。
+> **重要**：M4 的 Linux epoll 轮询器**未在本机执行**（无 Linux 主机），仅交叉编译 + vet 通过；引擎主体通过可移植的 `probePoller` 在 darwin 上完整测试。**M3→M4 的 Linux Profile 门禁因真机验收后置而尚未执行**，因此 M4 以「默认关闭 + 可回退」方式交付。
+
+| 项 | 实施内容（主要文件） | 本地实测 | 备注 |
+| :--- | :--- | :--- | :--- |
+| **P8** | 新增约 2.9k 行：`pkg/proxy/reactor.go`（引擎/生命周期/清扫/客户端环）、`reactor_client.go`（读→扫描→无锁路由→批量写）、`reactor_backend.go`（核内独占非阻塞后端连接、批量 `write(2)`、FIFO 回包队列）、`reactor_slow.go`（慢路径卸载池）、`reactor_frame.go`（零分配帧扫描器）、`reactor_io*.go` / `reactor_poll.go` / `epoll_linux.go` / `reactor_poller_other.go`（I/O 与就绪抽象）、`reactor_engine_linux.go` / `_other.go`（平台门控与绑核）；`config.go` 新增 `proxy_engine`（**默认 `legacy`**，非法值拒绝）；`proxy.go` 接入引擎选择与非 Linux 回退；`config/proxy.toml` 按 `--default-config` 重新生成（此前自 P4/P6 起已陈旧） | 64 客户端资源占用：legacy `+128 goroutine / +128 fd`（2/客户端）→ **reactor `+1 goroutine / +130 fd`（0/客户端）**；命令帧扫描 `38.7 ns/op、801 MB/s、0 alloc`；回包帧扫描 `12.0 ns/op、11.3 GB/s、0 alloc` | **未测**：Linux + 真实 Valkey 集群的端到端吞吐/P99（本机无 Linux、无 Valkey）。darwin 上引擎受 200µs 采样轮询器限制，流水线数字（legacy 252k req/s vs reactor 56k req/s @depth32）**反映的是轮询器而非引擎**，不构成回归结论。**10x 未被证明**：快路径刻意收窄（启用热 key 缓存 / ACL 身份的会话、迁移中或半异步槽位、多 key、流命令全部走卸载路径），需真实负载先测卸载比例 |
+
+**架构要点**：
+- **引擎选择**：`legacy`（默认）完全走 M4 之前的代码路径；`reactor` 仅在 Linux 构造，否则记录日志并回退 `legacy`；reactor 启动失败时回退到同一监听上的 legacy accept 循环（reactor 不关闭 `s.lproxy`）。
+- **Per-core share-nothing**：`N = GOMAXPROCS` 个 reactor，各 `LockOSThread` + 尽力绑核，一个 epoll fd + eventfd；客户端表、核内后端表、环槽、缓冲区、清扫全部只由该协程触碰；跨协程只走 `post()` 收件箱 + `Notify()`。
+- **`pendingRing` 跨后端 FIFO 重排**：每客户端一条容量 `session_max_pipeline` 的在途环（从 32 按需增长）；请求占尾槽 `slotIdx`，`(clientFD, slotIdx)` 压入目标后端 FIFO 队列；回包写入**自己的槽**并置 `ready`，仅当头部连续 `ready` 才按严格 FIFO 摘出 → 跨任意多后端、跨快/慢路径混合都严格保序（已用 depth 2/3/8/32 与反序释放闸门验证）。
+- **背压与隔离**：`pendingRing` 达高水位或待写缓冲达 `max(256KB, session_send_bufsize*2)` 时立即 `EPOLL_CTL_MOD` 摘除该 fd 的 `EPOLLIN`（保留 `EPOLLOUT`），降至 50% 才恢复；写阻塞超过 `session_send_timeout` 主动关闭并回收缓冲，**同核其他客户端与共享后端不受阻塞**。
+- **慢路径卸载**：`SLOTSMGRT`、防暴破 `AUTH`、`ACL DRYRUN` 等阻塞操作暂停该客户端 `EPOLLIN` 后投递辅助协程池（`max(4, GOMAXPROCS)`），完成后经 eventfd 通知**原 reactor** 恢复写回。
+- **路由复用**：快路径调用真实 `slot.acquireRoutingSnapshot` 并保留 `slotStripe`，回包走真实 `BackendConn.setResponse`/`setRawResponse` 释放 → `blockAndWait` 栅栏对 reactor 流量同样成立；其余路径在卸载池中运行**未修改**的 `Session` 逻辑，故字节与 legacy 一致。
+
+**验收命令与结论**：`gofmt -l pkg cmd` 无输出；`go vet ./cmd/... ./pkg/...` 通过（含 `GOOS=linux` vet）；`go build` 通过（含 `GOOS=linux`/`GOOS=darwin` 交叉编译与 `GOOS=linux go test -c`）；**`go test -race -count=1 ./cmd/... ./pkg/...` 全量 36 包 `ok`、0 data race**（`pkg/proxy` 连续 6 轮）。九项验收（跨后端 FIFO / 高水位 / 慢客户端隔离 / 背压恢复 / 慢路径卸载 / 栅栏集成 / 引擎开关与非 Linux 回退 / 协议等价 32 命令矩阵含 ACL·QPS·热 key·Mirror·多 DB / 泄漏检查 2560 请求后 fd 与 goroutine 回到基线）全部通过。
+
+#### M4 暴露并修复的 legacy 既有数据竞争（2026-12-06）
+
+M4 的 QPS 协议等价测试暴露了 **legacy 引擎的一处既有数据竞争**（先于 M1–M4 全部改动存在，上游自带）：
+
+- **根因**：`Session.stats.opmap`（`map[string]*opStats`）被同一 session 的两个协程并发读写 —— `loopReader` 侧的 `incrOpFails`（`getOpStats` 读 + 首次插入）与 `loopWriter` 侧的 `incrOpStats` / `flushOpStats`（读 + 插入 + **遍历**）。M3-P1 移除 `Session.mu` 时未覆盖该 map。
+- **修法**（`pkg/proxy/stats.go` + `session.go`）：已知命令走 `opTable` 派生的**固定槽位表** `sessionOpTable{ slots []atomic.Pointer[opStats] }`（与 `pkg/shake/status` K1 同构），稳态热路径为「数组下标 + 原子读」，**无 map 写、无锁、无分配**；`opTable` 之外的命令名（模块命令、空名）走 `s.stats.mu` 保护的 `otherOpStats`，与 mirror 的未知命令计数同构；`flush.n/nano` 一并改原子。**未重新引入 `Session.mu`**。
+- **语义保持**：`/api/proxy/stats` 的 `GetOpStatsAll()` JSON 形状、字段名、排序与 `usecs_percall` 推导均未变；新测试把同一命令序列分别喂给新实现与**冻结的 legacy map 实现**，比对 `GetOpStatsAll()` 序列化 JSON、`OpFails()`、`OpTotal()` **逐字节一致**。
+- **验证**：先把 `session.go`+`stats.go` 回退为 legacy 实现跑新测试 → `--- FAIL` + **18 次 `WARNING: DATA RACE`** + `fatal error: concurrent map read and map write`；恢复修复后 `pkg/proxy` 连续 5 轮 `-race` 全绿、全量 36 包 `ok`。
+- **代价**：已知命令热路径 `9.4 → 11.6 ns/op`（+~2 ns），失败路径 +~0.8 ns，未知命令名 +~11 ns（改为持每 session 互斥）；全部 0 alloc。每 session 固定表 1832 B（`len(opTable)=229`），`proxy_max_clients=1000` 时合计约 1.8 MB。
+- **顺带审计**：逐项检查了 `loopReader`/`loopWriter`/admin 可达的共享可变结构（`Ops`/`LastOpUnix`/`lastOp`/`database`/`authorized`/`seedSeq`/`broken` 原子安全；`quit` 单主；`aclIdentity` 原子指针；`authBruteforce` 自带锁；`frameDecoder`/`replyDecoder` 单协程；`stats.total`/`fails` 原子；Proxy 级 `cmdstats`/`clientSessions`/`lastSysUsage`/`rawStats`/`opStatsReporter`/qps 限流均安全），锁序仅 `Session.stats.mu → cmdstats`，无反转。
+
+#### 独立审计缺陷修复记录（2026-12-06）
+
+> 以 v6 定稿（commit `21f0b174`）为基线的全量只读审计发现 **40 项缺陷**（P0 15 项 / P1 17 项 / P2 8 项）。全部已修复并补齐回归测试，改动保留在工作树、未提交。**验收**：`gofmt -l pkg cmd` 无输出、`go vet` 通过、`go build` 通过（含 `GOOS=linux`/`darwin` 交叉编译）、**`go test -race -count=1 ./cmd/... ./pkg/...` 36 包全 `ok`、0 data race**。
+
+**P0（15 项）**
+
+| # | 缺陷 | 修复 |
+| :--- | :--- | :--- |
+| 1 | **P4 聚合自死锁**：`aggregateTarget` 调用阻塞式 `acquireRoutingSnapshot`，同槽多 key（`MGET {tag}:1 {tag}:2`）+ 并发 `FillSlot` 永久互锁并锁死 `Router.mu`；跨槽为 AB-BA 死锁 | 新增非阻塞 `tryAcquireRoutingSnapshot`（`forward.go`），锁定即**整条命令回退逐 key 拆分**；`multiKeyPlan.dispatch` 改两阶段（先推合并组、再交阻塞路径），任何协程都不在持有 inflight 时等待槽位。回归测试用 10s 超时跑 200 轮，旧代码 `panic: test timed out` |
+| 2 | **P4 `backend_primary_parallel > 1` 聚合失效**：`MakeSubRequest` 用 `r.seed+i`，分组与派发解析到不同 `*BackendConn` | 抽出单一 `pickBackend`，整个 plan 用同一 seed，分组与派发为同一决策（已测 `parallel=2` 可合并） |
+| 3 | **P7 堆外 UAF**：`Session.Start` 把 `BeginWriter/BeginReader` 放在 `go func()` 内，一侧提前退出触发 `Conn.Close()` 后另一侧写入已 `cgo_free` 的 C 内存 | 改为**启动协程前**调用（对齐 `backend.go:517-518`）；回归测试证明旧代码会释放未启动侧的 196608 字节 |
+| 4 | **Reactor `growRing` 破坏全部在途槽位** + `ringMax=SessionMaxPipeline`（默认 10000，非 2 的幂）导致掩码越界覆写 | 槽位改为**绝对单调索引**，`growRing` 按绝对索引拷贝、不改 `head/tail`、无需修正 `be.pending[].slot`/`slowJob.idx`；容量取 `nextPowerOfTwo(...)`；`reserveSlot`/`growRing`/`deliverSlot` 加不变量断言 |
+| 5 | **Reactor 原始回包零拷贝 100% 失效**：`deliverReply` 未设 `rb.Canonical/rb.Type` | 补齐赋值；实测 canonical 回包 `raw=2, decoded=0`（旧代码 `raw=0, decoded=1`），单回包 `1689 ns/8655 B/5 allocs` → `53.5 ns/144 B/1 alloc` |
+| 6 | **Reactor 关停顺序 panic**：`Close()` 先关 `slow` 再停 reactor → `send on closed channel`；且 `p.ch` 满时阻塞事件循环线程 | 两阶段关停（`beginDrain` → `slow.Close()` → `stop()`）；`submit` 改非阻塞 + 有界队列 + `closed` 保护；满队列改为回错误并关闭该客户端 |
+| 7 | **Reactor 事件循环自死锁**：`reactorForward` 在单线程循环上阻塞等待槽位，无法读回包释放 inflight | 改用非阻塞 try-acquire，锁定则转慢路径协程；并把 `router.isOnline()` 移到 acceptor 协程（否则新连接会经 `Router.mu` 死锁） |
+| 8 | **Reactor `r.RawKey` 别名 `c.in`**：`compactClientInput` 覆写后慢路径/Mirror 读到脏字节 | 改为拷贝（与 `RawReq` 一致） |
+| 9 | **Reactor 后端批量写 >256 滞留** | 写后若 `be.sent < be.outstanding()` 则 `markBackendDirty`，同轮继续编码。**（二轮复核补充）**：仅在 `!wantWrite`（未等待可写）时才重新标记，且**仅当 `be.out` 无未写字节时**才编码下一批（≤256 帧），否则对端不排空时 `be.out` 会无界膨胀——实测峰值 `16,428,000 B → 2,102,784 B`（恰好一个写批次） |
+| 10 | **Reactor 建连失败永久泄漏 `SlotStripe.inflight`** | dial/注册失败即 `failBackendRequests` 释放 inflight 并回错误；`sweep` 对 `conn == nil` 的后端不再静默跳过：**拓扑中已无任何快照引用的地址直接回收**（不再每 5s 无限重连），**退避窗口内的排队请求立即失败**（释放 inflight，最多等一个 100ms 清扫周期而不是下一次建连的 5s），只有到达重试时刻才重新建连 |
+| 11 | **K5 `BarrierEntry` 被过滤/变成真 PING**：`BlockCommand:["PING"]`/`AllowCommand`/`BlockCommandGroup`/`AllowDB` 会静默丢弃 RDB→AOF 栅栏，Lua 会重建 `Barrier:false` 的真 PING，并污染计数；`fileWriter` 会写入导出文件 | `commandPipeline.process` 在 parse/filter/Lua/计数**之前**直通栅栏；`file_writer` 跳过栅栏；6 种过滤组合 + 真实 4 车道写端回归测试 |
+| 12 | **P6 长行退化**：`RespFrameScanner` 用 `ReadSlice('\n')`，超缓冲的单行报 `ErrBufferFull`（旧 `Decoder` 用 `ReadBytes`） | 新增 `readTextLine`：快路径仍 `ReadSlice` 零拷贝，仅 `ErrBufferFull` 时累积；**header 行仍用 `ReadSlice`** 以保持与 `Decoder.decodeInt` 一致的拒绝语义 |
+| 13 | **P6 512MB 预分配 DoS**：读到 `$len` 即 `grow(m+2)` | 新增 `rawBuilder.readBulk` 按实际到达字节分块增长（首块 4KB 池化 slab，上限 1MiB）；伪造 `$536870912` 的峰值分配 **`536,888,584 B → 12,024 B`** |
+| 14–15 | Reactor `incrOpTotal` 从未调用 / 慢路径 `incrOpStats` 双计 | 统一到 `dispatchCommand` 单点计数；移除 worker 侧重复调用；测试断言 `OpTotal` 与 per-op `calls` 精确 |
+
+**P1（17 项）**
+
+| 缺陷 | 修复 |
+| :--- | :--- |
+| S5 `gcPauseSeconds` 首桶 `lo == -Inf` 时产出 `-Inf` 污染 `GC.TotalPauseMs` | 无界桶改用其**有限**边界估算（underflow 用 `hi`、overflow 用 `lo`、双侧无界跳过）；测试断言 `TotalPauseMs == 21` |
+| HA 把「未采集到 stats」误判为 `CodeSyncReady` | `ServerHealth.Missing`；`newServerHealth(nil)` 标记 Missing；HA 映射为 `CodeMissing`，绝不 promote |
+| HA 主循环仍拉全量 `Stats()` | 改用 `/api/topom/health`（新增紧凑 `groups`/`proxies`），`?probe=1` 仅用于故障后复检；载荷 **`39,469 B → 589 B`（67x）**；全部既有 HA 决策测试不变 |
+| `Topom.Health()` 未无锁化（`probe==false` 也两次加锁） | 改读 `readTopoSnapshot`+`readStatsView`；慢写期间实测 **`19.4 µs`**（旧为阻塞至写结束） |
+| D4 混合 Epoch 批次绕过任期拦截 | Level-1 改为**逐槽**对照实时 `proxyMaxEpoch`；`[slot0(e=10), slot1(e=5)]` 现在拒绝 slot1；7 条既有验收路径不变 |
+| 其它读入口仍持 `s.mu` | `GetProxyQPSLimit` / `verifyRDBAnalysisRemoteFetchServer` / `topomPitrDeps` 全部改读快照（测试：持 `s.mu` 时 2s 内返回） |
+| K4 零拷贝未接入写端、`SetRedisBufferSizes` 不可达 | 写端改用 `e.WriteTo(l.client.ProtoWriter())`（线字节一致）；缓冲大小经 `config`+`spec`+`worker` 贯通（默认 256KiB，上限 1MiB）；热路径 `227 ns/1152 B/1 alloc → 117 ns/0 B/0 alloc` |
+| K5 限速器低 QPS 过睡（硬编码 batch=16） | `limiterBatchSize(interval)`：间隔大时批量为 1；cap 10/s 实测 **10.5/s**（旧 3.8/s），cap 20000/s 实测 19851/s 不超限 |
+| K5 `ctx.Done()` 空 case 导致 4–16 车道 100% CPU 空转 | 取消后置 `ctxDone = nil` 并阻塞至 `Close`；16 车道 400ms 实测 **0.000 s CPU** |
+| `TargetRedisMaxQPS == 0` 经 spec.json 不可达 | `Advanced` 改为**存在性敏感** JSON：显式 `0`/`"unlimited"` 关闭限速，缺省仍 300000；新增 `TargetRedisMaxQPSUnlimited` |
+| writer `Close()` 未关 client；每秒无 key PING 触发全分片 `drain()` | `Close()` 关闭各车道 client；新增 `KeepAlive` 标记路由到 `lanes[0]` 且不触发栅栏 |
+| K6 `StreamRDB` 未接线 | `Spec.Advanced.StreamRDB *bool` + worker 透传（ModeRDB 默认开、ModeSync 默认关不变）；topom 侧字段已由另一路补齐 |
+| 新增 `Spec.Advanced` 字段未暴露 | `DataMigrationCreateRequest` 新增 `scan_count`/`scan_dump_parallel`/`scan_queue_size`/`writer_parallel`/`stream_rdb` 并贯通到 spec |
+| Reactor `slowJob` panic 后 `slowInFlight` 永为 true | panic 路径 post 回 reactor 清标志并关闭该客户端 |
+| Reactor `failBackendRequest` 漏 `SessionBreakOnFailure` | 补 `incrOpFails` + `closing` 置位 |
+| `epollPoller` 的 `wake`/`epfd` 非原子、`Del` 未忽略 `ENOENT` | 改 `atomic.Int32`，`Close` 交换为 −1；`Del`/零掩码更新容忍 `ENOENT`+`EBADF`（Linux 测试已写，仅交叉编译+vet） |
+| Reactor 未设防误启用 | 新增 `proxy_engine_experimental`（默认 false）：`proxy_engine = "reactor"` **必须同时**置该开关，否则 `Validate` 拒绝；启动打印显著「未在 Linux 验证」警告 |
+
+**P2（8 项）**：Mirror 改用共享惰性 deadline 状态机（20 回复 `40 → 2` 次 syscall，静默目标 2.007s 仍不超标称）；热 key 缓存改存**不可变预编码 RESP 字节**（命中零拷贝、0 alloc，字节与旧输出一致）并改用粗粒度时钟（每次查找 −31 ns）；槽位失效位图覆盖 `Proxy.FillSlots`/`Proxy.FillSlot`/`Router.FillSlots`/`Router.FillSlot`/`SwitchMasters`/`Close`（每次路由变更恰好 1 次扫描）；`backendQueue` 生产/消费计数补 cache-line 隔离；O3 `--config-restore` 的 Group/Proxy 改批写（273 键 `273 puts → 5 txn`）；O3 `--list-group`/`--list-proxy` 改用新增 `GET /api/topom/topology/{xauth}`（载荷 `37,744 B → 745 B`，**渲染输出逐字节一致**）；删除死代码 `UniqueQueue.go` 与 `rdbAnalysisMultipartMemoryMax`；`doc/data_migration_zh.md` 全文同步（每条断言附 file:line 证据）。
+
+**仓库卫生**：删除根目录未跟踪构建产物 `ha`（13 MB）、`proxy`（34 MB）、`proxy.test`（35 MB）；修正 `pkg/shake/README.md` 中「仅 3 个文件与上游不同、其余 64 个逐字节一致」的失效表述。
+
+**审计确认合规的项**：`extern/` 100% 未触碰；`config/dashboard.toml` 与 `config/proxy.toml` 均与 `--default-config` 逐字节一致；K3 的三条件 CRC16 规则经复核为**必要纠偏**（v6 字面规则会让 `filter_slot.go` 静默 fail-open）。
+
+**仍未闭环**：① Reactor 的 epoll 路径仍**从未在 Linux 实跑**（已加双开关防护）；② M3→M4 的 Linux Profile 门禁因真机验收后置仍未执行；③ P6/P7 在 **Mirror** 启用时仍走 AST 路径（Mirror 需要 argv AST，已评估并接受）；④ 热 key 缓存启用时**请求侧** raw 路径仍被整体关闭（命中侧已零拷贝；放宽到「仅对已配置热 key 关闭」是安全的后续项）；⑤ `go.mod` 仍列 `go.uber.org/ratelimit` 为 indirect（已无 Go 文件引用，未跑 `go mod tidy`）。
 
 ---
 
