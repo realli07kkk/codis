@@ -79,7 +79,7 @@
 | PITR 数据闪回 | **通过（ENV-03，1 项固定 skip）** | `pitr/run_pitr.py` 11 passed / 1 skipped（`pitr-cancel-in-truncate`，S17 语义未定稿）；`valkey-check-aof` 真机截断 | 同上 |
 | RDB Analysis + RDB HTTP 导出 | **已通过（ENV-03）** | `rdb/run_rdb_analysis.py` 7/7：`VALKEY081` 导出、remote fetch、upload、workspace、拒绝类 | 同上 |
 | FE 控制台（远端直连） | **已通过（ENV-03）** | 本地 Playwright 直连 `EIP:8080/18080` 10 passed / 4 `@serverOnly` skipped；总览页显示 `server_name=valkey valkey=9.2.1` | 同上 |
-| 性能基线 | **未验证** | ENV-01 与 ENV-03 均按要求明确跳过性能测试；现有 Linux 数字只到 Redis 8.6.3（§6.5/§6.6） | — |
+| 性能基线 | **未验证** | ENV-01 与 ENV-03 均按要求明确跳过性能测试；现有 Linux 数字只到 Redis 8.6.3（§6.5/§6.6）。采集脚本已就绪：`scripts/validation/perf/run_benchmark.py --extended`（4 个基础 case + 11 个 V0-Pre/V3 扩展 case） | 只差 Linux 真机执行窗口 |
 
 ### Valkey 9.2 codis-server 引擎切换（2026-12-04，ENV-03 Linux 真机登记）
 
@@ -105,7 +105,7 @@ A0–A8 功能与集成面已在 ENV-03 登记完成（见 [valkey9_codis_server
 
 | 类别 | 未覆盖项 | 现状 / 影响 | 记录位置 |
 | --- | --- | --- | --- |
-| 性能 | Valkey 9.2.1 吞吐与 P50/P99 基线、阈值判定 | ENV-01/ENV-03 均按要求跳过；现有 Linux 数字只到 Redis 8.6.3 | 本文件「性能基线」行、[functional_regression_zh.md](functional_regression_zh.md) §6.5/§6.6 |
+| 性能 | Valkey 9.2.1 吞吐与 P50/P99 基线、阈值判定 | ENV-01/ENV-03 均按要求跳过；现有 Linux 数字只到 Redis 8.6.3。采集脚本已就绪（`scripts/validation/perf/run_benchmark.py --extended`），但尚未在 Linux 真机执行 | 本文件「性能基线」行、[functional_regression_zh.md](functional_regression_zh.md) §6.5/§6.6 |
 | 性能 | Mirror 主路径 P50/P99 延迟对比 | 一期功能已验证，延迟影响未测 | [proxy_mirror_zh.md](proxy_mirror_zh.md) §3 |
 | 稳定性 | A6 30 分钟长稳压测（`active_io_threads_num > 1`） | 只验证了 `io-threads 4` 下的功能并发共存 | [valkey9_codis_server_zh.md](valkey9_codis_server_zh.md) §5 |
 | 平台 | `linux/arm64` 发布构建 / 交叉工具链 | 只在 `linux/amd64` 验证 | 本文件「多平台发布构建」行 |
@@ -126,7 +126,9 @@ A0–A8 功能与集成面已在 ENV-03 登记完成（见 [valkey9_codis_server
 
 ## 脚本索引
 
-各能力的真机验证脚本已入库到 `scripts/validation/`。**整体功能回归**（一次迭代后把集群拉起来、把各功能跑一遍）的方法、模块 ↔ 脚本总表与长期验证记录见[真机整体功能回归手册](functional_regression_zh.md)；本轮验证清单与执行顺序见[真机脚本验证清单](realmachine_checklist_zh.md)；脚本总索引（目录说明、快速开始、能力↔文档↔脚本总表、证据约定、实测与文档差异、限制）见 [scripts/validation/README.md](../../scripts/validation/README.md)。浏览器用例路径相对 `scripts/validation/`。
+各能力的真机验证脚本已入库到 `scripts/validation/`。**整体功能回归**（一次迭代后把集群拉起来、把各功能跑一遍）的方法、模块 ↔ 脚本总表与长期验证记录见[真机整体功能回归手册](functional_regression_zh.md)；本轮验证清单与执行顺序见[真机脚本验证清单](realmachine_checklist_zh.md)；脚本总索引（目录说明、快速开始、能力↔文档↔脚本总表、证据约定、实测与文档差异、限制）见 [scripts/validation/README.md](../../scripts/validation/README.md)。
+
+**10x 性能优化（M1–M4）的真机验证方案**见 [performance_10x_zh.md](performance_10x_zh.md)：基线 `21f0b174` 对照待测 `284f016e`，P0–P8 阶段划分、V0-Pre–V8 判据、A/B 交替测量设计、第 1 轮「只记录不修改」纪律、18 项行为变化观察清单、门禁与采集工具现状（`perf/run_benchmark.py --extended` 已补齐 V0-Pre/V3 的测量面，见其 §12）。**该方案尚未执行**，执行后在本索引新增 `ENV-04` 并更新「性能基线」行。浏览器用例路径相对 `scripts/validation/`。
 
 状态：**2026-12-04 已在 ENV-03 完成 Linux 真机全量功能脚本回归**（Valkey 9.2.1 + Proxy 命令镜像一期，含新增 `valkey` 10/10 与 `mirror` 6/6，见[手册 6.7 节](functional_regression_zh.md#67-linux-2026-12-04-env-03valkey-921--proxy-命令镜像一期全量回归4-轮收敛)）。
 
@@ -147,7 +149,7 @@ A0–A8 功能与集成面已在 ENV-03 登记完成（见 [valkey9_codis_server
 | RDB Analysis | `scripts/validation/rdb/run_rdb_analysis.py` | `browser/tests/rdb-analysis.spec.js` | [rdb_analysis_zh.md](../rdb_analysis_zh.md) |
 | 数据迁移控制台 | `scripts/validation/migration/run_migration.py` | `browser/tests/migration.spec.js` | [data_migration_zh.md](../data_migration_zh.md) |
 | codis-ha | `scripts/validation/ha/run_ha.py` | — | [tutorial_zh.md](../tutorial_zh.md)（HA）、[architecture_zh.md](../architecture_zh.md) |
-| 性能基线（只记录不判阈值） | `scripts/validation/perf/run_benchmark.py` | — | [benchmark.md](../benchmark.md) |
+| 性能基线（只记录不判阈值） | `scripts/validation/perf/run_benchmark.py`（默认 4 case；`--extended` 追加多分片 / 单·多 Proxy / pprof / 100-key / QPS·ACL·HotKeyCache·Mirror 场景矩阵） | — | [benchmark.md](../benchmark.md)、[performance_10x_zh.md](performance_10x_zh.md) |
 | FE 浏览器冒烟 | —（环境由 `scripts/validation/env/setup_cluster.py --fe` 提供） | `browser/tests/fe-smoke.spec.js`（5 页） | [../../cmd/fe/assets/README.md](../../cmd/fe/assets/README.md) |
 | 一键套件（编排上述步骤） | `scripts/validation/suite/run_suite.py` | 经 `--with-browser` 触发 | [functional_regression_zh.md](functional_regression_zh.md) |
 

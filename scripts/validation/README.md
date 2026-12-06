@@ -6,7 +6,7 @@
 
 ## 用途与边界
 
-- 覆盖：环境采集与集群生命周期、构建与 CLI 契约、功能 gate（默认 Valkey 9.2.1，Redis 8.6.3 基线可选）、依赖与供应链安全扫描、集群基础功能（拓扑 / 路由 / slot 迁移 / rebalance / 在线注册）、Proxy 能力（CLUSTER NODES / CLIENT LIST / Stream / 热 key 缓存 / AUTH 防暴破）、Codis ACL、Proxy QPS 限流、PITR 数据闪回、RDB Analysis、数据迁移控制台、codis-ha、性能基线（只记录不判阈值）、FE 浏览器用例，以及把它们串起来的一键套件。
+- 覆盖：环境采集与集群生命周期、构建与 CLI 契约、功能 gate（默认 Valkey 9.2.1，Redis 8.6.3 基线可选）、依赖与供应链安全扫描、集群基础功能（拓扑 / 路由 / slot 迁移 / rebalance / 在线注册）、Proxy 能力（CLUSTER NODES / CLIENT LIST / Stream / 热 key 缓存 / AUTH 防暴破）、Codis ACL、Proxy QPS 限流、PITR 数据闪回、RDB Analysis、数据迁移控制台、codis-ha、性能基线（`valkey-benchmark` 基础 4 case，`--extended` 追加多分片直连 / 单·多 Proxy 容量 / pprof / 100-key MGET·MSET / QPS·ACL·HotKeyCache·Mirror 场景矩阵，只记录不判阈值）、FE 浏览器用例，以及把它们串起来的一键套件。
 - 不覆盖：多机部署、coordinator 故障注入、性能阈值判定、Linux 专属行为（fork/RDB、复制）、多平台交叉构建与发布目录结构。完整清单见[限制](#限制)。
 - 脚本只做单机布局：dashboard、fe、proxy、codis-server、etcd（本地模式时）全部同机，coordinator 统一为 etcd 3.7（也可以用 `--etcd-endpoints` / `--etcd-config` 接外部 etcd）。ENV-01 那种双机布局没有脚本化。
 - 证据是本地 JSON 文件，默认落在 `.runtime/`（已 gitignore）；入库的只有文档，以及文档里引用的证据路径。
@@ -49,7 +49,7 @@ scripts/validation/
 ├── ha/
 │   └── run_ha.py                # codis-ha 故障切换与拓扑恢复，4 个 case
 ├── perf/
-│   └── run_benchmark.py         # valkey-benchmark 性能基线（只记录不判阈值），4 个 case
+│   └── run_benchmark.py         # valkey-benchmark 性能基线（只记录不判阈值）：4 个基础 case + 11 个 --extended 扩展 case
 ├── suite/
 │   └── run_suite.py             # 一键套件：起集群 -> 按序跑全部脚本 -> 汇总 JSON + Markdown
 └── browser/
@@ -108,6 +108,12 @@ python3 scripts/validation/qps/run_qps_limit.py           --cluster <cluster.jso
 python3 scripts/validation/pitr/run_pitr.py               --cluster <cluster.json>
 python3 scripts/validation/rdb/run_rdb_analysis.py        --cluster <cluster.json>
 python3 scripts/validation/migration/run_migration.py     --cluster <cluster.json>
+
+# 性能基线：默认只跑 4 个基础 case；--extended 追加 V0-Pre/V3 矩阵
+# （会临时开关 ACL / QPS、重启 proxy 0 注入 HotKeyCache / Mirror 配置，故放在功能步骤之后、ha 之前）
+python3 scripts/validation/perf/run_benchmark.py          --cluster <cluster.json>
+python3 scripts/validation/perf/run_benchmark.py          --cluster <cluster.json> --extended --pprof-seconds 30
+
 python3 scripts/validation/ha/run_ha.py                   --cluster <cluster.json>   # 必须最后
 
 python3 scripts/validation/env/teardown_cluster.py --cluster <cluster.json>
@@ -149,8 +155,8 @@ CODIS_CLUSTER=<本地改写为 EIP 的 cluster.json> npx playwright test --repor
 | --- | --- |
 | 工作目录 | 默认 `<repo>/.runtime/realmachine/<run-id>/`；`<run-id>` 是 UTC 时间戳，形如 `20261124T120000Z`（`vlib.new_run_id()`）。`setup_cluster.py --workdir` 可覆盖 |
 | 证据文件 | 默认 `<repo>/.runtime/realmachine/<脚本名>-<run-id>.json`，`--output` 可覆盖；各脚本默认名见下表 |
-| 场景脚本参数 | `--cluster <cluster.json>` 必填；`--output <evidence.json>` 可选；`--repo` 只在仓库根自动探测失败时需要 |
-| 完整参数 | 每个脚本都支持 `--help`，以它为准；例如 `run_acl.py --skip-restart`、`run_pitr.py --timeout`、`run_functional_gate.py --gate / --baseline / --only / --skip-build` |
+| 场景脚本参数 | `--cluster <cluster.json>` 必填（唯一的例外是 `perf/run_benchmark.py --list`，只打印解析后的 case 列表）；`--output <evidence.json>` 可选；`--repo` 只在仓库根自动探测失败时需要 |
+| 完整参数 | 每个脚本都支持 `--help`，以它为准；例如 `run_acl.py --skip-restart`、`run_pitr.py --timeout`、`run_functional_gate.py --gate / --baseline / --only / --skip-build`、`perf/run_benchmark.py --extended / --list` |
 | 退出码 | 0 = 全部 case `passed`；1 = 有 `failed`（含脚本未捕获异常）；2 = 没有 failed，但有 `blocked` / `skipped`。`build/run_build_contract.py` 特例：操作者主动跳过（`--skip-build` / `--skip-platform` / 未给 `--with-gotest`）的 case 不降级，只有 failed / blocked 影响退出码 |
 | 证据结构 | 顶层 `script` / `feature` / `scope` / `cluster` / `generated_at` / `host` / `head` / `status` / `notes` / `cases[]`；每个 case 有 `id` / `title` / `status` / `steps` / `data` / `error` / `reason` / `duration_sec` |
 | 状态复位 | 场景脚本在 `finally` 中复位自己改动的状态（ACL 关闭、QPS 限流归 0、PITR/RDB 任务删除）；集群进程由 `teardown_cluster.py` 收尾 |
@@ -175,7 +181,7 @@ CODIS_CLUSTER=<本地改写为 EIP 的 cluster.json> npx playwright test --repor
 | `rdb/run_rdb_analysis.py` | `run_rdb_analysis-<run-id>.json` |
 | `migration/run_migration.py` | `run_migration-<run-id>.json` |
 | `ha/run_ha.py` | `run_ha-<run-id>.json` |
-| `perf/run_benchmark.py` | `run_benchmark-<run-id>.json`（日志目录 `run_benchmark-<run-id>/`） |
+| `perf/run_benchmark.py` | `run_benchmark-<run-id>.json`（工作目录 `run_benchmark-<run-id>/` 存每条 benchmark 日志；`--extended` 另存 `proxy-<i>-cpu.pprof` / `proxy-<i>-allocs.pprof`） |
 | `suite/run_suite.py` | `suite-<run-id>.json` + `suite-<run-id>.md`（子证据为 `<step>-<suite-run-id>.json`） |
 
 `cluster.json` 的关键字段：`product`、`workdir`、`xauth`、`bin_dir`、`coordinator`、`dashboard`、`fe`、`proxies[]`、`groups[].servers[]`、`features{aof, rdb_export, pitr}`。`cleanup.json` 记录每个进程的停止结果、端口是否释放、workdir 是否删除，用于回填 ENV 的"已销毁"状态。场景脚本按 `features` 做整体前置检查：`--no-aof` 会让 PITR 脚本整体 blocked，`--no-rdb-export` 会让 RDB 脚本整体 blocked。
@@ -198,7 +204,7 @@ CODIS_CLUSTER=<本地改写为 EIP 的 cluster.json> npx playwright test --repor
 | RDB Analysis | [rdb_analysis_zh.md](../../doc/rdb_analysis_zh.md) | `rdb/run_rdb_analysis.py` | [tests/rdb-analysis.spec.js](browser/tests/rdb-analysis.spec.js) | 7 个 case；覆盖导出端、remote fetch、upload、workspace、拒绝类 |
 | 数据迁移控制台 | [data_migration_zh.md](../../doc/data_migration_zh.md) | `migration/run_migration.py` | [tests/migration.spec.js](browser/tests/migration.spec.js) | 8 个 case：precheck / 残留清理、参数拒绝、standalone → codis（scan/rdb/sync）、codis → standalone、cluster-mode → codis、任务生命周期与并发上限 |
 | codis-ha | [tutorial_zh.md](../../doc/tutorial_zh.md)（HA）、[architecture_zh.md](../../doc/architecture_zh.md) | `ha/run_ha.py` | — | 4 个 case：precheck、进程启动、SIGKILL master 后副本提升、拓扑恢复；必须最后跑 |
-| 性能基线 | [benchmark.md](../../doc/benchmark.md)、[redis8_validation_zh.md](../../doc/redis8_validation_zh.md) | `perf/run_benchmark.py` | — | 4 个 case，只记录吞吐 / p99 不判阈值 |
+| 性能基线 | [benchmark.md](../../doc/benchmark.md)、[redis8_validation_zh.md](../../doc/redis8_validation_zh.md)、[performance_10x_zh.md](performance_10x_zh.md) | `perf/run_benchmark.py` | — | 4 个基础 case（`perf-precheck` / `perf-direct` / `perf-proxy` / `perf-summary`）默认即跑，只记录吞吐与 p99 不判阈值；`--extended` 追加 11 个 opt-in case：`perf-direct-shards`（逐 group master + 聚合）、`perf-proxy-single` / `perf-proxy-multi`（`capacity_mode` 区分 Proxy 自身极限与集群端到端）、`perf-pprof`（proxy admin 的 `cpu.pprof` / `allocs.pprof` + `go tool pprof -top`）、`perf-multikey-100`（redis-py 的 100-key MGET/MSET，含预热成本）、`perf-scenario-qps` / `perf-scenario-acl`（topom API 动态开关并复位）、`perf-scenario-hotkey` / `perf-scenario-mirror`（静态配置 + 重启 proxy 0，`finally` 还原）、`perf-memtier`、`perf-extended-summary` |
 | FE 浏览器冒烟 | [validation/README.md](../../doc/validation/README.md)（ENV-01 "FE 控制台重设计"）、[cmd/fe/assets/README.md](../../cmd/fe/assets/README.md) | —（环境由 `env/setup_cluster.py --fe` 提供） | [tests/fe-smoke.spec.js](browser/tests/fe-smoke.spec.js) | 5 个页面（overview / security / analysis / recovery / migration）加载无 console error / HTTP >= 400 |
 | 一键套件 | [validation/functional_regression_zh.md](../../doc/validation/functional_regression_zh.md) | `suite/run_suite.py` | 经 `--with-browser` 触发 | 起一次性集群按序跑上述脚本，产出 `suite-<run-id>.json` + `.md` |
 
@@ -223,15 +229,18 @@ CODIS_CLUSTER=<本地改写为 EIP 的 cluster.json> npx playwright test --repor
 | 6 | PITR | 文档未写 create 的返回码 | 非 master / 不存在的 server 不是 create 阶段 800：create 返回 200 + job_id，随后在 `validate` 步失败、`state=failed`。同步拒绝只有 `truncate_ts<=0`、锁冲突、并发上限、`valkey-check-aof` 缺失 | `pitr/run_pitr.py` 的 `pitr-reject-non-master`、`pitr-reject-unknown-server` |
 | 7 | PITR | 文档只要求 `truncate_ts` 落在最后一个 segment 的 `#TS:` 范围内 | `#TS:` 注解只在该秒有写入时才产生，`truncate_ts=int(time.time())` 在空闲 ≥ 1s 后会落在区间之外；脚本用 before → marker → ts → after → marker 构造合法点，或取扫描区间的 max | `pitr/run_pitr.py` 的 `pitr-happy-path` |
 | 8 | RDB | 文档未说明非法 regex 的报错阶段 | 不是 create 阶段 800，而是 job `status=error`、`error="illegal regex expression: ..."`；导出端在首次 `SAVE` 之前返回 404 | `rdb/run_rdb_analysis.py` 的 `rdb-rejects`、`rdb-export-direct` |
+| 9 | 性能 / pprof | 文档只说明 proxy / dashboard 用 `_ "net/http/pprof"` 注册了 pprof | 路由由 `r.Any("/debug/{rest...}", utils.ServeDebugHTTP)` 提供，但 `ServeDebugHTTP` 只放行 loopback：非 loopback 客户端统一 HTTP 403 + `debug endpoints are only available from loopback`。`cluster.listen=0.0.0.0` 时从远端直连取不到 profile，必须在集群机上跑 `perf/run_benchmark.py --extended`；`perf-pprof` 会先探测 `/debug/pprof/`，非 200 时记 `blocked` 并写出确切状态码与响应体 | `perf/run_benchmark.py` 的 `perf-pprof` |
 
 ## 限制
 
 - 只覆盖单机布局（所有组件同机）；ENV-01 那种多机 / 双机布局未脚本化，多机结论要单独记录。
 - 不做 coordinator 故障注入：etcd 3.7 的 leader 切换、隔离成员、失去 / 恢复多数派、正常退出属于模块级验收（A6），见 [etcd 3.7 发布说明](../../doc/etcd_3_7_release_notes_zh.md) 与 [A6 真机验证](../../doc/validation/etcd_3_7_coordinator_a6_zh.md)，不在本目录脚本里。
-- 不判性能阈值：`perf/run_benchmark.py` 只记录吞吐与 p99 比值，没有 pass/fail 门槛；正式 Linux 性能基线需要固定机器与基线另行记录。
+- 不判性能阈值：`perf/run_benchmark.py` 只记录吞吐、p50/p99 与场景前后比值，没有 pass/fail 门槛；正式 Linux 性能基线需要固定机器与基线另行记录。`--extended` 补齐了 V0-Pre/V3 的测量面（多分片直连、单/多 Proxy 容量、pprof、100-key MGET/MSET、QPS/ACL/HotKeyCache/Mirror 场景），但**不包含** ABAB 交替编排、`taskset` 绑核、30 分钟长稳与误差剔除，这些仍靠人工按 [performance_10x_zh.md](performance_10x_zh.md) §3/§5 执行。
+- `--extended` 的静态配置场景（`perf-scenario-hotkey`、`perf-scenario-mirror`）会改 `cluster.json` 里 proxy 0 的 TOML 并重启它，`finally` 里写回原始 TOML 再重启；`perf-scenario-mirror` 还会在 run 工作目录里起一个一次性 `codis-server` 作为镜像目标。只对一次性验证集群运行。
+- `perf-memtier` / `perf-multikey-100` 依赖外部能力：`memtier_benchmark` 不在 `PATH`（或 `MEMTIER_BENCHMARK`）时记 `blocked`；`redis-py` 缺失时 `perf-multikey-100` 记 `blocked` 并给安装命令。`perf-proxy-multi` 需要 ≥ 2 个 proxy，否则记 `blocked`。
 - 不覆盖 Linux 专属行为：fork/RDB、复制断连恢复与部署包装仍需在 Linux 真机确认（cgo/jemalloc 构建与发布目录结构已由 ENV-03 的 `build` 步骤和 `make build-platform-artifact` 覆盖）；多平台交叉构建（`linux/arm64`）不在脚本里。macOS 结果只证明脚本流程。
 - `pitr-cancel-in-truncate` 固定 skipped：S17 的取消语义未定稿，脚本不把"failed"当成稳定契约。
-- 场景脚本与浏览器用例会真实改状态：浏览器用例真实创建 / 删除 ACL 用户、改限流、创建 PITR 任务（真实 `SHUTDOWN NOSAVE` 并截断 AOF）、创建 RDB 与数据迁移任务，只能对一次性验证集群运行，不能指向业务集群。
+- 场景脚本与浏览器用例会真实改状态：浏览器用例真实创建 / 删除 ACL 用户、改限流、创建 PITR 任务（真实 `SHUTDOWN NOSAVE` 并截断 AOF）、创建 RDB 与数据迁移任务；`perf/run_benchmark.py --extended` 会临时开关 ACL / QPS 限流、重启 proxy 0 注入 HotKeyCache / Mirror 配置并写回原配置。只能对一次性验证集群运行，不能指向业务集群。
 - 脚本只验证"功能与契约"，不做容量、稳定性或长稳压测；`head.dirty` 为 true 时证据只对工作区状态负责。
 
 ## 一键套件
