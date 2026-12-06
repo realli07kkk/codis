@@ -16,11 +16,14 @@ import (
 var requestAllocSink *Request
 
 func TestRequestAllocConstructorAllocatesOnce(t *testing.T) {
+	// newRequest borrows from a pool: a reused allocation costs nothing, and a
+	// fresh one costs exactly one allocation shared by the Request and its
+	// WaitGroup. More than one means the two got separated.
 	allocs := testing.AllocsPerRun(100, func() {
 		requestAllocSink = newRequest()
 	})
-	if allocs != 1 {
-		t.Fatalf("newRequest allocated %v objects, want exactly 1 for Request+WaitGroup", allocs)
+	if allocs > 1 {
+		t.Fatalf("newRequest allocated %v objects, want at most 1 for Request+WaitGroup", allocs)
 	}
 
 	r := requestAllocSink

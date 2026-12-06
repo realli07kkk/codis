@@ -6,11 +6,14 @@ package proxy
 import (
 	"context"
 	stderrors "errors"
+	"math"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"runtime"
+	"runtime/debug"
+	"runtime/metrics"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,6 +57,10 @@ type Proxy struct {
 
 	lproxy net.Listener
 	ladmin net.Listener
+
+	// reactor is the sharded event-loop engine, or nil when the legacy engine
+	// is selected (the default) or the reactor is unavailable on this platform.
+	reactor *reactorEngine
 
 	ha struct {
 		monitor *redis.Sentinel
@@ -120,6 +127,7 @@ func New(config *Config, opts ...Option) (*Proxy, error) {
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.router = NewRouter(config)
 	s.ignore = make([]byte, config.ProxyHeapPlaceholder.Int64())
+	applyProxyMemoryLimit(config)
 	s.authBruteforce = newAuthBruteforceGuard(config)
 
 	s.model = &models.Proxy{
@@ -148,6 +156,7 @@ func New(config *Config, opts ...Option) (*Proxy, error) {
 	s.releases = append(s.releases,
 		startStatsReporter(),
 		startKeepAliveCallbacks(),
+		startProxyClock(),
 	)
 
 	go s.serveAdmin()
@@ -171,7 +180,7 @@ func (s *Proxy) setup(config *Config) error {
 	}
 
 	proto := config.ProtoType
-	if l, err := net.Listen(proto, config.ProxyAddr); err != nil {
+	if l, err := listenProxy(proto, config.ProxyAddr); err != nil {
 		return errors.Trace(err)
 	} else {
 		s.lproxy = l
@@ -226,7 +235,30 @@ func (s *Proxy) setup(config *Config) error {
 	}
 	s.router.clusterNodes = newClusterNodesProvider(config, s.model, lister)
 
+	s.setupEngine()
 	return nil
+}
+
+// setupEngine resolves proxy_engine. The default (legacy) and every non-Linux
+// platform leave s.reactor nil, which is exactly the pre-M4 proxy. The reactor
+// is constructed here but binds its listeners only once serving starts, so a
+// proxy that is never brought online opens no extra socket.
+func (s *Proxy) setupEngine() {
+	if s.config.ProxyEngine != EngineReactor {
+		return
+	}
+	if !reactorEngineSupported() {
+		log.Warnf("[%p] proxy_engine = %q needs epoll and is only supported on linux, falling back to %q",
+			s, EngineReactor, EngineLegacy)
+		return
+	}
+	engine, err := newReactorEngine(s.config, s.router, s.authBruteforce, reactorOptions{primary: s.lproxy})
+	if err != nil {
+		log.WarnErrorf(err, "[%p] create reactor engine failed, falling back to %q", s, EngineLegacy)
+		return
+	}
+	s.reactor = engine
+	log.Warnf("[%p] proxy_engine = %q, %d reactors", s, EngineReactor, len(engine.reactors))
 }
 
 // validateMirrorTarget refuses a mirror target that is this proxy itself: the
@@ -388,6 +420,13 @@ func (s *Proxy) Close() error {
 	if s.lproxy != nil {
 		s.lproxy.Close()
 	}
+	if s.reactor != nil {
+		// Stops the acceptor goroutines and every reactor, releasing all
+		// client and backend descriptors and the slow-path pool. It runs
+		// before the router is torn down because in-flight requests still
+		// release their routing snapshots through it.
+		s.reactor.Close()
+	}
 	if s.router != nil {
 		s.router.Close()
 	}
@@ -539,12 +578,10 @@ func (s *Proxy) FillSlots(slots []*models.Slot) error {
 	if s.closed {
 		return ErrClosedProxy
 	}
-	for _, m := range slots {
-		if err := s.router.FillSlot(m); err != nil {
-			return err
-		}
-	}
-	return nil
+	// Router.FillSlots folds the whole push into one hot key cache scan, so
+	// every caller (this one, Proxy.FillSlot, Router.FillSlot) shares the same
+	// batch path without nesting a second batch here.
+	return s.router.FillSlots(slots)
 }
 
 func (s *Proxy) SwitchMasters(masters map[int]string) error {
@@ -736,6 +773,25 @@ func (s *Proxy) serveProxy() {
 	log.Warnf("[%p] proxy start service on %s", s, s.lproxy.Addr())
 
 	eh := make(chan error, 1)
+
+	// The reactor engine owns the client listeners and the whole data plane.
+	// It only starts when proxy_engine = "reactor" resolved successfully; a
+	// startup failure falls back to the legacy accept loop below.
+	if s.reactor != nil {
+		if err := s.reactor.serve(); err == nil {
+			return
+		} else if !s.IsClosed() {
+			log.WarnErrorf(err, "[%p] reactor engine failed to start, falling back to %q", s, EngineLegacy)
+			s.reactor.Close()
+			s.reactor = nil
+			if s.config.ProxyEngine == EngineReactor {
+				log.Warnf("[%p] reusing the bound proxy listener with the legacy accept loop", s)
+			}
+		} else {
+			return
+		}
+	}
+
 	s.startBackground("proxy accept loop", func() {
 		eh <- s.acceptLoop(s.lproxy)
 	})
@@ -994,27 +1050,178 @@ func (s *Proxy) Stats(flags StatsFlags) *Stats {
 	}
 
 	if flags.HasBit(StatsRuntime) {
-		var r runtime.MemStats
-		runtime.ReadMemStats(&r)
-
 		stats.Runtime = &RuntimeStats{}
-		stats.Runtime.General.Alloc = r.Alloc
-		stats.Runtime.General.Sys = r.Sys
-		stats.Runtime.General.Lookups = r.Lookups
-		stats.Runtime.General.Mallocs = r.Mallocs
-		stats.Runtime.General.Frees = r.Frees
-		stats.Runtime.Heap.Alloc = r.HeapAlloc
-		stats.Runtime.Heap.Sys = r.HeapSys
-		stats.Runtime.Heap.Idle = r.HeapIdle
-		stats.Runtime.Heap.Inuse = r.HeapInuse
-		stats.Runtime.Heap.Objects = r.HeapObjects
-		stats.Runtime.GC.Num = r.NumGC
-		stats.Runtime.GC.CPUFraction = r.GCCPUFraction
-		stats.Runtime.GC.TotalPauseMs = r.PauseTotalNs / uint64(time.Millisecond)
+		readRuntimeStats(stats.Runtime)
 		stats.Runtime.NumProcs = runtime.GOMAXPROCS(0)
 		stats.Runtime.NumGoroutines = runtime.NumGoroutine()
 		stats.Runtime.NumCgoCall = runtime.NumCgoCall()
 		stats.Runtime.MemOffheap = unsafe2.OffheapBytes()
 	}
 	return stats
+}
+
+// runtimeMetricNames lists the runtime/metrics samples that replace
+// runtime.ReadMemStats. ReadMemStats stops the world, and the 1s metrics
+// reporters plus the /proxy and /proxy/stats endpoints used to trigger that
+// pause periodically; runtime/metrics.Read reads the same counters without a
+// stop-the-world.
+var runtimeMetricNames = [...]string{
+	"/memory/classes/heap/objects:bytes",
+	"/memory/classes/heap/free:bytes",
+	"/memory/classes/heap/unused:bytes",
+	"/memory/classes/heap/released:bytes",
+	"/memory/classes/heap/stacks:bytes",
+	"/memory/classes/total:bytes",
+	"/gc/heap/objects:objects",
+	"/gc/heap/allocs:objects",
+	"/gc/heap/frees:objects",
+	"/gc/cycles/total:gc-cycles",
+	"/sched/pauses/total/gc:seconds",
+	"/cpu/classes/gc/total:cpu-seconds",
+	"/cpu/classes/total:cpu-seconds",
+}
+
+// These indices must stay in sync with runtimeMetricNames.
+const (
+	runtimeMetricHeapObjectsBytes = iota
+	runtimeMetricHeapFreeBytes
+	runtimeMetricHeapUnusedBytes
+	runtimeMetricHeapReleasedBytes
+	runtimeMetricHeapStacksBytes
+	runtimeMetricTotalBytes
+	runtimeMetricHeapObjectCount
+	runtimeMetricAllocsObjects
+	runtimeMetricFreesObjects
+	runtimeMetricGCCycles
+	runtimeMetricGCPauseSeconds
+	runtimeMetricGCCPUSeconds
+	runtimeMetricTotalCPUSeconds
+)
+
+// runtimeMetricSamplesPool reuses the sample slice for consecutive Stats
+// calls: metrics.Read needs one sample per metric, Stats can be called from
+// several goroutines (reporters, admin endpoints) and the same slice must not
+// be shared between them.
+var runtimeMetricSamplesPool = sync.Pool{
+	New: func() any { return make([]metrics.Sample, len(runtimeMetricNames)) },
+}
+
+func runtimeMetricUint64(samples []metrics.Sample, index int) uint64 {
+	if samples[index].Value.Kind() != metrics.KindUint64 {
+		return 0
+	}
+	return samples[index].Value.Uint64()
+}
+
+func runtimeMetricFloat64(samples []metrics.Sample, index int) float64 {
+	switch samples[index].Value.Kind() {
+	case metrics.KindFloat64:
+		return samples[index].Value.Float64()
+	case metrics.KindUint64:
+		return float64(samples[index].Value.Uint64())
+	default:
+		return 0
+	}
+}
+
+// gcPauseSeconds sums the /sched/pauses/total/gc:seconds histogram. The
+// runtime only keeps the bucket counts, so the total is recovered from bucket
+// midpoints: the result is within the histogram's bucket resolution (1/64
+// relative) of the exact cumulative pause time.
+//
+// The first and last buckets are unbounded. An unbounded bucket must be
+// estimated from its single finite bound: multiplying a count by -Inf (the
+// lower bound of the underflow bucket) would turn the whole total into -Inf
+// and poison GC.TotalPauseMs. Pause durations are non-negative, so the
+// underflow bucket contributes its finite upper bound and the overflow bucket
+// its finite lower bound; a bucket unbounded on both sides is skipped.
+func gcPauseSeconds(h *metrics.Float64Histogram) float64 {
+	var total float64
+	for i, count := range h.Counts {
+		if count == 0 {
+			continue
+		}
+		lo, hi := h.Buckets[i], h.Buckets[i+1]
+		loInf, hiInf := math.IsInf(lo, -1), math.IsInf(hi, 1)
+		switch {
+		case loInf && hiInf:
+			continue
+		case loInf:
+			total += float64(count) * hi
+		case hiInf:
+			total += float64(count) * lo
+		default:
+			total += float64(count) * (lo + hi) / 2
+		}
+	}
+	return total
+}
+
+// readRuntimeStats fills the memory fields of dst from runtime/metrics. Field
+// mapping (see runtimeMetricNames for the sample list):
+//
+//	General.Alloc, Heap.Alloc  <- /memory/classes/heap/objects:bytes
+//	General.Sys                <- /memory/classes/total:bytes
+//	Heap.Sys                   <- heap objects+free+unused+released+stacks
+//	Heap.Idle                  <- heap free+unused+released
+//	Heap.Inuse                 <- heap objects+stacks
+//	Heap.Objects               <- /gc/heap/objects:objects
+//	General.Mallocs/Frees      <- /gc/heap/{allocs,frees}:objects
+//	GC.Num                     <- /gc/cycles/total:gc-cycles
+//	GC.TotalPauseMs            <- sum of /sched/pauses/total/gc:seconds
+//	GC.CPUFraction             <- gc cpu-seconds / total cpu-seconds
+//
+// The values are live counters, while ReadMemStats reported the snapshot of
+// the last completed GC cycle, so a few fields (Mallocs, Frees, the heap
+// class sums) can be a handful of allocations ahead of the old numbers. They
+// measure the same thing. General.Lookups has no runtime/metrics equivalent
+// (it counts pointer lookups performed while marking) and stays 0.
+func readRuntimeStats(dst *RuntimeStats) {
+	samples := runtimeMetricSamplesPool.Get().([]metrics.Sample)
+	defer runtimeMetricSamplesPool.Put(samples)
+
+	if cap(samples) < len(runtimeMetricNames) {
+		samples = make([]metrics.Sample, len(runtimeMetricNames))
+	}
+	samples = samples[:len(runtimeMetricNames)]
+	for i, name := range runtimeMetricNames {
+		samples[i].Name = name
+	}
+	metrics.Read(samples)
+
+	objects := runtimeMetricUint64(samples, runtimeMetricHeapObjectsBytes)
+	free := runtimeMetricUint64(samples, runtimeMetricHeapFreeBytes)
+	unused := runtimeMetricUint64(samples, runtimeMetricHeapUnusedBytes)
+	released := runtimeMetricUint64(samples, runtimeMetricHeapReleasedBytes)
+	stacks := runtimeMetricUint64(samples, runtimeMetricHeapStacksBytes)
+
+	dst.General.Alloc = objects
+	dst.General.Sys = runtimeMetricUint64(samples, runtimeMetricTotalBytes)
+	dst.General.Mallocs = runtimeMetricUint64(samples, runtimeMetricAllocsObjects)
+	dst.General.Frees = runtimeMetricUint64(samples, runtimeMetricFreesObjects)
+
+	dst.Heap.Alloc = objects
+	dst.Heap.Sys = objects + free + unused + released + stacks
+	dst.Heap.Idle = free + unused + released
+	dst.Heap.Inuse = objects + stacks
+	dst.Heap.Objects = runtimeMetricUint64(samples, runtimeMetricHeapObjectCount)
+
+	dst.GC.Num = uint32(runtimeMetricUint64(samples, runtimeMetricGCCycles))
+	if v := samples[runtimeMetricGCPauseSeconds].Value; v.Kind() == metrics.KindFloat64Histogram {
+		dst.GC.TotalPauseMs = uint64(gcPauseSeconds(v.Float64Histogram()) * 1000)
+	}
+	if total := runtimeMetricFloat64(samples, runtimeMetricTotalCPUSeconds); total > 0 {
+		dst.GC.CPUFraction = runtimeMetricFloat64(samples, runtimeMetricGCCPUSeconds) / total
+	}
+}
+
+// applyProxyMemoryLimit wires the optional proxy_memory_limit option to
+// debug.SetMemoryLimit. It is a no-op unless the option is configured, so the
+// Go runtime keeps its default (unlimited) soft limit and GOGC tuning stays
+// with the operator. It returns the previous limit and whether it changed it.
+func applyProxyMemoryLimit(config *Config) (int64, bool) {
+	if config == nil || config.ProxyMemoryLimit <= 0 {
+		return 0, false
+	}
+	return debug.SetMemoryLimit(config.ProxyMemoryLimit.Int64()), true
 }

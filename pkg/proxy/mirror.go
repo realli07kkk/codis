@@ -41,8 +41,8 @@ const (
 	// prolonged outage are never replayed.
 	mirrorMaxConsecutiveFailures = 3
 
-	mirrorConnReadBuffer  = 8 * 1024
-	mirrorConnWriteBuffer = 8 * 1024
+	mirrorConnReadBuffer  = 128 * 1024
+	mirrorConnWriteBuffer = 128 * 1024
 
 	// mirrorFlushInterval is the FlushEncoder MaxInterval parity: buffered
 	// commands are flushed after at most this long even when the pipeline
@@ -73,10 +73,68 @@ var mirrorDeniedOps = []string{
 	"BLMOVE", "BLMPOP", "BZPOPMIN", "BZPOPMAX", "BZMPOP", "WAIT", "WAITAOF",
 }
 
-// isMirrorDenied reports whether opstr is on the denylist. The comparison is
-// case-insensitive and allocation-free: getOpInfo already upper-cases known
-// commands, but unknown commands can arrive in their original case.
-func isMirrorDenied(opstr string) bool {
+// mirrorOpInfo is the immutable per-command mirror bookkeeping: where to count
+// it and whether it is denied. The table is frozen once by initMirrorOpTables,
+// so reading it needs neither a lock nor an allocation.
+type mirrorOpInfo struct {
+	id     int
+	denied bool
+}
+
+var (
+	mirrorKnownOps  []string
+	mirrorKnownOpID map[string]*mirrorOpInfo
+)
+
+// initMirrorOpTables is called from opTable's init as soon as every command is
+// registered. It sets FlagMirrorDeny on the denied known commands (so their
+// decision is an O(1) bit test) and assigns every known command a stable slot
+// in the sink's fixed counter array.
+func initMirrorOpTables() {
+	denied := make(map[string]struct{}, len(mirrorDeniedOps))
+	for _, name := range mirrorDeniedOps {
+		denied[name] = struct{}{}
+	}
+
+	mirrorKnownOps = make([]string, 0, len(opTable))
+	for name := range opTable {
+		mirrorKnownOps = append(mirrorKnownOps, name)
+	}
+	slices.Sort(mirrorKnownOps)
+
+	mirrorKnownOpID = make(map[string]*mirrorOpInfo, len(mirrorKnownOps))
+	for id, name := range mirrorKnownOps {
+		_, isDenied := denied[name]
+		if isDenied {
+			info := opTable[name]
+			info.Flag |= FlagMirrorDeny
+			opTable[name] = info
+		}
+		mirrorKnownOpID[name] = &mirrorOpInfo{id: id, denied: isDenied}
+	}
+}
+
+// mirrorDenied decides whether a command must be kept off the mirror.
+//
+// Known commands carry FlagMirrorDeny when they are denied, so a request that
+// went through getOpInfo is decided by a single bit test. The table entry
+// repeats the decision for requests built outside getOpInfo (tests, callers
+// that copy flags by hand). Unknown commands live outside opTable, so they have
+// no bit and fall back to the case-insensitive denylist scan.
+func mirrorDenied(opstr string, flag OpFlag) (info *mirrorOpInfo, denied bool) {
+	info = mirrorKnownOpID[opstr]
+	if flag&FlagMirrorDeny != 0 || (info != nil && info.denied) {
+		return info, true
+	}
+	if info == nil && mirrorDeniedUnknown(opstr) {
+		return nil, true
+	}
+	return info, false
+}
+
+// mirrorDeniedUnknown reports whether an unknown command is on the denylist.
+// It is cold: unknown commands are rare and never hot-path traffic.
+func mirrorDeniedUnknown(opstr string) bool {
 	for _, deny := range mirrorDeniedOps {
 		if len(opstr) == len(deny) && strings.EqualFold(opstr, deny) {
 			return true
@@ -174,6 +232,11 @@ type mirrorSink struct {
 	pingPeriod  time.Duration
 	dbCount     int32
 
+	// dialFunc optionally overrides the TCP dial used by connect. Production
+	// leaves it nil (net.Dialer); tests wrap the returned socket to observe
+	// the deadline syscalls of a live mirror connection.
+	dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
 	ctx    context.Context
 	cancel context.CancelFunc
 	done   <-chan struct{}
@@ -196,8 +259,11 @@ type mirrorSink struct {
 	reconnects    atomic.Int64
 	queuedBytes   atomic.Int64
 
-	opMu  sync.Mutex
-	opmap map[string]*atomic.Int64
+	// Known commands increment one fixed counter each, so the hot path never
+	// takes opMu. opmap only holds unknown command names and "<OTHER>".
+	opKnown []atomic.Int64
+	opMu    sync.Mutex
+	opmap   map[string]*atomic.Int64
 
 	errMu     sync.Mutex
 	lastErr   string
@@ -216,6 +282,7 @@ func newMirrorSink(config *Config) *mirrorSink {
 		cancel:  cancel,
 		done:    ctx.Done(),
 		closeCh: make(chan struct{}),
+		opKnown: make([]atomic.Int64, len(mirrorKnownOps)),
 		opmap:   make(map[string]*atomic.Int64),
 	}
 	if config == nil {
@@ -314,7 +381,8 @@ func (m *mirrorSink) Submit(r *Request) {
 	if m == nil || !m.enabled || r == nil {
 		return
 	}
-	if isMirrorDenied(r.OpStr) {
+	opInfo, denied := mirrorDenied(r.OpStr, r.OpFlag)
+	if denied {
 		return
 	}
 	if m.mode != MirrorModeAll && r.OpFlag.IsReadOnly() {
@@ -386,7 +454,7 @@ func (m *mirrorSink) Submit(r *Request) {
 	select {
 	case mc.queue <- entry:
 		m.commands.Add(1)
-		m.recordOp(r.OpStr)
+		m.recordOp(r.OpStr, opInfo)
 	default:
 		m.queuedBytes.Add(-entry.size)
 		m.dropped.Add(1)
@@ -456,9 +524,16 @@ func (m *mirrorSink) drainQueue(mc *mirrorConn) {
 	}
 }
 
-func (m *mirrorSink) recordOp(opstr string) {
+// recordOp bumps the per-command mirror counter. Known commands have a fixed
+// slot (opInfo) and are counted with one atomic add and no lock; only unknown
+// command names take opMu and the historical mirrorMaxOps cap.
+func (m *mirrorSink) recordOp(opstr string, opInfo *mirrorOpInfo) {
 	if opstr == "" {
 		opstr = mirrorOtherOp
+	}
+	if opInfo != nil {
+		m.opKnown[opInfo.id].Add(1)
+		return
 	}
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
@@ -467,7 +542,7 @@ func (m *mirrorSink) recordOp(opstr string) {
 		return
 	}
 	if opstr != mirrorOtherOp {
-		realOps := len(m.opmap)
+		realOps := m.knownOpsUsed() + len(m.opmap)
 		if _, ok := m.opmap[mirrorOtherOp]; ok {
 			realOps--
 		}
@@ -481,6 +556,19 @@ func (m *mirrorSink) recordOp(opstr string) {
 		m.opmap[opstr] = c
 	}
 	c.Add(1)
+}
+
+// knownOpsUsed counts the fixed slots that have been touched. It is only
+// consulted by the unknown-command slow path so the mirrorMaxOps cap keeps its
+// historical meaning (known and unknown names share the same budget).
+func (m *mirrorSink) knownOpsUsed() int {
+	used := 0
+	for i := range m.opKnown {
+		if m.opKnown[i].Load() > 0 {
+			used++
+		}
+	}
+	return used
 }
 
 func (m *mirrorSink) noteError(mc *mirrorConn, err error) {
@@ -560,6 +648,11 @@ func (m *mirrorSink) Stats(includeCmds bool) *MirrorStats {
 		})
 	}
 	if includeCmds {
+		for id, opstr := range mirrorKnownOps {
+			if calls := m.opKnown[id].Load(); calls > 0 {
+				s.Cmd = append(s.Cmd, &MirrorOpStats{OpStr: opstr, Calls: calls})
+			}
+		}
 		m.opMu.Lock()
 		for opstr, c := range m.opmap {
 			s.Cmd = append(s.Cmd, &MirrorOpStats{OpStr: opstr, Calls: c.Load()})
@@ -586,6 +679,9 @@ func (m *mirrorSink) ResetStats() {
 	m.lost.Store(0)
 	m.connectErrors.Store(0)
 	m.reconnects.Store(0)
+	for i := range m.opKnown {
+		m.opKnown[i].Store(0)
+	}
 	m.opMu.Lock()
 	m.opmap = make(map[string]*atomic.Int64)
 	m.opMu.Unlock()
@@ -614,6 +710,14 @@ type mirrorConn struct {
 	// in-flight token before the round died. Only the pump goroutine changes
 	// it; it is replayed as the head of the next round to preserve FIFO order.
 	pending atomic.Pointer[mirrorEntry]
+
+	// readDeadline/writeDeadline are the lazy deadlines of the current socket,
+	// one state per side. connect replaces them for every new socket (the
+	// state is per socket) before the pump starts using them; the write side
+	// is only touched by the pump and the read side only by the reader, which
+	// round starts after connect returns.
+	readDeadline  *redis.SocketDeadline
+	writeDeadline *redis.SocketDeadline
 
 	lastLogAt atomic.Int64
 }
@@ -740,12 +844,20 @@ func (mc *mirrorConn) connect() (net.Conn, *bufio2.Writer, *redis.Encoder, *redi
 	mc.state.Store(mirrorStateConnecting)
 
 	dialer := &net.Dialer{Timeout: m.dialTimeout}
-	sock, err := dialer.DialContext(m.ctx, "tcp", m.addr)
+	dial := m.dialFunc
+	if dial == nil {
+		dial = dialer.DialContext
+	}
+	sock, err := dial(m.ctx, "tcp", m.addr)
 	if err != nil {
 		mc.state.Store(mirrorStateDisconnected)
 		return nil, nil, nil, nil, err
 	}
 	mc.bindSock(sock)
+	// A deadline state belongs to one socket: replace both sides before the
+	// handshake installs the first deadline.
+	mc.readDeadline = redis.NewSocketReadDeadline(m.ioTimeout)
+	mc.writeDeadline = redis.NewSocketWriteDeadline(m.ioTimeout)
 
 	bw := bufio2.NewWriterSize(sock, mirrorConnWriteBuffer)
 	enc := redis.NewEncoderBuffer(bw)
@@ -794,7 +906,9 @@ func (mc *mirrorConn) handshake(sock net.Conn, enc *redis.Encoder, bw *bufio2.Wr
 	if len(commands) == 0 {
 		return nil
 	}
-	if err := sock.SetWriteDeadline(time.Now().Add(m.ioTimeout)); err != nil {
+	// The handshake uses the same lazy deadlines as the command stream, so a
+	// connection never installs more than one deadline per side per second.
+	if err := mc.writeDeadline.Refresh(sock); err != nil {
 		return err
 	}
 	for _, multi := range commands {
@@ -806,7 +920,7 @@ func (mc *mirrorConn) handshake(sock net.Conn, enc *redis.Encoder, bw *bufio2.Wr
 		return err
 	}
 	for range commands {
-		if err := sock.SetReadDeadline(time.Now().Add(m.ioTimeout)); err != nil {
+		if err := mc.readDeadline.Refresh(sock); err != nil {
 			return err
 		}
 		r, err := dec.Decode()
@@ -834,6 +948,15 @@ func (mc *mirrorConn) round(sock net.Conn, bw *bufio2.Writer, enc *redis.Encoder
 	roundDone := make(chan struct{})
 	readerDone := make(chan struct{})
 
+	// Mirror sockets follow the same lazy deadline discipline as the session
+	// and backend connections (M3-P1): a deadline is installed at most once
+	// per wall-clock second instead of once per flush and once per reply. The
+	// state lives on the mirrorConn and connect creates a fresh pair per
+	// socket. The effective bound is unchanged: an operation never gets a
+	// deadline later than now+ioTimeout, and at most one second earlier.
+	// ioTimeout == 0 still installs no deadline.
+	readDeadline, writeDeadline := mc.readDeadline, mc.writeDeadline
+
 	var roundOnce sync.Once
 	signalRoundDone := func() {
 		roundOnce.Do(func() { close(roundDone) })
@@ -841,7 +964,7 @@ func (mc *mirrorConn) round(sock net.Conn, bw *bufio2.Writer, enc *redis.Encoder
 
 	var readerWG sync.WaitGroup
 	readerWG.Add(1)
-	go mc.reader(sock, dec, tokens, roundDone, readerDone, &readerWG)
+	go mc.reader(sock, dec, readDeadline, tokens, roundDone, readerDone, &readerWG)
 
 	maxBuffered := m.maxPipeline / 2
 	if maxBuffered < 1 {
@@ -855,9 +978,10 @@ func (mc *mirrorConn) round(sock net.Conn, bw *bufio2.Writer, enc *redis.Encoder
 	// The write deadline only matters when bytes actually reach the socket, so
 	// it is armed for an explicit flush and for a write large enough to make
 	// bufio2 flush internally. Small pipelined commands therefore no longer
-	// pay a SetWriteDeadline per command.
+	// pay a SetWriteDeadline per command, and the lazy refresh below caps the
+	// syscall at one per second per connection.
 	armWriteDeadline := func() error {
-		return sock.SetWriteDeadline(time.Now().Add(m.ioTimeout))
+		return writeDeadline.Refresh(sock)
 	}
 	flush := func() bool {
 		if nBuffered == 0 {
@@ -1015,7 +1139,7 @@ func (mc *mirrorConn) acquireToken(tokens chan bool, isCmd bool, roundDone, read
 // reader decodes and discards replies in FIFO order. The token stream tells it
 // whether the next reply belongs to a mirrored command or to an idle keepalive
 // PING, so PING replies never pollute Commands/Written/Replies.
-func (mc *mirrorConn) reader(sock net.Conn, dec *redis.Decoder, tokens chan bool, roundDone, readerDone chan struct{}, wg *sync.WaitGroup) {
+func (mc *mirrorConn) reader(sock net.Conn, dec *redis.Decoder, readDeadline *redis.SocketDeadline, tokens chan bool, roundDone, readerDone chan struct{}, wg *sync.WaitGroup) {
 	m := mc.sink
 	defer wg.Done()
 	defer close(readerDone)
@@ -1024,7 +1148,7 @@ func (mc *mirrorConn) reader(sock net.Conn, dec *redis.Decoder, tokens chan bool
 	for {
 		select {
 		case isCmd := <-tokens:
-			if err := sock.SetReadDeadline(time.Now().Add(m.ioTimeout)); err != nil {
+			if err := readDeadline.Refresh(sock); err != nil {
 				if isCmd {
 					m.lost.Add(1)
 					mc.inflight.Add(-1)

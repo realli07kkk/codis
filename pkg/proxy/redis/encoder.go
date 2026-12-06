@@ -87,6 +87,19 @@ func (e *Encoder) EncodeMultiBulk(multi []*Resp, flush bool) error {
 	return e.Err
 }
 
+// EncodeRaw appends an already encoded RESP2 frame. It is the raw passthrough
+// counterpart of EncodeMultiBulk: the bytes reach the wire unchanged and share
+// the same buffer and flush with every other frame of the batch.
+func (e *Encoder) EncodeRaw(frame []byte) error {
+	if e.Err != nil {
+		return errors.Trace(ErrFailedEncoder)
+	}
+	if _, err := e.bw.Write(frame); err != nil {
+		e.Err = errors.Trace(err)
+	}
+	return e.Err
+}
+
 func (e *Encoder) Flush() error {
 	if e.Err != nil {
 		return errors.Trace(ErrFailedEncoder)

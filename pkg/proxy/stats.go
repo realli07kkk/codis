@@ -5,6 +5,7 @@ package proxy
 
 import (
 	stderrors "errors"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -47,6 +48,62 @@ type OpStats struct {
 	UsecsPercall int64  `json:"usecs_percall"`
 	Fails        int64  `json:"fails"`
 	RedisErrType int64  `json:"redis_errtype"`
+}
+
+// idle reports whether the cell holds no counter at all. It is only consulted
+// when a session recycles its growable stats table.
+func (s *opStats) idle() bool {
+	return s.calls.Int64() == 0 && s.nsecs.Int64() == 0 &&
+		s.fails.Int64() == 0 && s.redis.errors.Int64() == 0
+}
+
+// opCommandIDs assigns every command known to opTable a dense, stable id, and
+// opCommandNames is the inverse. A session's op-stats table has one slot per
+// id, so accounting a known command (GET, SET, ...) is an array index and an
+// atomic add instead of a map read plus a possible map write (see
+// Session.getOpStats). This is the fixed-slot pattern pkg/shake/status uses for
+// its command counters.
+//
+// opTable is filled by init() after the package variables exist, so the tables
+// are derived from it lazily. Both are read-only once built, and sync.Once's
+// fast path is a single atomic load, so the request path stays lock-free.
+var (
+	opCommandOnce  sync.Once
+	opCommandIDs   map[string]int
+	opCommandNames []string
+)
+
+// opCommandTable returns the name -> slot map, initializing it on first use.
+func opCommandTable() map[string]int {
+	opCommandOnce.Do(func() {
+		names := slices.Sorted(maps.Keys(opTable))
+		ids := make(map[string]int, len(names))
+		for id, name := range names {
+			ids[name] = id
+		}
+		opCommandIDs, opCommandNames = ids, names
+	})
+	return opCommandIDs
+}
+
+// sessionOpTable is one session's per-command op-stats table.
+//
+// slots holds one cell per command of opTable, indexed by opCommandIDs, so
+// loopReader (failures) and loopWriter (replies) can bump the same cell with
+// plain atomic adds: no lock, no allocation and no map write on the request
+// path, which is what makes the accounting of a single session race-free.
+//
+// used lists the same cells in creation order, so a flush visits only the
+// commands the session really used. It is guarded by Session.stats.mu.
+type sessionOpTable struct {
+	used  []*opStats
+	slots []atomic.Pointer[opStats]
+}
+
+func newSessionOpTable() *sessionOpTable {
+	return &sessionOpTable{
+		slots: make([]atomic.Pointer[opStats], len(opCommandNames)),
+	}
 }
 
 var cmdstats = struct {

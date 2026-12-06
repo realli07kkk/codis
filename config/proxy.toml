@@ -35,6 +35,16 @@ admin_addr = "0.0.0.0:11080"
 proto_type = "tcp4"
 proxy_addr = "0.0.0.0:19000"
 
+# Data-plane engine. "legacy" is the default and keeps the per-session
+# goroutine model; "reactor" is the experimental sharded per-core event-loop
+# engine (doc/performance_10x_optimization_design_zh.md §4.2 P8). The reactor
+# needs epoll, so any other platform logs a warning and falls back to legacy.
+# It has never been validated on a real Linux machine: enabling it is a two-key
+# operation, proxy_engine = "reactor" is rejected unless the opt-in below is
+# true, and a prominent warning is logged at startup.
+proxy_engine = "legacy"
+proxy_engine_experimental = false
+
 # Enable limited CLUSTER NODES compatibility for cluster-mode SDK bootstrap.
 # Allowed values: "disabled", "self", "all".
 cluster_nodes_compat = "disabled"
@@ -59,11 +69,29 @@ proxy_max_clients = 1000
 # Set total accepted requests per second for this proxy process. 0 to disable.
 proxy_qps_limit = 0
 
+# Write ordinary single-key commands to the backend and back as raw RESP frames
+# instead of decoding and re-encoding the AST. Falls back automatically for
+# multi-key, locally handled, migrating and hot-key-cache/mirror paths.
+proxy_raw_passthrough = true
+
+# Aggregate MGET/MSET/DEL/EXISTS keys that share one stable backend into a
+# single backend command instead of one sub-request per key. Only stable slots
+# (not migrating, not locked) are aggregated; every other key keeps the
+# ordinary per-key path (slotsmgrt while migrating). A single-backend MSET is
+# then atomic on that shard and its backend error is passed through verbatim,
+# which is exactly why this first version ships disabled: enable it only after
+# grayscale checks of return values, actual writes, the migration fence and the
+# mirror behavior.
+proxy_multikey_aggregate = false
+
 # Set max offheap memory size. (0 to disable)
 proxy_max_offheap_size = "1024mb"
 
 # Set heap placeholder to reduce GC frequency.
 proxy_heap_placeholder = "256mb"
+
+# Set a soft memory limit for the Go runtime (debug.SetMemoryLimit). (0 to disable, GOGC stays untouched)
+proxy_memory_limit = "0"
 
 # Proxy will ping backend redis (and clear 'MASTERDOWN' state) in a predefined interval. (0 to disable)
 backend_ping_period = "5s"

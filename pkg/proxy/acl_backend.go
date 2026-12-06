@@ -30,21 +30,20 @@ func (s *Router) aclDryRunKey(r *Request, key []byte) error {
 
 func (s *Router) aclDryRunAny(r *Request) error {
 	for i := range s.slots {
-		slot := &s.slots[i]
-		slot.lock.RLock()
-		ok := slot.backend.bc != nil
-		slot.lock.RUnlock()
-		if ok {
-			return s.aclDryRunSlot(r, slot)
+		if s.slots[i].state.Load().backendBC != nil {
+			return s.aclDryRunSlot(r, &s.slots[i])
 		}
 	}
 	return ErrSlotIsNotReady
 }
 
 func (s *Router) aclDryRunSlot(r *Request, slot *Slot) error {
-	slot.lock.RLock()
-	resp, err := aclDryRunOnBackend(slot.backend.bc, r.Database, r.Seed16(), r.ACLIdentity.Username, r.Multi)
-	slot.lock.RUnlock()
+	// Account the dry-run on the routing stripe so a concurrent fillSlot
+	// cannot release the backend connection while the probe is in flight.
+	st, stripe := slot.acquireRoutingSnapshot(r)
+	defer stripe.inflight.Add(-1)
+
+	resp, err := aclDryRunOnBackend(st.backendBC, r.Database, r.Seed16(), r.ACLIdentity.Username, r.Multi)
 	if err != nil {
 		return err
 	}

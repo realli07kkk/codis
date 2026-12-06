@@ -5,7 +5,9 @@ package proxy
 
 import (
 	"strings"
+	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/CodisLabs/codis/pkg/models"
 	"github.com/CodisLabs/codis/pkg/proxy/redis"
@@ -14,16 +16,23 @@ import (
 
 const defaultACLUser = "default"
 
+// SessionACLIdentity is the immutable per-session ACL identity installed by a
+// successful AUTH. Every field except Stale is frozen at authentication time,
+// so the same pointer can be handed to requests, ACL DRYRUN calls and user
+// backend pools without copying the password. Stale is the only mutable part,
+// which keeps a revision switch lock-free.
 type SessionACLIdentity struct {
 	Username       string
 	CredentialHash string
 	Password       []byte
 	Revision       int64
-	Stale          bool
 	// ForcedDB, when non-nil, makes this session route every command to the
 	// bound DB regardless of subsequent SELECT commands. It is derived from
 	// the authenticated user's DB binding at AUTH time.
 	ForcedDB *int
+	// Stale marks the identity outdated after an ACL revision change. It is
+	// set on the shared identity and observed by the owning session only.
+	Stale atomic.Bool
 }
 
 func (s *Session) handleAuth(r *Request, d *Router) error {
@@ -151,7 +160,7 @@ func aclPasswordAllowed(user *models.ACLUser, hash string) bool {
 func (s *Session) handleRequestACL(r *Request, d *Router) error {
 	if d.aclAuthEnabled() && len(r.Multi) == 2 && stringFoldEqual(r.Multi[1].Value, "WHOAMI") {
 		identity := s.getACLIdentity()
-		if identity == nil || identity.Stale {
+		if identity == nil || identity.Stale.Load() {
 			r.Resp = redis.NewErrorf("NOAUTH Authentication required")
 			return nil
 		}
@@ -183,7 +192,7 @@ func (s *Session) isACLAuthorized(d *Router) bool {
 		return false
 	}
 	snapshot := d.ACLSnapshot()
-	if snapshot == nil || !snapshot.Enabled || identity.Stale || identity.Revision != snapshot.Revision {
+	if snapshot == nil || !snapshot.Enabled || identity.Stale.Load() || identity.Revision != snapshot.Revision {
 		s.clearACLIdentity()
 		s.setAuthorized(false)
 		return false
@@ -191,33 +200,38 @@ func (s *Session) isACLAuthorized(d *Router) bool {
 	return true
 }
 
-func (s *Session) setACLIdentity(identity *SessionACLIdentity) {
-	s.clearACLIdentity()
-	s.mu.Lock()
-	s.aclIdentity = identity
-	s.mu.Unlock()
+// getACLIdentity returns the session's immutable identity without copying it
+// and without taking the session lock. Callers must treat the result as
+// read-only; Stale is the only field that may be observed changing.
+//
+// The field is declared as *SessionACLIdentity in session.go and every access
+// goes through this function and storeACLIdentity, so it is published and read
+// atomically. Keep it that way: a plain read of s.aclIdentity would race.
+func (s *Session) getACLIdentity() *SessionACLIdentity {
+	p := (*unsafe.Pointer)(unsafe.Pointer(&s.aclIdentity))
+	return (*SessionACLIdentity)(atomic.LoadPointer(p))
 }
 
-func (s *Session) getACLIdentity() *SessionACLIdentity {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.aclIdentity == nil {
-		return nil
-	}
-	identity := *s.aclIdentity
-	identity.Password = append([]byte(nil), s.aclIdentity.Password...)
-	return &identity
+func (s *Session) storeACLIdentity(identity *SessionACLIdentity) {
+	p := (*unsafe.Pointer)(unsafe.Pointer(&s.aclIdentity))
+	atomic.StorePointer(p, unsafe.Pointer(identity))
+}
+
+// compile-time guard: aclIdentity must stay a plain *SessionACLIdentity, the
+// exact shape the atomic pointer helpers above rely on.
+var _ *SessionACLIdentity = (&Session{}).aclIdentity
+
+func (s *Session) setACLIdentity(identity *SessionACLIdentity) {
+	// Identities are immutable, so replacing the pointer is enough; readers
+	// that still hold the previous one keep observing a consistent value.
+	s.storeACLIdentity(identity)
 }
 
 func (s *Session) clearACLIdentity() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.aclIdentity != nil {
-		for i := range s.aclIdentity.Password {
-			s.aclIdentity.Password[i] = 0
-		}
-		s.aclIdentity = nil
-	}
+	// The password buffer is intentionally not wiped: a request that already
+	// holds the identity may still be using it, and immutable sharing is what
+	// removes the per-command copies. The buffer is reclaimed by the GC.
+	s.storeACLIdentity(nil)
 }
 
 func (s *Session) clearACLAuthorization() {
@@ -226,10 +240,8 @@ func (s *Session) clearACLAuthorization() {
 }
 
 func (s *Session) markACLStale(revision int64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.aclIdentity != nil && s.aclIdentity.Revision != revision {
-		s.aclIdentity.Stale = true
+	if identity := s.getACLIdentity(); identity != nil && identity.Revision != revision {
+		identity.Stale.Store(true)
 	}
 }
 

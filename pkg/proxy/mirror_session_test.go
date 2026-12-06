@@ -65,6 +65,11 @@ func mirrorSessionCall(t *testing.T, session *Session, router *Router, args ...s
 	if err != nil {
 		return r, nil, err
 	}
+	// A hot key cache hit arms the raw reply path (RawResp) for loopWriter;
+	// this helper plays the writer role itself, so it releases that reference.
+	if rb := r.RawResp.Swap(nil); rb != nil {
+		rb.Release()
+	}
 	router.mirrorResponded(r, resp)
 	return r, resp, nil
 }

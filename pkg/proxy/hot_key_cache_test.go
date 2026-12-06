@@ -67,6 +67,11 @@ func hotKeyCacheCall(t *testing.T, session *Session, router *Router, args ...str
 		t.Fatal(err)
 	}
 	resp, err := session.handleResponse(r)
+	// A cache hit arms the raw reply path (RawResp) for loopWriter. This
+	// helper bypasses the writer, so it must drop that reference itself.
+	if rb := r.RawResp.Swap(nil); rb != nil {
+		rb.Release()
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

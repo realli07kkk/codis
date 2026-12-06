@@ -223,6 +223,10 @@ func TestACLDBUnboundUserSelectTakesEffect(t *testing.T) {
 	// Unbound session: SELECT 4 must change routing db.
 	resp := proxyCall(t, c, "SELECT", "4")
 	assert.Must(t, resp.IsString() && string(resp.Value) == "OK")
+	// Connections are created lazily per DB, so the backend only sees SELECT 4
+	// once a command is actually routed to db 4.
+	resp = proxyCall(t, c, "GET", "app:k")
+	assert.Must(t, resp != nil)
 	assert.Must(t, commandExists(backend.Commands(), []string{"SELECT", "4"}))
 }
 

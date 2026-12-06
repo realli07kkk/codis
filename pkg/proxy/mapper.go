@@ -54,6 +54,10 @@ const (
 	FlagMasterOnly
 	FlagMayWrite
 	FlagNotAllow
+	// FlagMirrorDeny marks the known commands that the command mirror must
+	// never forward (see mirrorDeniedOps). It lets the mirror decide a known
+	// command with a single bit test instead of a name lookup.
+	FlagMirrorDeny
 )
 
 var opTable = make(map[string]OpInfo, 256)
@@ -263,6 +267,9 @@ func init() {
 	}
 	registerStreamCommandOps(opTable)
 	registerValkeyCommandOps(opTable)
+	// Freeze the mirror's per-command tables once opTable is complete: the
+	// FlagMirrorDeny bits and the fixed stats-counter slots.
+	initMirrorOpTables()
 }
 
 var (

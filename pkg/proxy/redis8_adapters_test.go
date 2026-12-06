@@ -239,8 +239,10 @@ func TestForwardHelperRedis8ExecWrapperResponses(t *testing.T) {
 	}
 
 	helper := &forwardHelper{}
+	slot := &router.slots[redis8TestSlotID]
+	st := slot.state.Load()
 	multi := []*redis.Resp{redis.NewBulkBytes([]byte("PING"))}
-	resp, moved, err := helper.slotsmgrtExecWrapper(&router.slots[redis8TestSlotID], []byte("key"), 0, 0, multi, nil)
+	resp, moved, err := helper.slotsmgrtExecWrapper(slot, st, []byte("key"), 0, 0, multi, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,7 +250,7 @@ func TestForwardHelperRedis8ExecWrapperResponses(t *testing.T) {
 		t.Fatalf("code 0 => resp=%v moved=%v", resp, moved)
 	}
 
-	resp, moved, err = helper.slotsmgrtExecWrapper(&router.slots[redis8TestSlotID], []byte("key"), 0, 0, multi, nil)
+	resp, moved, err = helper.slotsmgrtExecWrapper(slot, st, []byte("key"), 0, 0, multi, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +258,7 @@ func TestForwardHelperRedis8ExecWrapperResponses(t *testing.T) {
 		t.Fatalf("code 1 => resp=%v moved=%v", resp, moved)
 	}
 
-	resp, moved, err = helper.slotsmgrtExecWrapper(&router.slots[redis8TestSlotID], []byte("key"), 0, 0, multi, nil)
+	resp, moved, err = helper.slotsmgrtExecWrapper(slot, st, []byte("key"), 0, 0, multi, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,11 +302,12 @@ func TestForwardHelperExecWrapperDryRunsOriginalCommand(t *testing.T) {
 	}
 
 	helper := &forwardHelper{}
+	slot := &router.slots[redis8TestSlotID]
 	multi := []*redis.Resp{
 		redis.NewBulkBytes([]byte("GET")),
 		redis.NewBulkBytes([]byte("key")),
 	}
-	resp, moved, err := helper.slotsmgrtExecWrapper(&router.slots[redis8TestSlotID], []byte("key"), 0, 0, multi, &SessionACLIdentity{
+	resp, moved, err := helper.slotsmgrtExecWrapper(slot, slot.state.Load(), []byte("key"), 0, 0, multi, &SessionACLIdentity{
 		Username: "app_ro",
 		Revision: 1,
 	})

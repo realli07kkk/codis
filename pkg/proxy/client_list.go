@@ -83,8 +83,8 @@ func (r *clientSessionRegistry) clearACLAuthorization(config *Config) {
 	}
 }
 
-// Caller must not hold any Session.mu while calling snapshot.
-// snapshot releases the registry lock before taking per-session read locks.
+// Caller must not hold the registry lock while reading entries.
+// snapshot releases the registry lock before reading each session's fields.
 func (r *clientSessionRegistry) snapshot(now time.Time) []clientListEntry {
 	r.RLock()
 	sessions := make([]*Session, 0, len(r.sessions))
@@ -103,8 +103,8 @@ func (r *clientSessionRegistry) snapshot(now time.Time) []clientListEntry {
 	return entries
 }
 
-// Caller must not hold any Session.mu while calling snapshotByIDs.
-// snapshotByIDs releases the registry lock before taking per-session read locks.
+// Caller must not hold the registry lock while reading entries.
+// snapshotByIDs releases the registry lock before reading each session's fields.
 func (r *clientSessionRegistry) snapshotByIDs(ids []int64, now time.Time) []clientListEntry {
 	r.RLock()
 	sessions := make([]*Session, 0, len(ids))
@@ -136,12 +136,12 @@ type clientListEntry struct {
 }
 
 func (s *Session) clientListEntry(now time.Time) clientListEntry {
-	s.mu.RLock()
-	lastOpUnix := s.LastOpUnix
-	lastOpStr := s.lastOpStr
-	database := s.database
-	authorized := s.authorized
-	s.mu.RUnlock()
+	// The session fields are single-writer (loopReader) and atomic-read, so
+	// CLIENT LIST takes no session lock.
+	lastOpUnix := s.LastOpUnix.Load()
+	lastOpStr := s.lastOpStr()
+	database := s.database.Load()
+	authorized := s.authorized.Load()
 
 	nowUnix := now.Unix()
 	age := nowUnix - s.CreateUnix

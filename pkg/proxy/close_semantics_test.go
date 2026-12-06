@@ -11,11 +11,13 @@ import (
 )
 
 func TestBackendConnCloseUnblocksFullQueue(t *testing.T) {
-	bc := &BackendConn{
-		done:  make(chan struct{}),
-		input: make(chan *Request, 1),
+	bc := &BackendConn{}
+	bc.initQueue()
+	for i := 0; i < backendInputQueueSize; i++ {
+		if _, ok := bc.queue.tryEnqueue(&Request{}); !ok {
+			t.Fatalf("prefill %d: queue not ready", i)
+		}
 	}
-	bc.input <- &Request{}
 
 	r := &Request{Batch: &sync.WaitGroup{}}
 	pushed := make(chan struct{})

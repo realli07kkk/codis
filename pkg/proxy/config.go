@@ -71,6 +71,16 @@ admin_addr = "0.0.0.0:11080"
 proto_type = "tcp4"
 proxy_addr = "0.0.0.0:19000"
 
+# Data-plane engine. "legacy" is the default and keeps the per-session
+# goroutine model; "reactor" is the experimental sharded per-core event-loop
+# engine (doc/performance_10x_optimization_design_zh.md §4.2 P8). The reactor
+# needs epoll, so any other platform logs a warning and falls back to legacy.
+# It has never been validated on a real Linux machine: enabling it is a two-key
+# operation, proxy_engine = "reactor" is rejected unless the opt-in below is
+# true, and a prominent warning is logged at startup.
+proxy_engine = "legacy"
+proxy_engine_experimental = false
+
 # Enable limited CLUSTER NODES compatibility for cluster-mode SDK bootstrap.
 # Allowed values: "disabled", "self", "all".
 cluster_nodes_compat = "disabled"
@@ -95,11 +105,29 @@ proxy_max_clients = 1000
 # Set total accepted requests per second for this proxy process. 0 to disable.
 proxy_qps_limit = 0
 
+# Write ordinary single-key commands to the backend and back as raw RESP frames
+# instead of decoding and re-encoding the AST. Falls back automatically for
+# multi-key, locally handled, migrating and hot-key-cache/mirror paths.
+proxy_raw_passthrough = true
+
+# Aggregate MGET/MSET/DEL/EXISTS keys that share one stable backend into a
+# single backend command instead of one sub-request per key. Only stable slots
+# (not migrating, not locked) are aggregated; every other key keeps the
+# ordinary per-key path (slotsmgrt while migrating). A single-backend MSET is
+# then atomic on that shard and its backend error is passed through verbatim,
+# which is exactly why this first version ships disabled: enable it only after
+# grayscale checks of return values, actual writes, the migration fence and the
+# mirror behavior.
+proxy_multikey_aggregate = false
+
 # Set max offheap memory size. (0 to disable)
 proxy_max_offheap_size = "1024mb"
 
 # Set heap placeholder to reduce GC frequency.
 proxy_heap_placeholder = "256mb"
+
+# Set a soft memory limit for the Go runtime (debug.SetMemoryLimit). (0 to disable, GOGC stays untouched)
+proxy_memory_limit = "0"
 
 # Proxy will ping backend redis (and clear 'MASTERDOWN' state) in a predefined interval. (0 to disable)
 backend_ping_period = "5s"
@@ -209,6 +237,17 @@ type Config struct {
 	ProxyAddr string `toml:"proxy_addr" json:"proxy_addr"`
 	AdminAddr string `toml:"admin_addr" json:"admin_addr"`
 
+	// ProxyEngine selects the client data-plane engine: EngineLegacy (the
+	// default, one reader and one writer goroutine per session) or
+	// EngineReactor (the sharded per-core event-loop engine, Linux only).
+	ProxyEngine string `toml:"proxy_engine" json:"proxy_engine"`
+
+	// ProxyEngineExperimental is the deliberate second switch required to run
+	// the experimental reactor engine. proxy_engine = "reactor" is rejected by
+	// Validate unless this is true, so the engine cannot be enabled by
+	// accident or by copying a config that only flips one field.
+	ProxyEngineExperimental bool `toml:"proxy_engine_experimental" json:"proxy_engine_experimental"`
+
 	HostProxy string `toml:"-" json:"-"`
 	HostAdmin string `toml:"-" json:"-"`
 
@@ -228,11 +267,14 @@ type Config struct {
 	BackendAuthUsername string `toml:"backend_auth_username" json:"backend_auth_username"`
 	BackendAuthPassword string `toml:"backend_auth_password" json:"-"`
 
-	ProxyDataCenter      string         `toml:"proxy_datacenter" json:"proxy_datacenter"`
-	ProxyMaxClients      int            `toml:"proxy_max_clients" json:"proxy_max_clients"`
-	ProxyQPSLimit        int64          `toml:"proxy_qps_limit" json:"proxy_qps_limit"`
-	ProxyMaxOffheapBytes bytesize.Int64 `toml:"proxy_max_offheap_size" json:"proxy_max_offheap_size"`
-	ProxyHeapPlaceholder bytesize.Int64 `toml:"proxy_heap_placeholder" json:"proxy_heap_placeholder"`
+	ProxyDataCenter        string         `toml:"proxy_datacenter" json:"proxy_datacenter"`
+	ProxyMaxClients        int            `toml:"proxy_max_clients" json:"proxy_max_clients"`
+	ProxyQPSLimit          int64          `toml:"proxy_qps_limit" json:"proxy_qps_limit"`
+	ProxyRawPassthrough    bool           `toml:"proxy_raw_passthrough" json:"proxy_raw_passthrough"`
+	ProxyMultiKeyAggregate bool           `toml:"proxy_multikey_aggregate" json:"proxy_multikey_aggregate"`
+	ProxyMaxOffheapBytes   bytesize.Int64 `toml:"proxy_max_offheap_size" json:"proxy_max_offheap_size"`
+	ProxyHeapPlaceholder   bytesize.Int64 `toml:"proxy_heap_placeholder" json:"proxy_heap_placeholder"`
+	ProxyMemoryLimit       bytesize.Int64 `toml:"proxy_memory_limit" json:"proxy_memory_limit"`
 
 	BackendPingPeriod      timesize.Duration `toml:"backend_ping_period" json:"backend_ping_period"`
 	BackendRecvBufsize     bytesize.Int64    `toml:"backend_recv_bufsize" json:"backend_recv_bufsize"`
@@ -333,6 +375,19 @@ const (
 	MirrorTriggerDispatch = "dispatch"
 )
 
+// Client data-plane engines, selected by proxy_engine.
+const (
+	// EngineLegacy is the default: one reader goroutine and one writer
+	// goroutine per client session, with one goroutine per backend
+	// connection. It is byte-for-byte the pre-M4 behavior.
+	EngineLegacy = "legacy"
+	// EngineReactor is the sharded per-core event-loop engine described by
+	// doc/performance_10x_optimization_design_zh.md §4.2 P8. It needs epoll
+	// and therefore only runs on Linux; everywhere else the proxy logs a
+	// warning and falls back to EngineLegacy.
+	EngineReactor = "reactor"
+)
+
 // mirror limits shared by validation and the mirror sink.
 const (
 	MaxMirrorQueueSize   = 65536
@@ -399,6 +454,18 @@ func (c *Config) Validate() error {
 	if c.AdminAddr == "" {
 		return errors.New("invalid admin_addr")
 	}
+	if c.ProxyEngine == "" {
+		c.ProxyEngine = EngineLegacy
+	}
+	switch c.ProxyEngine {
+	default:
+		return errors.New("invalid proxy_engine")
+	case EngineLegacy:
+	case EngineReactor:
+		if !c.ProxyEngineExperimental {
+			return errors.New("proxy_engine = \"reactor\" is experimental and has not been validated on Linux; set proxy_engine_experimental = true to opt in")
+		}
+	}
 	if len(c.deprecatedJodis) > 0 {
 		return errors.Errorf("jodis_* options are no longer supported; Jodis registration was last supported at %s, use etcd_register_online (found: %s)",
 			deprecatedJodisSHA, strings.Join(c.deprecatedJodis, ", "))
@@ -450,6 +517,9 @@ func (c *Config) Validate() error {
 	}
 	if d := c.ProxyHeapPlaceholder; d < 0 || d > MaxInt {
 		return errors.New("invalid proxy_heap_placeholder")
+	}
+	if d := c.ProxyMemoryLimit; d < 0 || d > MaxInt {
+		return errors.New("invalid proxy_memory_limit")
 	}
 	if c.BackendPingPeriod < 0 {
 		return errors.New("invalid backend_ping_period")

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/CodisLabs/codis/pkg/models"
@@ -31,13 +32,15 @@ const (
 )
 
 type clusterNodesProvider struct {
-	mu sync.RWMutex
-
 	config *Config
 	self   *models.Proxy
 	lister OnlineLister
 
-	nodes []clusterNode
+	// state holds the last published topology snapshot together with the bulk
+	// CLUSTER NODES reply built from it. The whole value is replaced on every
+	// refresh and is immutable afterwards, so request handlers can share the
+	// node slice and the *redis.Resp concurrently without copying or locking.
+	state atomic.Pointer[clusterNodesState]
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -45,6 +48,12 @@ type clusterNodesProvider struct {
 	exit chan struct{}
 	once sync.Once
 	wg   sync.WaitGroup
+}
+
+// clusterNodesState is an immutable snapshot published by setNodes.
+type clusterNodesState struct {
+	nodes []clusterNode
+	resp  *redis.Resp
 }
 
 type clusterNode struct {
@@ -139,7 +148,7 @@ func (p *clusterNodesProvider) handleRequestCluster(r *Request) error {
 			r.Resp = redis.NewErrorf("ERR wrong number of arguments for 'CLUSTER NODES' command")
 			return nil
 		}
-		r.Resp = redis.NewBulkBytes(formatClusterNodes(p.snapshot()))
+		r.Resp = p.responseCLUSTERNODES()
 	default:
 		r.Resp = redis.NewErrorf("ERR unsupported CLUSTER subcommand '%s'", string(r.Multi[1].Value))
 	}
@@ -350,19 +359,32 @@ func (p *clusterNodesProvider) setNodes(nodes []clusterNode) {
 	if len(nodes) == 0 {
 		nodes = p.selfFallbackNodes()
 	}
-	p.mu.Lock()
-	p.nodes = append([]clusterNode(nil), nodes...)
-	p.mu.Unlock()
+	// Copy so the published state owns its slice, and build the bulk reply once
+	// per topology refresh instead of per request.
+	nodes = append([]clusterNode(nil), nodes...)
+	p.state.Store(&clusterNodesState{
+		nodes: nodes,
+		resp:  redis.NewBulkBytes(formatClusterNodes(nodes)),
+	})
 }
 
+// snapshot returns the currently published node slice. The slice is immutable
+// and must not be modified by callers.
 func (p *clusterNodesProvider) snapshot() []clusterNode {
-	p.mu.RLock()
-	nodes := append([]clusterNode(nil), p.nodes...)
-	p.mu.RUnlock()
-	if len(nodes) == 0 {
-		return p.selfFallbackNodes()
+	if s := p.state.Load(); s != nil {
+		return s.nodes
 	}
-	return nodes
+	return p.selfFallbackNodes()
+}
+
+// responseCLUSTERNODES returns the bulk reply built at the last topology
+// refresh. The same *redis.Resp is shared by concurrent request handlers and
+// must be treated as strictly read-only.
+func (p *clusterNodesProvider) responseCLUSTERNODES() *redis.Resp {
+	if s := p.state.Load(); s != nil && s.resp != nil {
+		return s.resp
+	}
+	return redis.NewBulkBytes(formatClusterNodes(p.selfFallbackNodes()))
 }
 
 func formatClusterNodes(nodes []clusterNode) []byte {

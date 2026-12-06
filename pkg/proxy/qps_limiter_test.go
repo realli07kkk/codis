@@ -297,7 +297,7 @@ func TestQPSRejectDoesNotCountRedisError(t *testing.T) {
 	}
 }
 
-func newTestQPSLimiter(t *testing.T, limit int64, now time.Time) *QPSLimiter {
+func newTestQPSLimiter(t testing.TB, limit int64, now time.Time) *QPSLimiter {
 	t.Helper()
 	limiter := &QPSLimiter{}
 	if err := limiter.SetLimit(0, limit, now); err != nil {

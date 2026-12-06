@@ -121,7 +121,7 @@ func main() {
 		}
 		ncpu = n
 	} else {
-		ncpu = 4
+		ncpu = defaultNCPU()
 	}
 	runtime.GOMAXPROCS(ncpu)
 
@@ -274,6 +274,13 @@ func main() {
 	<-s.Done()
 
 	log.Warnf("[%p] proxy is exiting ...", s)
+}
+
+// defaultNCPU is the --ncpu default when the option is omitted. It must match
+// the "--help" text (runtime.NumCPU()), so the proxy uses every core by default
+// instead of a hardcoded value.
+func defaultNCPU() int {
+	return runtime.NumCPU()
 }
 
 // credentialState reports whether a credential option is in effect without

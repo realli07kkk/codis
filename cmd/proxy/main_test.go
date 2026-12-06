@@ -6,6 +6,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -350,6 +351,17 @@ func TestProxyUsageHasNoLegacyCoordinator(t *testing.T) {
 func TestProxyMaxNCPURequiresNCPU(t *testing.T) {
 	if err := parseProxyUsageError(t, "--max-ncpu=8"); err == nil {
 		t.Fatal("expected --max-ncpu to require --ncpu")
+	}
+}
+
+// TestProxyDefaultNCPU pins that an omitted --ncpu uses runtime.NumCPU() (the
+// value --help advertises), not a hardcoded core count.
+func TestProxyDefaultNCPU(t *testing.T) {
+	if got, want := defaultNCPU(), runtime.NumCPU(); got != want {
+		t.Fatalf("defaultNCPU() = %d, want runtime.NumCPU() = %d", got, want)
+	}
+	if !strings.Contains(proxyUsage, "default is runtime.NumCPU()") {
+		t.Fatalf("--help does not document the runtime.NumCPU() default:\n%s", proxyUsage)
 	}
 }
 
