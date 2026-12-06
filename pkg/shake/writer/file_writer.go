@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -29,15 +30,18 @@ type FileWriterOptions struct {
 	FileType string `mapstructure:"type" default:"cmd"`
 }
 
+type fileWriterStat struct {
+	EntryCount int64 `json:"entry_count"`
+}
+
 type fileWriter struct {
 	fileType FileType
 	path     string
 	DbId     int
 	ch       chan *entry.Entry
 	chWg     sync.WaitGroup
-	stat     struct {
-		EntryCount int `json:"entry_count"`
-	}
+	// EntryCount is updated with sync/atomic by processWrite.
+	stat fileWriterStat
 }
 
 func (w *fileWriter) Write(e *entry.Entry) {
@@ -50,11 +54,11 @@ func (w *fileWriter) Close() {
 }
 
 func (w *fileWriter) Status() interface{} {
-	return w.stat
+	return fileWriterStat{EntryCount: atomic.LoadInt64(&w.stat.EntryCount)}
 }
 
 func (w *fileWriter) StatusString() string {
-	return fmt.Sprintf("exported entry count=%d", w.stat.EntryCount)
+	return fmt.Sprintf("exported entry count=%d", atomic.LoadInt64(&w.stat.EntryCount))
 }
 
 func (w *fileWriter) StatusConsistent() bool {
@@ -95,10 +99,16 @@ func (w *fileWriter) processWrite(ctx context.Context) {
 	}
 	defer file.Close()
 	writer := bufio.NewWriter(file)
+	// ctxDone disables the cancellation case after the first signal, exactly
+	// like writerLane.processWrite: a cancelled context must not discard queued
+	// exports before the close, but it must also not busy-spin the select on the
+	// already-closed channel until w.ch is closed. Setting it to nil leaves the
+	// loop blocked on the ticker / w.ch, which is the zero-CPU path.
+	ctxDone := ctx.Done()
 	for {
 		select {
-		case <-ctx.Done():
-			// do nothing until w.ch is closed
+		case <-ctxDone:
+			ctxDone = nil
 		case <-ticker.C:
 			writer.Flush()
 		case e, ok := <-w.ch:
@@ -107,13 +117,22 @@ func (w *fileWriter) processWrite(ctx context.Context) {
 				writer.Flush()
 				return
 			}
-			w.stat.EntryCount++
+			// A K5 barrier entry is a writer-side control marker, not a
+			// command: it must never be exported to a file nor counted.
+			if e.Barrier {
+				continue
+			}
+			atomic.AddInt64(&w.stat.EntryCount, 1)
 			w.writeEntry(writer, e)
 		}
 	}
 }
 
 func (w *fileWriter) writeEntry(writer *bufio.Writer, e *entry.Entry) {
+	// Defence in depth: the writer is never asked to export a control marker.
+	if e.Barrier {
+		return
+	}
 	switch w.fileType {
 	case CMD:
 		writer.WriteString(strings.Join(e.Argv, " ") + "\n")

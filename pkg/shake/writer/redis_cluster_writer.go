@@ -17,7 +17,6 @@ type RedisClusterWriter struct {
 	router    [KeySlots]Writer
 	ch        chan *entry.Entry
 	chWg      sync.WaitGroup
-	stat      []interface{}
 }
 
 func NewRedisClusterWriter(ctx context.Context, opts *RedisWriterOptions) Writer {
@@ -62,11 +61,7 @@ func (r *RedisClusterWriter) loadClusterNodes(ctx context.Context, opts *RedisWr
 func (r *RedisClusterWriter) StartWrite(ctx context.Context) chan *entry.Entry {
 	chs := make(map[string]chan *entry.Entry, len(r.writers))
 	for _, w := range r.writers {
-		stat := w.Status().(struct {
-			Name              string `json:"name"`
-			UnansweredBytes   int64  `json:"unanswered_bytes"`
-			UnansweredEntries int64  `json:"unanswered_entries"`
-		})
+		stat := w.Status().(redisStandaloneWriterStat)
 		chs[stat.Name] = w.StartWrite(ctx)
 	}
 
@@ -102,11 +97,11 @@ func (r *RedisClusterWriter) Consistent() bool {
 }
 
 func (r *RedisClusterWriter) Status() interface{} {
-	r.stat = make([]interface{}, 0)
+	stat := make([]interface{}, 0, len(r.writers))
 	for _, writer := range r.writers {
-		r.stat = append(r.stat, writer.Status())
+		stat = append(stat, writer.Status())
 	}
-	return r.stat
+	return stat
 }
 
 func (r *RedisClusterWriter) StatusString() string {

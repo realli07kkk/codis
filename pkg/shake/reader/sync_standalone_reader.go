@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/CodisLabs/codis/pkg/shake/client/proto"
@@ -29,17 +30,22 @@ import (
 )
 
 type SyncReaderOptions struct {
-	Cluster       bool                   `mapstructure:"cluster" default:"false"`
-	Address       string                 `mapstructure:"address" default:""`
-	Username      string                 `mapstructure:"username" default:""`
-	Password      string                 `mapstructure:"password" default:""`
-	Tls           bool                   `mapstructure:"tls" default:"false"`
-	TlsConfig     client.TlsConfig       `mapstructure:"tls_config" default:"{}"`
-	SyncRdb       bool                   `mapstructure:"sync_rdb" default:"true"`
-	SyncAof       bool                   `mapstructure:"sync_aof" default:"true"`
-	PreferReplica bool                   `mapstructure:"prefer_replica" default:"false"`
-	TryDiskless   bool                   `mapstructure:"try_diskless" default:"false"`
-	Sentinel      client.SentinelOptions `mapstructure:"sentinel"`
+	Cluster       bool             `mapstructure:"cluster" default:"false"`
+	Address       string           `mapstructure:"address" default:""`
+	Username      string           `mapstructure:"username" default:""`
+	Password      string           `mapstructure:"password" default:""`
+	Tls           bool             `mapstructure:"tls" default:"false"`
+	TlsConfig     client.TlsConfig `mapstructure:"tls_config" default:"{}"`
+	SyncRdb       bool             `mapstructure:"sync_rdb" default:"true"`
+	SyncAof       bool             `mapstructure:"sync_aof" default:"true"`
+	PreferReplica bool             `mapstructure:"prefer_replica" default:"false"`
+	TryDiskless   bool             `mapstructure:"try_diskless" default:"false"`
+	// StreamRDB feeds the incoming RDB straight into the parser through a
+	// bounded in-memory pipe instead of spooling it to disk first (K6). nil
+	// means "auto": on for RDB-only sync and off for full sync, where the
+	// incremental AOF phase follows the snapshot. An explicit true/false wins.
+	StreamRDB *bool                  `mapstructure:"stream_rdb"`
+	Sentinel  client.SentinelOptions `mapstructure:"sentinel"`
 }
 
 const RDB_EOF_MARKER_LEN = 40
@@ -75,6 +81,10 @@ type syncStandaloneReaderStat struct {
 	AofSentOffset     int64  `json:"aof_sent_offset"`     // offset of AOF sent to chan
 	AofReceivedBytes  uint64 `json:"aof_received_bytes"`  // bytes of AOF received from master
 	AofReceivedHuman  string `json:"aof_received_human"`
+
+	// rdb stream info (K6)
+	RdbStreaming      bool `json:"rdb_streaming"`       // RDB parsed from the bounded in-memory pipe
+	RdbStreamFallback bool `json:"rdb_stream_fallback"` // parser stalled, the RDB tail was spilled to disk
 }
 
 func (s syncStandaloneReaderStat) MarshalJSON() ([]byte, error) {
@@ -103,10 +113,46 @@ type syncStandaloneReader struct {
 	ch   chan *entry.Entry
 	DbId int
 
-	stat syncStandaloneReaderStat
+	// stat is written by the receive/send goroutines and read by the status
+	// goroutine (and by sendReplconfAck), so every access must hold statMu.
+	statMu sync.Mutex
+	stat   syncStandaloneReaderStat
 
 	// version info
 	isDiskless bool
+
+	// stream is set by receiveRDB when the RDB is parsed from the network
+	// stream; sendRDB then only waits for the concurrent parser instead of
+	// reading a file. Both fields are touched by the reader goroutine only.
+	stream *rdbStream
+	// streamFeedDelay and streamStallTimeout are test hooks: the feeder pauses
+	// between writes (simulating a parser that cannot keep up) and the stall
+	// timeout is shortened so the fallback can be exercised quickly. Both are
+	// zero in production.
+	streamFeedDelay    time.Duration
+	streamStallTimeout time.Duration
+}
+
+// updateStat applies f to the reader stat while holding statMu.
+func (r *syncStandaloneReader) updateStat(f func(*syncStandaloneReaderStat)) {
+	r.statMu.Lock()
+	f(&r.stat)
+	r.statMu.Unlock()
+}
+
+// snapshotStat returns a consistent copy of the reader stat.
+func (r *syncStandaloneReader) snapshotStat() syncStandaloneReaderStat {
+	r.statMu.Lock()
+	s := r.stat
+	r.statMu.Unlock()
+	return s
+}
+
+// isDisklessSync reports whether the source streams a diskless (EOF-framed) RDB.
+func (r *syncStandaloneReader) isDisklessSync() bool {
+	r.statMu.Lock()
+	defer r.statMu.Unlock()
+	return r.isDiskless
 }
 
 func NewSyncStandaloneReader(ctx context.Context, opts *SyncReaderOptions) Reader {
@@ -158,7 +204,7 @@ func (r *syncStandaloneReader) StartReadWithPSync(ctx context.Context) []chan *e
 		r.sendReplconfListenPort()
 		r.sendPSync()
 		rdbFilePath := r.receiveRDB()
-		startOffset := r.stat.AofReceivedOffset
+		startOffset := r.snapshotStat().AofReceivedOffset
 		if r.opts.SyncAof {
 			go r.sendReplconfAck() // start sent replconf ack
 			go r.receiveAOF()
@@ -169,13 +215,37 @@ func (r *syncStandaloneReader) StartReadWithPSync(ctx context.Context) []chan *e
 			r.sendRDB(rdbFilePath)
 		}
 		if r.opts.SyncAof {
-			r.stat.Status = kSyncAof
+			// K5: emit an explicit phase boundary so the multi-connection writer
+			// drains every lane before the incremental replay starts. This is
+			// what stops an old snapshot value from overwriting a newer AOF
+			// value on the target.
+			r.sendPhaseBarrier()
+			r.updateStat(func(s *syncStandaloneReaderStat) { s.Status = kSyncAof })
 			r.sendAOF(startOffset)
 		}
 		close(r.ch)
 	}()
 
 	return []chan *entry.Entry{r.ch}
+}
+
+// sendPhaseBarrier hands the writer a marker (K5) that makes it wait for every
+// full-sync command to be applied before any incremental command is sent. It
+// runs on the reader goroutine, so the marker is ordered between the RDB and
+// AOF entries in the channel like any other entry.
+//
+// The marker carries a PING argv so the worker pipeline's parser and command
+// filters accept it exactly like the keepalive PING the worker already sends.
+// Even if a filter drops it, per-key lane affinity keeps the RESTORE and the
+// later SET of the same key on one lane, so a same-key snapshot write can never
+// overtake an incremental one.
+func (r *syncStandaloneReader) sendPhaseBarrier() {
+	if !r.opts.SyncRdb {
+		// The snapshot was discarded (sync_rdb disabled), so there is no
+		// full-sync write that could be reordered against the incremental one.
+		return
+	}
+	r.ch <- entry.NewBarrierEntry(r.DbId)
 }
 
 // StartReadWithSync is only used in Redis version < 2.8
@@ -185,7 +255,7 @@ func (r *syncStandaloneReader) StartReadWithSync(ctx context.Context) []chan *en
 	go func() {
 		r.sendSync()
 		rdbFilePath := r.receiveRDB()
-		startOffset := r.stat.AofReceivedOffset
+		startOffset := r.snapshotStat().AofReceivedOffset
 		if r.opts.SyncAof {
 			go r.receiveAOF()
 		} else {
@@ -195,7 +265,9 @@ func (r *syncStandaloneReader) StartReadWithSync(ctx context.Context) []chan *en
 			r.sendRDB(rdbFilePath)
 		}
 		if r.opts.SyncAof {
-			r.stat.Status = kSyncAof
+			// K5 phase boundary, see StartReadWithPSync.
+			r.sendPhaseBarrier()
+			r.updateStat(func(s *syncStandaloneReaderStat) { s.Status = kSyncAof })
 			r.sendAOF(startOffset)
 		}
 		close(r.ch)
@@ -238,14 +310,18 @@ func (r *syncStandaloneReader) checkBgsaveInProgress() {
 
 func (r *syncStandaloneReader) sendPSync() {
 	// Filtered RDBs require EOF framing, even when diskless sync was not requested.
+	var isDiskless bool
 	if r.opts.TryDiskless || !r.opts.SyncRdb {
 		var err error
-		r.isDiskless, err = r.sendOptionalReplconf("CAPA", "EOF")
+		isDiskless, err = r.sendOptionalReplconf("CAPA", "EOF")
 		if err != nil {
 			log.Panicf("[%s] %v", r.stat.Name, err)
 		}
+		r.statMu.Lock()
+		r.isDiskless = isDiskless
+		r.statMu.Unlock()
 	}
-	if !r.opts.SyncRdb && r.isDiskless {
+	if !r.opts.SyncRdb && isDiskless {
 		if _, err := r.sendOptionalReplconf("rdb-filter-only", ""); err != nil {
 			log.Panicf("[%s] %v", r.stat.Name, err)
 		}
@@ -286,7 +362,7 @@ func (r *syncStandaloneReader) sendPSync() {
 	if err != nil {
 		log.Panicf("%v", err)
 	}
-	r.stat.AofReceivedOffset = int64(masterOffset)
+	r.updateStat(func(s *syncStandaloneReaderStat) { s.AofReceivedOffset = int64(masterOffset) })
 }
 
 // sendOptionalReplconf falls back on server-side rejection, but not on a broken
@@ -362,7 +438,7 @@ func (r *syncStandaloneReader) sendSync() {
 
 func (r *syncStandaloneReader) receiveRDB() string {
 	log.Debugf("[%s] source db is doing bgsave.", r.stat.Name)
-	r.stat.Status = kWaitBgsave
+	r.updateStat(func(s *syncStandaloneReaderStat) { s.Status = kWaitBgsave })
 	timeStart := time.Now()
 	// format: \n\n\n$<length>\r\n<rdb>
 	// if source support repl-diskless-sync: \n\n\n$EOF:<40 characters EOF marker>\r\nstream data<EOF marker>
@@ -386,7 +462,7 @@ func (r *syncStandaloneReader) receiveRDB() string {
 	}
 	marker = strings.TrimSpace(marker)
 
-	r.stat.Status = kReceiveRdb
+	r.updateStat(func(s *syncStandaloneReaderStat) { s.Status = kReceiveRdb })
 
 	// When sync_rdb is disabled, we still must receive the RDB payload from the source
 	// (required by Redis replication protocol), but we discard it instead of writing to disk.
@@ -399,6 +475,33 @@ func (r *syncStandaloneReader) receiveRDB() string {
 		}
 		log.Infof("[%s] RDB payload discarded. timeUsed=[%.2f]s", r.stat.Name, time.Since(timeStart).Seconds())
 		return ""
+	}
+
+	// Optional streaming path (K6): parse the RDB while it is still arriving
+	// instead of spooling the whole file to disk first. startRDBStream returns
+	// false when the platform cannot expose the pipe to the parser, in which
+	// case the classic disk path below is used unchanged.
+	if r.streamRDBEnabled() {
+		spillPath, err := filepath.Abs(r.stat.Name + "/stream.rdb.spill")
+		if err != nil {
+			log.Panicf("%v", err)
+		}
+		if stream, ok := r.startRDBStream(spillPath); ok {
+			log.Infof("[%s] streaming RDB from the network into the parser through a bounded %s pipe",
+				r.stat.Name, humanize.IBytes(uint64(stream.pipe.capacity)))
+			r.stream = stream
+			timeStart = time.Now()
+			if strings.HasPrefix(marker, "EOF") {
+				log.Infof("[%s] source db supoort diskless sync capability.", r.stat.Name)
+				r.receiveRDBWithDiskless(marker, stream.sink)
+			} else {
+				r.receiveRDBWithoutDiskless(marker, stream.sink)
+			}
+			stream.sink.Close()
+			log.Debugf("[%s] receive RDB stream finished. timeUsed=[%.2f]s", r.stat.Name, time.Since(timeStart).Seconds())
+			return ""
+		}
+		log.Warnf("[%s] streaming RDB unavailable, using the disk path", r.stat.Name)
 	}
 
 	// create rdb file
@@ -469,8 +572,10 @@ func (r *syncStandaloneReader) receiveRDBWithDiskless(marker string, wt io.Write
 			lastBytes = buf[:bufLen]
 		}
 
-		r.stat.RdbFileSizeBytes += uint64(nwrite)
-		r.stat.RdbReceivedBytes += uint64(nwrite)
+		r.updateStat(func(s *syncStandaloneReaderStat) {
+			s.RdbFileSizeBytes += uint64(nwrite)
+			s.RdbReceivedBytes += uint64(nwrite)
+		})
 	}
 }
 
@@ -480,7 +585,7 @@ func (r *syncStandaloneReader) receiveRDBWithoutDiskless(marker string, wt io.Wr
 		log.Panicf("%v", err)
 	}
 	log.Debugf("[%s] rdb file size: [%v]", r.stat.Name, humanize.IBytes(uint64(length)))
-	r.stat.RdbFileSizeBytes = uint64(length)
+	r.updateStat(func(s *syncStandaloneReaderStat) { s.RdbFileSizeBytes = uint64(length) })
 
 	remainder := length
 	const bufSize int64 = 32 * 1024 * 1024 // 32MB
@@ -500,13 +605,13 @@ func (r *syncStandaloneReader) receiveRDBWithoutDiskless(marker string, wt io.Wr
 			log.Panicf("%v", err)
 		}
 
-		r.stat.RdbReceivedBytes += uint64(n)
+		r.updateStat(func(s *syncStandaloneReaderStat) { s.RdbReceivedBytes += uint64(n) })
 	}
 }
 
 func (r *syncStandaloneReader) receiveAOF() {
 	log.Debugf("[%s] start receiving aof data, and save to file", r.stat.Name)
-	aofWriter := rotate.NewAOFWriter(r.stat.Name, r.stat.Dir, r.stat.AofReceivedOffset)
+	aofWriter := rotate.NewAOFWriter(r.stat.Name, r.stat.Dir, r.snapshotStat().AofReceivedOffset)
 	defer aofWriter.Close()
 	buf := make([]byte, 16*1024) // 16KB is enough for writing file
 	for {
@@ -525,9 +630,9 @@ func (r *syncStandaloneReader) receiveAOF() {
 				}
 				log.Panicf("%v", err)
 			}
-			r.stat.AofReceivedBytes += uint64(n)
+			r.updateStat(func(s *syncStandaloneReaderStat) { s.AofReceivedBytes += uint64(n) })
 			aofWriter.Write(buf[:n])
-			r.stat.AofReceivedOffset += int64(n)
+			r.updateStat(func(s *syncStandaloneReaderStat) { s.AofReceivedOffset += int64(n) })
 		}
 	}
 }
@@ -535,9 +640,16 @@ func (r *syncStandaloneReader) receiveAOF() {
 func (r *syncStandaloneReader) sendRDB(rdbFilePath string) {
 	// start parse rdb
 	log.Debugf("[%s] start sending RDB to target", r.stat.Name)
-	r.stat.Status = kSyncRdb
+	r.updateStat(func(s *syncStandaloneReaderStat) { s.Status = kSyncRdb })
+	if stream := r.stream; stream != nil {
+		// The parser has been consuming the network stream since receiveRDB
+		// started; only wait for it and release the spill file (if any).
+		r.waitRDBStream(stream)
+		log.Debugf("[%s] send RDB finished", r.stat.Name)
+		return
+	}
 	updateFunc := func(offset int64) {
-		r.stat.RdbSentBytes = uint64(offset)
+		r.updateStat(func(s *syncStandaloneReaderStat) { s.RdbSentBytes = uint64(offset) })
 	}
 	rdbLoader := rdb.NewLoader(r.stat.Name, updateFunc, rdbFilePath, r.ch)
 	r.DbId = rdbLoader.ParseRDB(r.ctx)
@@ -566,7 +678,7 @@ func (r *syncStandaloneReader) sendAOF(offset int64) {
 		}
 
 		argv := client.ArrayString(iArgv, nil)
-		r.stat.AofSentOffset = aofReader.Offset()
+		r.updateStat(func(s *syncStandaloneReaderStat) { s.AofSentOffset = aofReader.Offset() })
 		// select
 		if strings.EqualFold(argv[0], "select") {
 			DbId, err := strconv.Atoi(argv[1])
@@ -619,33 +731,36 @@ func (r *syncStandaloneReader) sendReplconfAck() {
 		case <-ticker.C:
 			// A new replication backlog may start at zero. Diskless sources still
 			// need this ACK before they begin sending the incremental stream.
-			r.client.Send("replconf", "ack", strconv.FormatInt(r.stat.AofReceivedOffset, 10))
+			offset := r.snapshotStat().AofReceivedOffset
+			r.client.Send("replconf", "ack", strconv.FormatInt(offset, 10))
 		}
 	}
 }
 
 func (r *syncStandaloneReader) Status() interface{} {
-	return r.stat
+	return r.snapshotStat()
 }
 
 func (r *syncStandaloneReader) StatusString() string {
-	if r.stat.Status == kSyncRdb {
-		return fmt.Sprintf("%s, size=[%s/%s]", r.stat.Status, humanize.IBytes(r.stat.RdbSentBytes), humanize.IBytes(r.stat.RdbFileSizeBytes))
+	stat := r.snapshotStat()
+	if stat.Status == kSyncRdb {
+		return fmt.Sprintf("%s, size=[%s/%s]", stat.Status, humanize.IBytes(stat.RdbSentBytes), humanize.IBytes(stat.RdbFileSizeBytes))
 	}
-	if r.stat.Status == kSyncAof {
-		return fmt.Sprintf("%s, diff=[%v]", r.stat.Status, -r.stat.AofSentOffset+r.stat.AofReceivedOffset)
+	if stat.Status == kSyncAof {
+		return fmt.Sprintf("%s, diff=[%v]", stat.Status, -stat.AofSentOffset+stat.AofReceivedOffset)
 	}
-	if r.stat.Status == kReceiveRdb {
-		if r.isDiskless {
-			return fmt.Sprintf("%s diskless, size=[%s]", r.stat.Status, humanize.IBytes(r.stat.RdbReceivedBytes))
+	if stat.Status == kReceiveRdb {
+		if r.isDisklessSync() {
+			return fmt.Sprintf("%s diskless, size=[%s]", stat.Status, humanize.IBytes(stat.RdbReceivedBytes))
 		}
-		return fmt.Sprintf("%s, size=[%s/%s]", r.stat.Status, humanize.IBytes(r.stat.RdbReceivedBytes), humanize.IBytes(r.stat.RdbFileSizeBytes))
+		return fmt.Sprintf("%s, size=[%s/%s]", stat.Status, humanize.IBytes(stat.RdbReceivedBytes), humanize.IBytes(stat.RdbFileSizeBytes))
 	}
-	return string(r.stat.Status)
+	return string(stat.Status)
 }
 
 func (r *syncStandaloneReader) StatusConsistent() bool {
-	return r.stat.AofReceivedOffset != 0 &&
-		r.stat.AofReceivedOffset == r.stat.AofSentOffset &&
+	stat := r.snapshotStat()
+	return stat.AofReceivedOffset != 0 &&
+		stat.AofReceivedOffset == stat.AofSentOffset &&
 		len(r.ch) == 0
 }

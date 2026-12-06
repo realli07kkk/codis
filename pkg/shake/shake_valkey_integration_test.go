@@ -398,6 +398,14 @@ func TestShakeSyncStandaloneReaderIncremental(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = dstc.Close() })
 
+	// A redis.Client is single-goroutine: the apply goroutine below and the
+	// polling test goroutine each need their own connection.
+	applyc, err := redisc.NewClientNoAuth(dst.addr, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial target %s: %v", dst.addr, err)
+	}
+	t.Cleanup(func() { _ = applyc.Close() })
+
 	var (
 		mu       sync.Mutex
 		applyErr error
@@ -411,7 +419,7 @@ func TestShakeSyncStandaloneReaderIncremental(t *testing.T) {
 				continue
 			}
 			if e.DbId != nowDB {
-				_, err := dstc.Do("SELECT", strconv.Itoa(e.DbId))
+				_, err := applyc.Do("SELECT", strconv.Itoa(e.DbId))
 				nowDB = e.DbId
 				if err != nil {
 					mu.Lock()
@@ -420,7 +428,7 @@ func TestShakeSyncStandaloneReaderIncremental(t *testing.T) {
 					continue
 				}
 			}
-			if _, err := dstc.Do(e.Argv[0], stringSliceToAny(e.Argv[1:])...); err != nil {
+			if _, err := applyc.Do(e.Argv[0], stringSliceToAny(e.Argv[1:])...); err != nil {
 				mu.Lock()
 				if applyErr == nil {
 					applyErr = fmt.Errorf("apply %v: %w", e.Argv[0], err)

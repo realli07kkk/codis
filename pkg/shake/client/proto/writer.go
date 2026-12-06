@@ -37,7 +37,7 @@ func (w *Writer) WriteArgs(args []interface{}) error {
 		return err
 	}
 
-	if err := w.writeLen(len(args)); err != nil {
+	if _, err := w.writeLen(len(args)); err != nil {
 		return err
 	}
 
@@ -50,11 +50,100 @@ func (w *Writer) WriteArgs(args []interface{}) error {
 	return nil
 }
 
-func (w *Writer) writeLen(n int) error {
+// WriteStringSlice writes argv as a RESP array of bulk strings directly into the
+// underlying writer. For a []string it produces exactly the same bytes as
+// WriteArgs with the same arguments, but without the intermediate
+// []interface{}, bytes.Buffer and proto.Writer allocations.
+//
+// It returns the number of bytes written before the first error.
+func (w *Writer) WriteStringSlice(argv []string) (int64, error) {
+	var total int64
+
+	if err := w.WriteByte(RespArray); err != nil {
+		return total, err
+	}
+	total++
+
+	n, err := w.writeLen(len(argv))
+	total += int64(n)
+	if err != nil {
+		return total, err
+	}
+
+	for _, arg := range argv {
+		if err := w.WriteByte(RespString); err != nil {
+			return total, err
+		}
+		total++
+
+		n, err := w.writeLen(len(arg))
+		total += int64(n)
+		if err != nil {
+			return total, err
+		}
+
+		n, err = w.WriteString(arg)
+		total += int64(n)
+		if err != nil {
+			return total, err
+		}
+
+		n, err = w.crlf()
+		total += int64(n)
+		if err != nil {
+			return total, err
+		}
+	}
+
+	return total, nil
+}
+
+// AppendStringSlice appends the RESP array encoding of argv to dst and returns
+// the extended slice. The bytes are identical to what WriteStringSlice writes.
+func AppendStringSlice(dst []byte, argv []string) []byte {
+	dst = append(dst, RespArray)
+	dst = appendDecimal(dst, len(argv))
+	dst = append(dst, '\r', '\n')
+	for _, arg := range argv {
+		dst = append(dst, RespString)
+		dst = appendDecimal(dst, len(arg))
+		dst = append(dst, '\r', '\n')
+		dst = append(dst, arg...)
+		dst = append(dst, '\r', '\n')
+	}
+	return dst
+}
+
+// StringSliceSize returns the exact number of bytes WriteStringSlice writes for
+// argv, so callers such as Entry.Serialize can size a single allocation.
+func StringSliceSize(argv []string) int {
+	size := 1 + decimalLen(len(argv)) + 2
+	for _, arg := range argv {
+		size += 1 + decimalLen(len(arg)) + 2 + len(arg) + 2
+	}
+	return size
+}
+
+func appendDecimal(dst []byte, n int) []byte {
+	var buf [20]byte
+	return append(dst, strconv.AppendUint(buf[:0], uint64(n), 10)...)
+}
+
+func decimalLen(n int) int {
+	if n <= 0 {
+		return 1
+	}
+	l := 0
+	for ; n > 0; n /= 10 {
+		l++
+	}
+	return l
+}
+
+func (w *Writer) writeLen(n int) (int, error) {
 	w.lenBuf = strconv.AppendUint(w.lenBuf[:0], uint64(n), 10)
 	w.lenBuf = append(w.lenBuf, '\r', '\n')
-	_, err := w.Write(w.lenBuf)
-	return err
+	return w.Write(w.lenBuf)
 }
 
 func (w *Writer) WriteArg(v interface{}) error {
@@ -118,7 +207,7 @@ func (w *Writer) bytes(b []byte) error {
 		return err
 	}
 
-	if err := w.writeLen(len(b)); err != nil {
+	if _, err := w.writeLen(len(b)); err != nil {
 		return err
 	}
 
@@ -126,7 +215,8 @@ func (w *Writer) bytes(b []byte) error {
 		return err
 	}
 
-	return w.crlf()
+	_, err := w.crlf()
+	return err
 }
 
 func (w *Writer) string(s string) error {
@@ -148,9 +238,12 @@ func (w *Writer) float(f float64) error {
 	return w.bytes(w.numBuf)
 }
 
-func (w *Writer) crlf() error {
+func (w *Writer) crlf() (int, error) {
 	if err := w.WriteByte('\r'); err != nil {
-		return err
+		return 0, err
 	}
-	return w.WriteByte('\n')
+	if err := w.WriteByte('\n'); err != nil {
+		return 1, err
+	}
+	return 2, nil
 }

@@ -3,6 +3,7 @@ package reader
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"github.com/CodisLabs/codis/pkg/shake/entry"
 	"github.com/CodisLabs/codis/pkg/shake/log"
@@ -19,7 +20,10 @@ type RdbReaderOptions struct {
 type rdbReader struct {
 	ch chan *entry.Entry
 
-	stat struct {
+	// stat is written by ParseRDB (via updateFunc) and read by the status
+	// goroutine, so every access must hold statMu.
+	statMu sync.Mutex
+	stat   struct {
 		Name          string `json:"name"`
 		Status        string `json:"status"`
 		Filepath      string `json:"filepath"`
@@ -46,10 +50,12 @@ func (r *rdbReader) StartRead(ctx context.Context) []chan *entry.Entry {
 	log.Infof("[%s] start read", r.stat.Name)
 	r.ch = make(chan *entry.Entry, 1024)
 	updateFunc := func(offset int64) {
+		r.statMu.Lock()
 		r.stat.FileSentBytes = offset
 		r.stat.FileSentHuman = humanize.Bytes(uint64(offset))
 		r.stat.Percent = fmt.Sprintf("%.2f%%", float64(offset)/float64(r.stat.FileSizeBytes)*100)
 		r.stat.Status = fmt.Sprintf("[%s] rdb file synced: %s", r.stat.Name, r.stat.Percent)
+		r.statMu.Unlock()
 	}
 	rdbLoader := rdb.NewLoader(r.stat.Name, updateFunc, r.stat.Filepath, r.ch)
 
@@ -63,13 +69,20 @@ func (r *rdbReader) StartRead(ctx context.Context) []chan *entry.Entry {
 }
 
 func (r *rdbReader) Status() interface{} {
-	return r.stat
+	r.statMu.Lock()
+	s := r.stat
+	r.statMu.Unlock()
+	return s
 }
 
 func (r *rdbReader) StatusString() string {
+	r.statMu.Lock()
+	defer r.statMu.Unlock()
 	return r.stat.Status
 }
 
 func (r *rdbReader) StatusConsistent() bool {
+	r.statMu.Lock()
+	defer r.statMu.Unlock()
 	return r.stat.FileSentBytes == r.stat.FileSizeBytes
 }

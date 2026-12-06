@@ -6,18 +6,30 @@ import (
 	"strings"
 
 	"github.com/go-stack/stack"
+	"github.com/rs/zerolog"
 )
 
+// IsDebugEnabled reports whether debug-level messages will actually be
+// emitted. zerolog formats (and therefore allocates) a Debugf message before
+// its own level check discards it, so hot paths must test this first and skip
+// the whole call — including any expensive argument such as e.String().
+//
+// It reads zerolog's atomic global level, so it allocates nothing and is safe
+// to call concurrently with a level change (e.g. log.Init at startup).
+func IsDebugEnabled() bool {
+	return zerolog.GlobalLevel() <= zerolog.DebugLevel
+}
+
 func Debugf(format string, args ...interface{}) {
-	logger.Debug().Msgf(format, args...)
+	loadedLogger().Debug().Msgf(format, args...)
 }
 
 func Infof(format string, args ...interface{}) {
-	logger.Info().Msgf(format, args...)
+	loadedLogger().Info().Msgf(format, args...)
 }
 
 func Warnf(format string, args ...interface{}) {
-	logger.Warn().Msgf(format, args...)
+	loadedLogger().Warn().Msgf(format, args...)
 }
 
 // Panicf logs the message with a stack trace and exits the process. Upstream
@@ -38,6 +50,6 @@ func Panicf(format string, args ...interface{}) {
 		}
 		errMsg += fmt.Sprintf("\n\t\t\t%v -> %n()", frameStr, frame)
 	}
-	logger.Error().Msg(errMsg)
+	loadedLogger().Error().Msg(errMsg)
 	os.Exit(1)
 }

@@ -114,7 +114,6 @@ type StaticClusterWriter struct {
 	shards  []Shard
 	writers []writer.Writer
 	router  *SlotRouter
-	stat    []interface{}
 }
 
 // NewStaticClusterWriter builds the writer. The shard slot ranges must cover
@@ -194,11 +193,11 @@ func (w *StaticClusterWriter) Close() {
 }
 
 func (w *StaticClusterWriter) Status() interface{} {
-	w.stat = make([]interface{}, 0, len(w.writers))
+	stat := make([]interface{}, 0, len(w.writers))
 	for _, sw := range w.writers {
-		w.stat = append(w.stat, sw.Status())
+		stat = append(stat, sw.Status())
 	}
-	return w.stat
+	return stat
 }
 
 func (w *StaticClusterWriter) StatusString() string {

@@ -17,6 +17,7 @@ import (
 
 	"github.com/mcuadros/go-defaults"
 
+	"github.com/CodisLabs/codis/pkg/shake/client"
 	"github.com/CodisLabs/codis/pkg/shake/config"
 	"github.com/CodisLabs/codis/pkg/shake/entry"
 	"github.com/CodisLabs/codis/pkg/shake/filter"
@@ -55,6 +56,109 @@ func LoadSpec(path string) (*Spec, error) {
 	return &spec, nil
 }
 
+// luaTransform is the optional Lua function stage. *filter.Runtime implements
+// it. RedisShake's identity behaviour for "no function configured" is produced
+// by leaving the stage nil, which skips both the call and the re-parse of the
+// entry it returns, instead of calling RunFunction on a nil runtime.
+type luaTransform interface {
+	RunFunction(e *entry.Entry) []*entry.Entry
+}
+
+// commandPipeline is the per-command hot path of Run: parse the entry, count the
+// read, apply the filters, run the optional Lua function and write. One
+// instance is shared by all reader goroutines; it holds no mutable state of its
+// own (the counters it updates are atomics).
+type commandPipeline struct {
+	w            writer.Writer
+	transform    luaTransform
+	computeSlots bool
+	statusPort   int
+	logCount     *status.EntryCount
+}
+
+func newCommandPipeline(spec *Spec, w writer.Writer, luaRuntime *filter.Runtime,
+	statusPort int, logCount *status.EntryCount) *commandPipeline {
+	p := &commandPipeline{
+		w:            w,
+		computeSlots: needsSlots(spec),
+		statusPort:   statusPort,
+		logCount:     logCount,
+	}
+	// Gate on the configured text, not on the runtime pointer: it is the text
+	// that decides whether a function is configured, and the same expression
+	// feeds the third needsSlots condition.
+	if config.Opt.Filter.Function != "" {
+		p.transform = luaRuntime
+	}
+	return p
+}
+
+// needsSlots reports whether anything downstream reads entry.Slots, in which
+// case the worker has to run the CRC16 slot hash for every key. The consumers
+// are the native Redis Cluster writer (redis_cluster_writer.go routing), the
+// slot filters (filter_slot.go) and a Lua function (the SLOTS global built in
+// function.go). Codis/static targets route on CodisSlot(key) instead, so a
+// standalone or static target without slot filters and without a function
+// needs no slots at all.
+func needsSlots(spec *Spec) bool {
+	// buildWriter maps EndpointCluster to writer.NewRedisClusterWriter and
+	// every other kind to a writer that routes on keys, not slots.
+	if spec.Target.Kind == EndpointCluster {
+		return true
+	}
+	f := &config.Opt.Filter
+	return len(f.AllowSlot)+len(f.BlockSlot) > 0 || f.Function != ""
+}
+
+func (p *commandPipeline) process(e *entry.Entry) {
+	// A K5 barrier is a control marker, not a command. It must bypass the
+	// command filter, the Lua transform and the read/write counters, and reach
+	// the writer unchanged (where it drains every lane). Sending it through the
+	// filter would silently drop it under block_command:["PING"] / allow_command
+	// / block_command_group:["connection"] / allow_db, and sending it through a
+	// Lua function would rebuild it with Barrier=false and turn it into a real
+	// PING. Both are wrong.
+	if e.Barrier {
+		p.w.Write(e)
+		return
+	}
+	e.ParseWithoutSlots()
+	if p.computeSlots {
+		e.ComputeSlots()
+	}
+	if p.statusPort != 0 {
+		status.AddReadCount(e.CmdName)
+	}
+	atomic.AddUint64(&p.logCount.ReadCount, 1)
+
+	if !filter.Filter(e) {
+		// Skipped commands are common (every filtered key), so keep the zerolog
+		// call chain off this path: the guard costs one atomic level read, and
+		// %v of e — which calls e.String() and joins the whole argv, the entire
+		// RESTORE payload — is only formatted when debug is really on.
+		if shakelog.IsDebugEnabled() {
+			shakelog.Debugf("skip command: %v", e)
+		}
+		return
+	}
+	if p.transform == nil {
+		p.write(e)
+		return
+	}
+	for _, theEntry := range p.transform.RunFunction(e) {
+		theEntry.Parse()
+		p.write(theEntry)
+	}
+}
+
+func (p *commandPipeline) write(theEntry *entry.Entry) {
+	p.w.Write(theEntry)
+	if p.statusPort != 0 {
+		status.AddWriteCount(theEntry.CmdName)
+	}
+	atomic.AddUint64(&p.logCount.WriteCount, 1)
+}
+
 // Run executes one migration inside a dedicated codis-shake process. The
 // pipeline is the upstream cmd/redis-shake/main.go flow (reader -> filter ->
 // lua function -> writer, with status counting, periodic logging and the PING
@@ -69,6 +173,7 @@ func Run(ctx context.Context, spec *Spec) error {
 	}
 	config.Opt = spec.ShakeOptions()
 	advanced := config.Opt.Advanced
+	configureRedisBuffers(advanced.RedisClientBufferSize)
 
 	shakelog.Init(advanced.LogLevel, LogFileName, advanced.Dir,
 		false, 0, 0, 0, false)
@@ -111,29 +216,12 @@ func Run(ctx context.Context, spec *Spec) error {
 
 	readerDone := make(chan bool)
 	var logEntryCount status.EntryCount
+	thePipeline := newCommandPipeline(spec, theWriter, luaRuntime, advanced.StatusPort, &logEntryCount)
 
 	for _, chr := range chrs {
 		go func(ch chan *entry.Entry) {
 			for e := range ch {
-				e.Parse()
-				if advanced.StatusPort != 0 {
-					status.AddReadCount(e.CmdName)
-				}
-				atomic.AddUint64(&logEntryCount.ReadCount, 1)
-
-				if !filter.Filter(e) {
-					shakelog.Debugf("skip command: %v", e)
-					continue
-				}
-				entries := luaRuntime.RunFunction(e)
-				for _, theEntry := range entries {
-					theEntry.Parse()
-					theWriter.Write(theEntry)
-					if advanced.StatusPort != 0 {
-						status.AddWriteCount(theEntry.CmdName)
-					}
-					atomic.AddUint64(&logEntryCount.WriteCount, 1)
-				}
+				thePipeline.process(e)
 			}
 			readerDone <- true
 		}(chr)
@@ -166,12 +254,11 @@ Loop:
 				break Loop
 			}
 		case <-ticker.C:
-			pingEntry := entry.NewEntry()
-			pingEntry.DbId = 0
-			pingEntry.CmdName = "PING"
-			pingEntry.Argv = []string{"PING"}
-			pingEntry.Group = "connection"
-			theWriter.Write(pingEntry)
+			// Keep-alive PING: the writer round-robins it over the lanes
+			// instead of taking the global-command barrier, so one PING per
+			// second neither drains every lane of every target shard nor lets
+			// an idle connection be closed by the target.
+			theWriter.Write(entry.NewKeepAliveEntry())
 		}
 	}
 
@@ -246,14 +333,7 @@ func buildReader(ctx context.Context, spec *Spec) (reader.Reader, error) {
 	src := spec.Source
 	switch spec.Mode {
 	case ModeScan:
-		opts := new(reader.ScanReaderOptions)
-		defaults.SetDefaults(opts)
-		opts.Cluster = src.Kind == EndpointCluster
-		opts.Address = src.Address
-		opts.Username = src.Username
-		opts.Password = src.Password
-		opts.Tls = src.TLS
-		opts.PreferReplica = src.PreferReplica
+		opts := scanReaderOptions(spec)
 		switch src.Kind {
 		case EndpointStandalone:
 			return reader.NewScanStandaloneReader(ctx, opts), nil
@@ -263,16 +343,7 @@ func buildReader(ctx context.Context, spec *Spec) (reader.Reader, error) {
 			return NewStaticScanReader(ctx, opts, shardAddresses(src))
 		}
 	case ModeSync, ModeRDB:
-		opts := new(reader.SyncReaderOptions)
-		defaults.SetDefaults(opts)
-		opts.Cluster = src.Kind == EndpointCluster
-		opts.Address = src.Address
-		opts.Username = src.Username
-		opts.Password = src.Password
-		opts.Tls = src.TLS
-		opts.SyncRdb = true
-		opts.SyncAof = spec.Mode == ModeSync
-		opts.PreferReplica = src.PreferReplica
+		opts := syncReaderOptions(spec)
 		switch src.Kind {
 		case EndpointStandalone:
 			return reader.NewSyncStandaloneReader(ctx, opts), nil
@@ -285,14 +356,76 @@ func buildReader(ctx context.Context, spec *Spec) (reader.Reader, error) {
 	return nil, fmt.Errorf("unsupported mode %q with source kind %q", spec.Mode, src.Kind)
 }
 
+// syncReaderOptions builds the sync (PSYNC) reader options of a sync / rdb
+// spec. K6 exposes StreamRDB through Spec.Advanced: nil keeps the mode-derived
+// default (on for ModeRDB, off for ModeSync), an explicit true/false overrides
+// it. Streaming is only ever used when SyncRdb is true.
+func syncReaderOptions(spec *Spec) *reader.SyncReaderOptions {
+	src := spec.Source
+	opts := new(reader.SyncReaderOptions)
+	defaults.SetDefaults(opts)
+	opts.Cluster = src.Kind == EndpointCluster
+	opts.Address = src.Address
+	opts.Username = src.Username
+	opts.Password = src.Password
+	opts.Tls = src.TLS
+	opts.SyncRdb = true
+	opts.SyncAof = spec.Mode == ModeSync
+	opts.PreferReplica = src.PreferReplica
+	opts.StreamRDB = spec.Advanced.StreamRDB
+	return opts
+}
+
+// configureRedisBuffers applies the K4 connection buffer size to every Redis
+// connection the worker opens afterwards. client.SetRedisBufferSizes clamps the
+// size to 1MiB and falls back to the 256KiB default for non-positive values.
+func configureRedisBuffers(size int) client.RedisBufferSizes {
+	return client.SetRedisBufferSizes(client.RedisBufferSizes{
+		ReaderSize: size,
+		WriterSize: size,
+	})
+}
+
+// scanReaderOptions builds the SCAN reader options of a scan-mode spec. K2
+// exposes the SCAN COUNT hint, the dump queue capacity and the number of
+// parallel DUMP connections through Spec.Advanced; a zero keeps the reader
+// defaults.
+func scanReaderOptions(spec *Spec) *reader.ScanReaderOptions {
+	src := spec.Source
+	opts := new(reader.ScanReaderOptions)
+	defaults.SetDefaults(opts)
+	opts.Cluster = src.Kind == EndpointCluster
+	opts.Address = src.Address
+	opts.Username = src.Username
+	opts.Password = src.Password
+	opts.Tls = src.TLS
+	opts.PreferReplica = src.PreferReplica
+	if spec.Advanced.ScanCount > 0 {
+		opts.Count = spec.Advanced.ScanCount
+	}
+	if spec.Advanced.ScanDumpParallel > 0 {
+		opts.DumpParallel = spec.Advanced.ScanDumpParallel
+	}
+	if spec.Advanced.ScanQueueSize > 0 {
+		opts.QueueSize = spec.Advanced.ScanQueueSize
+	}
+	return opts
+}
+
 func buildWriter(ctx context.Context, spec *Spec) (writer.Writer, error) {
 	dst := spec.Target
+	// K5: the ordered write parallelism is a writer option only; the console
+	// passes it through Advanced and 0 keeps the writer default.
+	writerParallel := spec.Advanced.WriterParallel
 	if dst.Kind == EndpointStatic {
 		opts := new(writer.RedisWriterOptions)
 		defaults.SetDefaults(opts)
 		opts.Username = dst.Username
 		opts.Password = dst.Password
 		opts.Tls = dst.TLS
+		if writerParallel > 0 {
+			opts.WriterParallel = writerParallel
+		}
 		return NewStaticClusterWriter(ctx, opts, dst.Shards)
 	}
 	opts := new(writer.RedisWriterOptions)
@@ -302,6 +435,9 @@ func buildWriter(ctx context.Context, spec *Spec) (writer.Writer, error) {
 	opts.Username = dst.Username
 	opts.Password = dst.Password
 	opts.Tls = dst.TLS
+	if writerParallel > 0 {
+		opts.WriterParallel = writerParallel
+	}
 	if opts.Cluster {
 		return writer.NewRedisClusterWriter(ctx, opts), nil
 	}

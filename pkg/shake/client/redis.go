@@ -10,11 +10,73 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/CodisLabs/codis/pkg/shake/client/proto"
 	"github.com/CodisLabs/codis/pkg/shake/log"
 )
+
+// Connection buffer sizes. K4 raises the defaults from the legacy 4KiB reader /
+// 32KiB writer to 256KiB for both directions (configurable, capped at 1MiB), so
+// large RESTORE payloads are not chopped into many small write syscalls.
+const (
+	DefaultRedisBufferSize = 256 * 1024
+	MaxRedisBufferSize     = 1 << 20
+
+	LegacyRedisReaderBufferSize = 4 * 1024
+	LegacyRedisWriterBufferSize = 32 * 1024
+)
+
+// LegacyRedisBufferSizes reproduces the pre-K4 connection buffer sizes.
+var LegacyRedisBufferSizes = RedisBufferSizes{
+	ReaderSize: LegacyRedisReaderBufferSize,
+	WriterSize: LegacyRedisWriterBufferSize,
+}
+
+// RedisBufferSizes is the pair of bufio buffer sizes applied to every new Redis
+// connection.
+type RedisBufferSizes struct {
+	ReaderSize int
+	WriterSize int
+}
+
+var redisBufferSizes atomic.Pointer[RedisBufferSizes]
+
+func init() {
+	redisBufferSizes.Store(&RedisBufferSizes{ReaderSize: DefaultRedisBufferSize, WriterSize: DefaultRedisBufferSize})
+}
+
+// SetRedisBufferSizes overrides the buffer sizes NewRedisClient uses for new
+// connections. Non-positive sizes fall back to DefaultRedisBufferSize and values
+// above MaxRedisBufferSize are clamped to MaxRedisBufferSize. It is safe to call
+// concurrently with NewRedisClient; connections that are already open keep the
+// buffers they were created with. It returns the sizes actually applied.
+func SetRedisBufferSizes(sizes RedisBufferSizes) RedisBufferSizes {
+	applied := RedisBufferSizes{
+		ReaderSize: normalizeRedisBufferSize(sizes.ReaderSize),
+		WriterSize: normalizeRedisBufferSize(sizes.WriterSize),
+	}
+	redisBufferSizes.Store(&applied)
+	return applied
+}
+
+// RedisBufferConfig returns the buffer sizes NewRedisClient applies to new
+// connections.
+func RedisBufferConfig() RedisBufferSizes {
+	return *redisBufferSizes.Load()
+}
+
+func normalizeRedisBufferSize(size int) int {
+	switch {
+	case size <= 0:
+		return DefaultRedisBufferSize
+	case size > MaxRedisBufferSize:
+		return MaxRedisBufferSize
+	default:
+		return size
+	}
+}
 
 type Redis struct {
 	conn        net.Conn
@@ -54,9 +116,11 @@ func NewRedisClient(ctx context.Context, address string, username string, passwo
 	}
 
 	r.conn = conn
-	// Increase the size of the underlying TCP send cache to avoid short-write errors
-	r.reader = bufio.NewReader(conn)
-	r.writer = bufio.NewWriterSize(conn, 32*1024) // size is 32KiB
+	// Buffers default to 256KiB in both directions (configurable up to 1MiB) so
+	// large RESTORE payloads do not turn into a flood of small write syscalls.
+	sizes := RedisBufferConfig()
+	r.reader = bufio.NewReaderSize(conn, sizes.ReaderSize)
+	r.writer = bufio.NewWriterSize(conn, sizes.WriterSize)
 	r.protoReader = proto.NewReader(r.reader)
 	r.protoWriter = proto.NewWriter(r.writer)
 
@@ -205,12 +269,45 @@ func (r *Redis) Send(args ...interface{}) {
 	r.Flush()
 }
 
+// SendNoFlush queues one command in the connection's write buffer without
+// flushing it. It is the pipelining primitive of K2: a caller that sends
+// several commands in a row and then calls Flush once turns N write syscalls
+// into one. Send keeps its flush-per-command semantics for every existing
+// caller.
+func (r *Redis) SendNoFlush(args ...interface{}) {
+	argsInterface := make([]interface{}, len(args))
+	for inx, item := range args {
+		argsInterface[inx] = item
+	}
+	if err := r.protoWriter.WriteArgs(argsInterface); err != nil {
+		log.Panicf("%v", err)
+	}
+}
+
+// SendStringsNoFlush is SendNoFlush for an argv that is already a []string. It
+// produces exactly the same wire bytes as SendNoFlush(argv...) but skips the
+// intermediate []interface{}, so a per-key command costs no allocation. The
+// command stays in the write buffer until Flush is called.
+func (r *Redis) SendStringsNoFlush(argv []string) {
+	if _, err := r.protoWriter.WriteStringSlice(argv); err != nil {
+		log.Panicf("%v", err)
+	}
+}
+
 // SendBytesBuff send bytes to buffer, need to call Flush() to send the buffer
 func (r *Redis) SendBytesBuff(buf []byte) {
 	_, err := r.writer.Write(buf)
 	if err != nil {
 		log.Panicf("%v", err)
 	}
+}
+
+// ProtoWriter exposes the connection's RESP encoder. It lets a caller append an
+// already-materialized argv straight into the connection's bufio.Writer (the K4
+// zero-copy path: Entry.WriteTo) instead of allocating a serialized []byte and
+// copying it. The bytes written are identical to SendBytesBuff(Serialize()).
+func (r *Redis) ProtoWriter() *proto.Writer {
+	return r.protoWriter
 }
 
 func (r *Redis) Flush() {

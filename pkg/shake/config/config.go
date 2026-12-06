@@ -75,9 +75,31 @@ type AdvancedOptions struct {
 	TargetRedisProtoMaxBulkLen      uint64 `mapstructure:"target_redis_proto_max_bulk_len" default:"512000000"`
 	TargetRedisMaxQPS               int    `mapstructure:"target_redis_max_qps" default:"300000"`
 
+	// RedisClientBufferSize is the bufio buffer size applied to both directions
+	// of every Redis connection (K4). The default 256KiB replaces the legacy
+	// 4KiB reader / 32KiB writer so large RESTORE payloads are not chopped into
+	// many small syscalls. client.SetRedisBufferSizes clamps values above 1MiB
+	// and falls back to the 256KiB default for non-positive values.
+	RedisClientBufferSize int `mapstructure:"redis_client_buffer_size" default:"262144"`
+
 	AwsPSync string `mapstructure:"aws_psync" default:""` // 10.0.0.1:6379@nmfu2sl5osync,10.0.0.1:6379@xhma21xfkssync
 
 	EmptyDBBeforeSync bool `mapstructure:"empty_db_before_sync" default:"false"`
+
+	// StreamRDB optionally feeds the incoming RDB straight into the parser
+	// through a bounded in-memory pipe instead of spooling it to disk first
+	// (performance plan K6), removing the double disk I/O. nil means "auto":
+	// enabled for RDB-only sync and disabled for full sync, where a slow parser
+	// could delay the incremental AOF phase. It can be forced on/off globally
+	// here or per reader through reader.SyncReaderOptions.StreamRDB.
+	StreamRDB *bool `mapstructure:"stream_rdb"`
+	// StreamRDBBufferBytes bounds the in-memory pipe. It is rounded down to a
+	// multiple of 256KiB (minimum one chunk, which the parser may be copying);
+	// the default holds one 64MiB window per shard.
+	StreamRDBBufferBytes int `mapstructure:"stream_rdb_buffer_bytes" default:"67108864"`
+	// StreamRDBStallTimeoutSecs is how long the receiver tolerates a full pipe
+	// before the automatic fallback spills the rest of the RDB to disk.
+	StreamRDBStallTimeoutSecs int `mapstructure:"stream_rdb_stall_timeout_secs" default:"5"`
 }
 
 type ModuleOptions struct {

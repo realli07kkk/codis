@@ -5,12 +5,28 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 
 	"github.com/rs/zerolog"
 	"gopkg.in/natefinch/lumberjack.v2"
 )
 
-var logger zerolog.Logger
+// logger is swapped by Init, which tests (and any future reload) can call while
+// other goroutines are still logging, so it is published atomically instead of
+// being written under the readers' feet.
+var logger atomic.Pointer[zerolog.Logger]
+
+// nopLogger backs the (very short) window before Init installs the real one.
+var nopLogger = zerolog.Nop()
+
+// loadedLogger returns the logger installed by Init. The atomic load makes
+// logger reads race-free even if Init is called again concurrently.
+func loadedLogger() *zerolog.Logger {
+	if l := logger.Load(); l != nil {
+		return l
+	}
+	return &nopLogger
+}
 
 func Init(level string, file string, dir string, rotation bool, size int, age int, backups int, compress bool) {
 	// log level
@@ -57,6 +73,7 @@ func Init(level string, file string, dir string, rotation bool, size int, age in
 		panic(fmt.Sprintf("open log file failed. file=[%s], err=[%s]", path, err))
 	}
 	multi := zerolog.MultiLevelWriter(consoleWriter, fileWriter)
-	logger = zerolog.New(multi).With().Timestamp().Logger()
+	l := zerolog.New(multi).With().Timestamp().Logger()
+	logger.Store(&l)
 	Infof("log_level: [%v], log_file: [%v]", level, path)
 }

@@ -8,6 +8,7 @@
 package migration
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"strconv"
@@ -15,6 +16,8 @@ import (
 
 	"github.com/CodisLabs/codis/pkg/models"
 	"github.com/CodisLabs/codis/pkg/shake/config"
+	"github.com/CodisLabs/codis/pkg/shake/reader"
+	"github.com/CodisLabs/codis/pkg/shake/writer"
 )
 
 // Endpoint kinds accepted by Spec.Source / Spec.Target.
@@ -84,17 +87,114 @@ type Filter struct {
 
 // Advanced holds the RedisShake advanced options the console exposes.
 type Advanced struct {
-	RestoreBehavior    string `json:"restore_behavior,omitempty"`
+	RestoreBehavior string `json:"restore_behavior,omitempty"`
+	// TargetRedisMaxQPS is the per-target-shard QPS cap. It is presence
+	// sensitive: when the JSON field is absent the RedisShake default (300000)
+	// is kept, while an explicit 0 (also accepted as the string "unlimited")
+	// disables the limiter entirely so the target is written as fast as it can
+	// acknowledge. The exported field stays an int for source compatibility;
+	// targetRedisMaxQPSSet records whether the JSON document carried the key.
 	TargetRedisMaxQPS  int    `json:"target_redis_max_qps,omitempty"`
 	PipelineCountLimit int    `json:"pipeline_count_limit,omitempty"`
 	EmptyDBBeforeSync  bool   `json:"empty_db_before_sync,omitempty"`
 	Ncpu               int    `json:"ncpu,omitempty"`
 	StatusPort         int    `json:"status_port,omitempty"`
 	LogLevel           string `json:"log_level,omitempty"`
+	// TargetRedisMaxQPSUnlimited lets Go callers (codis-dashboard) express the
+	// explicit "0 means unlimited" that a JSON document says with
+	// target_redis_max_qps:0. It exists because the exported int cannot record
+	// presence; setting TargetRedisMaxQPS=0 alone still means "keep the 300000
+	// default" for source/backward compatibility.
+	TargetRedisMaxQPSUnlimited bool `json:"-"`
+	// ScanCount is the SCAN COUNT hint of a scan-mode task (K2). 0 keeps the
+	// reader default of 2000 keys per cursor round trip.
+	ScanCount int `json:"scan_count,omitempty"`
+	// ScanDumpParallel is the number of DUMP/PTTL connections of a scan-mode
+	// task (K2). 0 keeps the reader default of 4. It follows the same
+	// validation policy as WriterParallel: values outside 1..16 are rejected,
+	// never silently clamped (see validateParallelLimit).
+	ScanDumpParallel int `json:"scan_dump_parallel,omitempty"`
+	// ScanQueueSize bounds the scan reader's dump queue (K2). 0 keeps the
+	// reader default of 65536 keys (a few MB per shard).
+	ScanQueueSize int `json:"scan_queue_size,omitempty"`
+	// WriterParallel is the number of ordered write connections per target
+	// shard (K5). 0 keeps the writer default of 4; values outside 1..16 are
+	// rejected with the same policy as ScanDumpParallel.
+	WriterParallel int `json:"writer_parallel,omitempty"`
+	// StreamRDB forces the K6 in-memory RDB streaming parser on or off. nil
+	// (absent) keeps the mode-derived default: on for ModeRDB, off for ModeSync
+	// where the incremental AOF phase follows the snapshot. An explicit value
+	// wins, so an operator can enable it in ModeSync or force the disk fallback
+	// in ModeRDB.
+	StreamRDB *bool `json:"stream_rdb,omitempty"`
+	// RedisClientBufferSize is the bufio buffer size applied to both directions
+	// of every Redis connection (K4). 0 keeps the 256KiB default and values
+	// above 1MiB are clamped to 1MiB.
+	RedisClientBufferSize int `json:"redis_client_buffer_size,omitempty"`
 	// Dir is the RedisShake working directory. codis-shake already runs inside
 	// the job directory, so the dashboard leaves it empty (meaning "."). Tests
 	// point it at a temp directory.
 	Dir string `json:"dir,omitempty"`
+
+	// targetRedisMaxQPSSet distinguishes an absent target_redis_max_qps (keep
+	// the 300000 default) from an explicit 0 (unlimited). It is set only by
+	// UnmarshalJSON and is not serialized itself.
+	targetRedisMaxQPSSet bool
+}
+
+// advancedJSON is the plain field view used by MarshalJSON / UnmarshalJSON to
+// avoid recursing into the custom methods below.
+type advancedJSON Advanced
+
+// UnmarshalJSON decodes Advanced while remembering whether the document
+// carried target_redis_max_qps. An explicit 0 stops meaning "keep the default"
+// and starts meaning "unlimited"; the string "unlimited" is accepted as well.
+func (a *Advanced) UnmarshalJSON(data []byte) error {
+	aux := struct {
+		*advancedJSON
+		TargetRedisMaxQPS json.RawMessage `json:"target_redis_max_qps"`
+	}{advancedJSON: (*advancedJSON)(a)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if qps := aux.TargetRedisMaxQPS; len(qps) > 0 && string(qps) != "null" {
+		a.targetRedisMaxQPSSet = true
+		var n int
+		if err := json.Unmarshal(qps, &n); err == nil {
+			a.TargetRedisMaxQPS = n
+			return nil
+		}
+		var s string
+		if err := json.Unmarshal(qps, &s); err == nil && strings.EqualFold(strings.TrimSpace(s), "unlimited") {
+			a.TargetRedisMaxQPS = 0
+			return nil
+		}
+		return fmt.Errorf("invalid target_redis_max_qps %s: want a non-negative integer or \"unlimited\"", qps)
+	}
+	return nil
+}
+
+// MarshalJSON keeps the Spec wire format stable. An explicit 0 that means
+// "unlimited" is emitted even though the field has omitempty, so a spec that
+// was loaded with an explicit 0 round-trips through codis-dashboard unchanged.
+func (a Advanced) MarshalJSON() ([]byte, error) {
+	b, err := json.Marshal(advancedJSON(a))
+	if err != nil {
+		return nil, err
+	}
+	if !a.targetRedisMaxQPSSet && !a.TargetRedisMaxQPSUnlimited && a.TargetRedisMaxQPS == 0 {
+		return b, nil
+	}
+	m := make(map[string]json.RawMessage)
+	if err := json.Unmarshal(b, &m); err != nil {
+		return nil, err
+	}
+	qps, err := json.Marshal(a.TargetRedisMaxQPS)
+	if err != nil {
+		return nil, err
+	}
+	m["target_redis_max_qps"] = qps
+	return json.Marshal(m)
 }
 
 // Spec is the complete description of one migration task. codis-dashboard
@@ -129,11 +229,18 @@ func (s *Spec) ShakeOptions() config.ShakeOptions {
 	if s.Advanced.RestoreBehavior != "" {
 		a.RDBRestoreCommandBehavior = s.Advanced.RestoreBehavior
 	}
-	if s.Advanced.TargetRedisMaxQPS > 0 {
+	// target_redis_max_qps is presence sensitive: only an explicit value (a
+	// positive cap, or an explicit 0 / "unlimited" that disables the limiter)
+	// overrides the 300000 default. A programmatic positive value is explicit
+	// too, so existing callers that set the field directly keep working.
+	if s.Advanced.targetRedisMaxQPSSet || s.Advanced.TargetRedisMaxQPSUnlimited || s.Advanced.TargetRedisMaxQPS > 0 {
 		a.TargetRedisMaxQPS = s.Advanced.TargetRedisMaxQPS
 	}
 	if s.Advanced.PipelineCountLimit > 0 {
 		a.PipelineCountLimit = uint64(s.Advanced.PipelineCountLimit)
+	}
+	if s.Advanced.RedisClientBufferSize > 0 {
+		a.RedisClientBufferSize = s.Advanced.RedisClientBufferSize
 	}
 	a.EmptyDBBeforeSync = s.Advanced.EmptyDBBeforeSync
 	a.Ncpu = s.Advanced.Ncpu
@@ -191,6 +298,18 @@ func (s *Spec) Validate() error {
 	if s.Advanced.TargetRedisMaxQPS < 0 || s.Advanced.PipelineCountLimit < 0 || s.Advanced.Ncpu < 0 {
 		return fmt.Errorf("advanced limits must not be negative")
 	}
+	if s.Advanced.RedisClientBufferSize < 0 {
+		return fmt.Errorf("invalid redis_client_buffer_size %d", s.Advanced.RedisClientBufferSize)
+	}
+	if s.Advanced.ScanCount < 0 || s.Advanced.ScanQueueSize < 0 {
+		return fmt.Errorf("advanced scan limits must not be negative")
+	}
+	if err := validateParallelLimit("scan_dump_parallel", s.Advanced.ScanDumpParallel, reader.MaxScanDumpParallel); err != nil {
+		return err
+	}
+	if err := validateParallelLimit("writer_parallel", s.Advanced.WriterParallel, writer.MaxWriterParallel); err != nil {
+		return err
+	}
 	if s.Advanced.StatusPort < 0 || s.Advanced.StatusPort > 65535 {
 		return fmt.Errorf("invalid status_port %d", s.Advanced.StatusPort)
 	}
@@ -198,6 +317,20 @@ func (s *Spec) Validate() error {
 	case "", "debug", "info", "warn":
 	default:
 		return fmt.Errorf("invalid log_level %q", s.Advanced.LogLevel)
+	}
+	return nil
+}
+
+// validateParallelLimit is the single validation policy of the bounded
+// parallelism knobs (writer_parallel, scan_dump_parallel): 0 keeps the
+// component default, 1..max is accepted, and anything else is rejected. The
+// policy is deliberately "reject", not "clamp": silently truncating a value
+// makes a typo look accepted while the task runs with a different parallelism
+// than the operator asked for, and writer_parallel already rejected it before
+// scan_dump_parallel did.
+func validateParallelLimit(name string, n, max int) error {
+	if n < 0 || n > max {
+		return fmt.Errorf("invalid %s %d (valid values are 1..%d, 0 keeps the default)", name, n, max)
 	}
 	return nil
 }

@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"time"
 
 	"github.com/CodisLabs/codis/pkg/shake/config"
 	"github.com/CodisLabs/codis/pkg/shake/log"
@@ -13,28 +12,13 @@ import (
 func Handler(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Add("Content-Type", "application/json")
 
-	bytesChannel := make(chan []byte, 1)
-
-	ch <- func() {
-		stat.Consistent = theReader.StatusConsistent() && theWriter.StatusConsistent()
-		jsonBytes, err := json.Marshal(stat)
-		if err != nil {
-			log.Warnf("marshal status info failed, err=[%v]", err)
-			bytesChannel <- []byte(fmt.Sprintf(`{"error": "%v"}`, err))
-			return
-		}
-		bytesChannel <- jsonBytes
+	jsonBytes, err := json.Marshal(buildStat())
+	if err != nil {
+		log.Warnf("marshal status info failed, err=[%v]", err)
+		jsonBytes = []byte(fmt.Sprintf(`{"error": "%v"}`, err))
 	}
-
-	select {
-	case bytes := <-bytesChannel:
-		_, err := w.Write(bytes)
-		if err != nil {
-			log.Warnf("write status info failed, err=[%v]", err)
-		}
-	case <-time.After(time.Second * 3):
-		log.Warnf("write status info timeout")
-		w.WriteHeader(http.StatusRequestTimeout)
+	if _, err := w.Write(jsonBytes); err != nil {
+		log.Warnf("write status info failed, err=[%v]", err)
 	}
 }
 
