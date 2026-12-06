@@ -360,4 +360,400 @@ python3 scripts/validation/perf/run_benchmark.py --list        # 核对本次会
 
 ## 13. 执行记录
 
-（执行时追加：每阶段命令、证据路径、结论、遗留项）
+### 第 1 轮 · 2026-12-06 · ENV-04（进行中）
+
+**环境**（两台华为云 ECS，`cleanup_mode=keep`）：
+
+| 项 | 值 |
+| --- | --- |
+| Region / AZ | `cn-east-3` / `cn-east-3a` |
+| 机型 | `ac9.8xlarge.2` = 32 vCPU / 64 GiB（实测 `nproc=32`、`MemTotal=60.6 GiB`） |
+| 镜像 | `5d45dfa8-7a83-4b63-b606-fe4f04bac865`（Ubuntu 22.04 server 64bit amd64） |
+| OS / kernel | Ubuntu 22.04 / `5.15.0-186-generic` |
+| 系统盘 | SAS 200 GB（实测 197G，185G 可用） |
+| Go / etcd | go1.27.4 linux/amd64 / etcd 3.7.4（Git SHA `2e8a5c9`） |
+| 引擎 | `Valkey server v=9.2.1 malloc=jemalloc-5.3.0 bits=64` |
+| VPC / 子网 | `<vpc-name>` `<vpc-cidr>/16` + `<subnet-name>` `<subnet-cidr>/24` |
+| 实例 | `ecs-a` 内网 `<ecs-a-private-ip>` / EIP `<ecs-a-eip>`；`ecs-b` 内网 `<ecs-b-private-ip>` / EIP `<ecs-b-eip>` |
+| EIP | 两台均 `charge_mode=traffic` / `size=300` / `share_type=PER` / `5_bgp`，已由 `EIP ShowPublicip/v3` 复核 |
+| 安全组 | `<sg-id>`：入方向仅 TCP/22 来自 `<operator-ip>/32`；另有 2 条 `remote_group_id=<自身>` 的入方向规则（两台内网互通，压测流量走内网）；出方向全放通 |
+| 换源 | apt → `https://mirrors.aliyun.com/ubuntu/`；pip/uv/npm/goproxy → 阿里云公网域；无 `*.aliyuncs.com` 内网域泄漏；`apt-get update` exit 0 |
+| 执行时 HEAD | `4d9c56eb`（`/root/codis`），基线 `21f0b174`（`/root/codis-baseline`，detached worktree） |
+
+**机器角色**：ecs-a 承载 P0–P7 全部阶段（组件 + 压测端同机，`taskset` 核分区）。**A/B 必须在同一台机器**——两台的 `bin/codis-proxy` / `bin/codis-server` sha256 不同（构建时间戳与 Valkey build id 差异），跨机对比无效。ecs-b 保留作并行功能回归与 V8 演练。
+
+#### P0 环境与构建 — **通过**
+
+- `env/collect_env.py` → `.runtime/realmachine/env-20261206T111307Z.json`
+- `build/run_build_contract.py` → **exit 0**，evidence `build-contract-20261206T111316Z.json`
+  - `default-config-dashboard` / `default-config-proxy`：逐行一致（本轮改过两个配置，重点核对项）
+  - `help-no-legacy-coordinator`：5 个组件 `--help` 均无已移除 coordinator 选项
+  - `legacy-option-rejected`：`--filesystem` / `--zookeeper` 在解析期被拒
+  - `platform-no-redis-host`：`make build-no-redis-platform` 产物完整
+  - `gotest`：按设计 SKIPPED（留给 P1）
+- `make build-all` **零污染工作树**（`git status --short` 0 行），`bin/version` = `4d9c56eb` + go1.27.4 linux/amd64
+- 构建日志中 2 处 error 匹配为良性：`extern/valkey-9.2.1/src/unit` 的 `distclean` 缺 googletest，make 明确标注 `(ignored)`
+- 基线 worktree 同样构建完成：`Valkey server v=9.2.1 sha=21f0b174:0 malloc=jemalloc-5.3.0`
+- `codis-admin` 用 `-v` 而非 `--version`（usage 已确认），`--version` 报 `[PANIC] parse arguments failed` 属预期
+
+#### P1 正确性门禁（V0） — **通过**
+
+| 检查 | 结果 |
+| --- | --- |
+| `gofmt -l pkg cmd` | 0 行 |
+| `go vet ./cmd/... ./pkg/...` | exit 0 |
+| `GOOS=linux GOARCH=amd64 go build ./cmd/... ./pkg/...` | exit 0 |
+| `make gotest` | exit 0 |
+| `go test -race -count=1 ./cmd/... ./pkg/...` | **exit 0，36 包全 ok，0 data race，0 failed package** |
+| **Reactor epoll（Linux 首次实跑）** | **exit 0**：`TestEpollPollerReadiness` / `TestEpollPollerDelToleratesENOENT` / `TestEpollPollerNotifyCloseRace` 全 PASS |
+
+**V0「100% 通过、0 data race」判据在 Linux 真机达成**。此前 epoll 路径仅有交叉编译 + vet，现已实跑通过——这是本轮最重要的未闭环项之一。
+
+#### P2 全量功能回归（V1） — **通过（1 项环境缺口，两台一致）**
+
+两台并行跑 `suite/run_suite.py`（ecs-a = head `4d9c56eb`，ecs-b = 基线 `21f0b174` 对照）。**逐项结果完全一致**：
+
+| step | head | baseline |
+| --- | --- | --- |
+| env-host / build / gate(valkey) | passed | passed |
+| **security** | **blocked**（`npm-audit blocked: npm not found on PATH`） | **blocked**（同） |
+| setup / env-cluster | passed | passed |
+| valkey / cluster / proxy / acl / qps / mirror | passed | passed |
+| pitr | skipped（`pitr-cancel-in-truncate`，S17 语义未定稿） | skipped（同） |
+| rdb / migration / ha / teardown | passed | passed |
+| browser / benchmark | skipped（not requested） | skipped |
+
+**结论**：V1 功能面全绿。唯一非绿项 `security` 在**基线上同样 blocked**，因此是环境缺口（机器上无 npm），不是本次改动引入的回归。
+
+**问题记录**
+
+### P-01 `security` 步骤的 `npm-audit` case 因机器无 npm 而 blocked
+
+- 阶段：P2 / V1
+- 严重度：`observation`（基线同样 blocked，非回归；不影响 V1 功能判据）
+- 现象：`security` 步骤整体 `blocked`，原因 `npm-audit blocked: npm not found on PATH`
+- 复现命令：`python3 scripts/validation/suite/run_suite.py --only security`
+- 证据：`.runtime/realmachine/suite-20261206T112020Z.json`（head）、`suite-20261206T112112Z.json`（baseline）
+- 初步归因（仅观察）：`scripts/validation/security/run_dependency_audit.py` 的 `npm-audit` case 需要 `npm`；机器按本次口径**不安装 Node**（Playwright 浏览器用例必须从本地开发机直连 EIP，不在服务器内运行）。该 case 与 Playwright 无关，是否在机器上提供 npm 待负责人决定。
+
+#### 环境变更（第 1 轮期间）
+
+| 项 | 变更 | 记录 |
+| --- | --- | --- |
+| 安全组 | 新增 3 条入方向规则，来源均 `<operator-ip>/32`：tcp 1-65535（`<sg-rule-tcp-all-id>`）、udp 1-65535（`<sg-rule-udp-all-id>`）、icmp（`<sg-rule-icmp-id>`） | 为本地 Playwright 直连 EIP 而放开；原 tcp/22 与两条「同安全组内互通」规则保留未动 |
+| memtier_benchmark | 两台安装 `2.6.1~jammy`（本地下载 GitHub release deb 后上传，未在机器上直连 GitHub）；依赖 `libevent-2.1-7` / `libevent-extra-2.1-7` / `libevent-openssl-2.1-7` / `libevent-pthreads-2.1-7` 经 apt（阿里云源）安装 | `memtier_benchmark v=2.6.1 libevent=2.1.12-stable openssl=OpenSSL 3.0.2` |
+| Node.js | **曾误装 v22.20.0（npmmirror tarball），已从两台完全移除**（`/usr/local/node`、`/usr/local/bin/{node,npm,npx}`、`/etc/profile.d/node.sh`） | 浏览器用例必须从本地开发机发起，不得在服务器内运行；机器上不保留 Node |
+
+#### P3 基线 A/B（V0-Pre） — **无效，不产生任何性能结论**
+
+**执行方式**：ecs-a 上两套集群同时存活（head `--port-base 21000`、baseline `--port-base 22000`），ABAB 交替测量 2 轮，每轮 10 个 case。核分区按物理核整核绑定：proxy 0-7、codis-server 8-23、压测端 24-29、控制面 30-31。四次运行全部 exit 0。
+
+**判定：本次 P3 数据不可引用。** 根因是压测负载本身退化（见 P-02），叠加噪声底高于待测效应（P-03）。以下数字仅作为证据留存。
+
+##### 原始对照（中位数，head `4d9c56eb` / base `21f0b174`）
+
+| 指标 | head | base | head/base |
+| --- | --- | --- | --- |
+| direct GET rps（group-1 master） | 1,884,635 | 2,136,840 | 0.882x |
+| direct SET rps | 726,590 | 809,613 | 0.897x |
+| direct-shards GET sum | 7,316,736 | 7,576,667 | 0.966x |
+| direct-shards SET sum | 3,037,310 | 3,252,939 | 0.934x |
+| proxy-single GET rps | 1,385,569 | 1,699,511 | 0.815x |
+| proxy-single SET rps | 773,270 | 725,866 | 1.065x |
+| proxy GET rps | 1,420,616 | 1,796,569 | 0.791x |
+| proxy SET rps | 781,879 | 687,312 | 1.138x |
+| proxy-multi GET sum | 1,826,325 | 1,763,510 | 1.036x |
+| proxy-multi SET sum | 822,456 | 772,106 | 1.065x |
+| memtier ops/s | 2,760,588 | 2,427,620 | 1.137x |
+
+**这些比值不能作为性能结论**：`perf-direct` 完全不经过 codis-proxy，两侧 `codis-server` 源码相同（`extern/` 未被触碰），却测出 0.882x——这条路径上的差异只能是噪声。
+
+**问题记录**
+
+### P-02 【P0】压测负载退化为单热键，全部核心吞吐 case 失效
+
+- 阶段：P3 / V0-Pre（同时影响 P5 / V3 的所有吞吐与尾延迟结论）
+- 严重度：`blocker`
+- 现象：`valkey-benchmark -t get,set -n 2000000 -c 100 -P 16 -d 32`（未带 `-r`）把**全部 SET 写到同一个字面量键 `key:__rand_int__`**——占位符在 `-r` 缺省时未被替换。
+- 决定性证据：
+  - 独立验证：临时实例上 `-t set -n 20` → `dbsize=1`，唯一键名 `key:__rand_int__`
+  - 两套集群 8 个 master 全部扫库：除 10000 个 `perf:mk:*`、1622 个 `memtier-*`、1 个 `p3probe` 外，**没有任何基准写入的键**
+  - `key:000000000` / `key:000000001` / `key:001999999` 的 `EXISTS` 均为 0
+- 影响范围（`scripts/validation/perf/run_benchmark.py`）：`perf-direct`、`perf-proxy`、`perf-direct-shards`、`perf-proxy-single`、`perf-proxy-multi`、`perf-pprof` 的压测负载、`perf-memtier` —— **均未传 `keyspace`**。只有 `perf-scenario-hotkey`（`keyspace=len(keys)`）、`perf-scenario-mirror`（`keyspace=10000`）、`perf-multikey-100`（自带 10000 键生成器）使用真实键空间。
+- 后果：① 全部 200 万次 SET 覆盖同一个键，GET 恒读同一个值（始终在 CPU cache，无内存压力）；② 经 proxy 时所有键落在**同一个 slot**，4 分片拓扑中实际只压到 1 个后端，`perf-direct-shards` 的「多分片」也失去意义；③ 测到的是单热键极端最好情况，不代表真实负载。
+- 复现命令：`python3 scripts/validation/perf/run_benchmark.py --cluster <cluster.json> --only perf-direct perf-proxy --data-size 32 --n 2000000 --c 100 --pipeline 16`，随后 `valkey-cli -p <master> --scan | grep -v '^perf:mk:'`
+- 证据：`.runtime/realmachine/run_benchmark-20261206T112949Z.json` 等 4 份；`.runtime/codis-perf-1206/evidence/ecs-a/p3/bench-{head,base}-r{1,2}.json`
+- 初步归因（仅观察）：`benchmark_job(...)` 的 `keyspace` 参数缺省为 `None`，仅在显式传入时才追加 `-r`；核心吞吐 case 的调用点均未传。
+
+### P-03 【P1】同一二进制两轮之间的离散度达 20–40%，高于待测效应
+
+- 阶段：P3 / V0-Pre
+- 严重度：`major`
+- 现象：ABAB 每侧 2 轮，**同一侧两轮之间**的吞吐差异：
+
+| 指标 | head 两轮差 | base 两轮差 |
+| --- | --- | --- |
+| direct GET rps | 26.0% | 1.3% |
+| direct SET rps | 7.0% | 11.1% |
+| proxy-single SET | 1.1% | 40.6% |
+| proxy GET rps | 2.1% | 20.9% |
+| proxy-multi SET | 0.4% | 19.5% |
+
+- 观察：head/base 的差异区间（0.791x–1.138x，约 ±20%）与同侧两轮离散度同量级，2 轮中位数不足以区分。
+- 复现命令：同 P-02
+- 证据：`.runtime/codis-perf-1206/evidence/ecs-a/p3/bench-{head,base}-r{1,2}.json`
+- 初步归因（仅观察）：未做预热与重复采样；两套集群同时存活（16 个 codis-server + 4 个 proxy 共用同一批核）；AOF 开启（`appendfsync everysec`）引入后台 fsync 抖动；每轮 case 累积写入使数据集状态在轮次间变化。**未验证，需第 2 轮确认。**
+
+### P-04 【P1】两套集群的持久化状态发散
+
+- 阶段：P3 / V0-Pre
+- 严重度：`major`
+- 现象：head group-1 master `aof_current_size=22,886,930`（`aof_base_size=833,531`）；baseline 同位 master `aof_current_size=66,945,761`（`aof_base_size=12,174,746`）。各 master 的 AOF 大小差异达 3 倍以上，分布也不同（head 21006/21008 约 48MB，baseline 22006 仅 2.6MB）。
+- 复现命令：`valkey-cli -p <port> info persistence | grep aof_`
+- 证据：本次采集输出（见 P-02 同批证据）
+- 初步归因（仅观察）：AOF 重写时机在两侧不同，导致「基准大小 + 增量」构成不同；A/B 两侧的磁盘与 page cache 状态不对等。**未验证。**
+
+### P-05 【P2】`perf-direct-shards` / `perf-proxy-single` / `perf-proxy-multi` 证据缺 `command` 字段
+
+- 阶段：P3 / V0-Pre
+- 严重度：`minor`
+- 现象：这三个 case 的 `data` 中没有 `command`（`perf-direct` / `perf-proxy` 有），无法从证据直接核对实际 argv——正是这一点让 P-02 的根因没有在首轮被立刻发现。
+- 复现命令：查看证据 JSON 的 `cases[].data.command`
+- 证据：`.runtime/codis-perf-1206/evidence/ecs-a/p3/bench-head-r1.json`
+- 初步归因（仅观察）：这三个 case 走聚合/并发路径，未复用记录 `command` 的那一步。
+
+**P3 阶段结论**：harness 可运行、4 次全部 exit 0、**错误率为 0**（`perf-multikey-100` 各阶段 `errors: 0`；`perf-direct`/`perf-proxy` returncode 0；基准日志无 error/reject/timeout 行），0 错误判据成立。但负载退化（P-02）使吞吐与尾延迟数字**全部无效**；pprof 已成功落盘（`perf-pprof` 通过），可用于后续 Profile 分析。
+
+#### P3 重跑（`tools/codis-bench`，Go 自研压测器） — **有效，产出可信结论**
+
+**工具**：`tools/codis-bench`（commit `b1cb9fea`，独立 `go.mod`，`CGO_ENABLED=0` 静态二进制，sha256 `d40871204b2d3f97c128b8d4e79bf4ad234ca6e8485e5f7f7fef1d20fbacf8bb`）。本地 `go vet` / `gofmt` / `go test -race` 全绿（9 包），交叉编译 `linux-amd64` 后上传到 ecs-a。
+
+**P-02 回归验证通过**：`direct-master` 冒烟后 `dbsize=100000`（与 `--keyspace` 精确一致）、键名 `cb:000004524` 等真实键、`__rand_int__` 残留 **0**、`key_slot_coverage.covered_slots=1024/1024`、`dbsize_matched=true`，证据含 `command`（P-05 已修）。
+
+**压测端自校准**：`ceiling=12,396,465 rps`（70% 阈值 8,677,525，`genCPU=49.1%`）——远高于被测目标，压测端不是瓶颈。
+
+**执行参数**：`--ab-order ABAB`、`--only direct-master,direct-shards,proxy-single,proxy-multi,multikey`、`--persistence disable`、`--cpu-affinity 24-29`、`--workers 8 --conns 8 --pipeline 16`、`--keyspace 1000000 --value-size 32`、`--ops get,set --warmup 5 --duration 10 --samples 5`、`--calibrated-rps 12396465`。
+**结果**：`status=passed`、`exit=0`、**21 个 case 全部 passed、0 blocked/failed**。证据 `.runtime/codis-perf-1206/evidence/ecs-a/p4/ab-32B-p16-nopersist.json`（3.7 MB）。
+
+##### 对照结果（base `21f0b174` vs head `4d9c56eb`）
+
+| 指标 | base 中位数 | head 中位数 | 比值 | n(base/head) | CV(base/head) | 判定 |
+| --- | --- | --- | --- | --- | --- | --- |
+| **multikey:mget.rps** | 22,272 | **58,861** | **2.643x** | 10/10 | 0.88%/0.25% | **significant_improvement** |
+| **multikey:mget.p99_ms** | 59.60 | **28.90** | **0.485x** | 10/10 | 0.50%/0.34% | **significant_improvement** |
+| **multikey:mset.rps** | 18,847 | **26,471** | **1.405x** | 13/10 | 3.85%/4.73% | **significant_improvement** |
+| **proxy-single:set.rps** | 1,372,263 | **1,886,273** | **1.375x** | 10/10 | 0.44%/2.33% | **significant_improvement** |
+| proxy-single:get.rps | 1,958,485 | 2,469,634 | 1.261x | 16/10 | 6.29%/0.19% | inconclusive（base noisy） |
+| proxy-single:get.p99_ms | 0.829 | 0.832 | 1.004x | 16/10 | 0.70%/0.61% | inconclusive |
+| proxy-single:set.p99_ms | 1.22 | 1.24 | 1.016x | 10/10 | 1.02%/3.63% | inconclusive |
+| **proxy-multi:get.rps** | 2,842,284 | 2,610,053 | **0.918x** | 10/10 | 0.20%/0.27% | **significant_regression** |
+| **proxy-multi:get.p99_ms** | 0.679 | 0.773 | **1.138x** | 10/10 | 0.84%/0.34% | **significant_regression** |
+| **proxy-multi:set.p99_ms** | 1.17 | 1.335 | **1.141x** | 10/10 | 2.84%/2.65% | **significant_regression** |
+| proxy-multi:set.rps | 1,826,568 | 1,734,930 | 0.950x | 10/10 | 1.62%/2.18% | inconclusive |
+| direct-master:get.rps | 1,820,354 | 1,834,148 | 1.008x | 13/10 | 13.6%/14.5% | inconclusive（noisy） |
+| direct-master:set.rps | 950,080 | 950,377 | 1.000x | 10/12 | 0.43%/3.76% | inconclusive |
+| **direct-shards:get.rps** | 8,127,596 | 7,640,617 | **0.940x** | **2/2** | 4.22%/4.36% | **significant_regression** |
+| **direct-shards:set.rps** | 3,813,966 | 3,811,770 | **0.999x** | **2/2** | 0.04%/0.01% | **significant_regression** |
+| direct-shards:get.p99_ms | 1.055 | 1.22 | 1.156x | 2/2 | 20.9%/0% | inconclusive（noisy） |
+
+**可信结论**：**P4 多键聚合（MGET/MSET 100 键）收益明确且显著**——MGET 吞吐 **2.643x**、p99 **降至 0.485x**；MSET 吞吐 **1.405x**。两侧样本数充足（10/10、13/10）、CV 均低于 5% 门限。`proxy-single:set` 的 **1.375x** 同样满足样本与离散度要求。
+
+**问题记录**
+
+### P-06 【P0】`--persistence keep`（默认）无法为写密集 phase 产出有效样本
+
+- 阶段：P3 / V0-Pre（影响所有含 SET 的测量）
+- 严重度：`blocker`（已有可用解法，见下）
+- 现象：首次 A/B（默认 `--persistence keep`）中 `direct-master` 的 **GET phase 有效（base 2,103,267 rps）但 SET phase 全部样本作废**；工具正确报 `BLOCKED: one or more phases had all samples invalidated`。
+- 根因证据：两侧 master 的 `aof_rewrites` 计数分别为 **24**（head）与 **52**（baseline）；`auto-aof-rewrite-percentage=100`、`auto-aof-rewrite-min-size=64MB`。以 ~70 万 SET/s 写入时 AOF 在测量窗口内必然增长数 GB，重写持续触发，被工具的干扰检测判为作废。
+- 解法：**必须使用 `--persistence disable`**（工具在窗口内 `CONFIG SET` 关闭并在 `defer` 还原）。改用后 21 个 case 全部 passed，且每窗口结束日志确认 `persistence config restored`。
+- 复现命令：同 P3 参数，去掉 `--persistence disable`
+- 证据：`.runtime/codis-perf-1206/evidence/ecs-a/p4/attempt1-persistence-keep.json`、`.runtime/codis-perf-1206/evidence/ecs-a/p4/attempt1-persistence-keep.log`
+- 初步归因（仅观察）：这是设计文档「AOF/RDB 后台任务不得落在测量窗口」的直接后果；`keep` 模式只做检测不做规避，写密集负载下必然全作废。
+
+### P-07 【P1】显著性判定缺少最小样本数与实际效应量下限
+
+- 阶段：P3 / V0-Pre
+- 严重度：`major`
+- 现象：
+  1. `direct-shards` 两侧**各只有 n=2 个样本**，仍被给出 `significant_regression`；
+  2. `direct-shards:set.rps` 比值 **0.999x（差 0.06%）** 被判 `significant_regression`（两侧 CV 仅 0.04%/0.01%）；
+  3. `direct-shards:get.rps` 0.940x 被判 `significant_regression`——而该路径**完全不经过 codis-proxy**，两侧引擎源码相同（`extern/` 未被触碰），不可能是真实回归。
+- 影响：`significant_*` 判定会被过度精确的区间误导；`direct-shards` 的两条「显著回归」不可信。
+- 复现命令：`python3 .runtime/codis-perf-1206/p4-quality.py .runtime/codis-perf-1206/evidence/ecs-a/p4/ab-32B-p16-nopersist.json`
+- 证据：`.runtime/codis-perf-1206/evidence/ecs-a/p4/ab-32B-p16-nopersist.json` 的 `cases[0].data.comparisons`
+- 初步归因（仅观察）：① 判定未强制最小样本数（n=2 即可判显著）；② 判定基于区间不重叠，未设实际效应量下限（如 ±3%）；③ A/B 模式下 `direct-shards` 每轮只产出 1 个聚合样本，2 轮 → n=2，`--samples 5` 在该 case 上未体现为样本数。**未验证。**
+
+### P-08 【P1】`proxy-single` 与 `proxy-multi` 结论相互矛盾
+
+- 阶段：P3 / V0-Pre
+- 严重度：`major`
+- 现象：`proxy-single:set.rps` **1.375x 显著改善**（n=10/10，CV 0.44%/2.33%），但 `proxy-multi:get.rps` **0.918x 显著回归**、`get.p99` **1.138x 回归**、`set.p99` **1.141x 回归**（均 n=10/10，CV < 3%）。同一份 head 二进制在单 Proxy 与双 Proxy 并发下结论相反。
+- 观察：`proxy-multi` 聚合吞吐（head 2.61M）远低于 `direct-shards`（head 7.64M），说明该 case 下后端未饱和，瓶颈在 Proxy 侧或连接/调度层。
+- 复现命令：同 P3 参数，`--only proxy-single,proxy-multi`
+- 证据：`.runtime/codis-perf-1206/evidence/ecs-a/p4/ab-32B-p16-nopersist.json`
+- 初步归因（仅观察）：**未验证**。候选方向（均需第 2 轮确认）：① M3 的 SPSC 队列 / Striped-RCU 路由快照在多 Proxy 并发下的交互；② P2 的 `blockAndWait()` 栅栏在并发 FillSlots 下的等待；③ `proxy-multi` 每 Proxy 客户端数叠加（总连接 128）导致的调度差异。
+
+#### P4 Proxy 微基准（V2） — **完成（ecs-b）；5 条判据 4 条 MET、1 条 NOT MET**
+
+**执行**：ecs-b（空闲机），`go test -run XXX -bench=. -benchmem -benchtime=1s -count=3`，head `4d9c56eb` 182 个基准 / baseline `21f0b174` 40 个基准，16 次 `go test` 全部 rc=0，无 FAIL/panic/DATA RACE。环境：Linux `5.15.0-186-generic`、32 vCPU、60 GiB、Go 1.27.4 linux/amd64、**GOMAXPROCS=32（默认，未绑核——`RunParallel` 需 32 P，绑核会过度订阅）**。报告 `.runtime/codis-perf-1206/evidence/ecs-b/p4bench/report.md`（37,557 B）。
+
+##### V2 判据逐条
+
+| 判据 | benchmark | head | before | 比值 | 判定 |
+| --- | --- | --- | --- | --- | --- |
+| ① 单 key 透传 `allocs/op ≤ 1` | `RawPassthroughSingleKey` | **121.9 ns / 0 B / 0 allocs**（5 次复核 120.7–123.9，全 0） | 同文件 `ASTPathSingleKey` 162.2 ns / 159 B / 3 allocs | 1.33x，alloc 3→0 | **MET** |
+| ② `CLUSTER NODES` 格式化拷贝分配消除 | `ClusterNodesResponse32/cached-response` | **9.1 ns / 0 B / 0 allocs** | `legacy-copy-format` 13,549 ns / 20,446 B / **267 allocs** | **1,489x**，267→0 | **MET** |
+| ③ `SLOTSMAPPING` 预编码 ≥10x（vs 245µs） | `SlotMappingFullCached` | **618.5 ns / 0 B / 0 allocs** | 文档 245 µs；实测 `SlotMappingFullLegacy` 650,846 ns / 17,311 allocs | **396x**（vs 文档）/ **1,052x**（vs 实测 legacy） | **MET** |
+| ④a HotKeyCache 并发 ≥10x | `HotKeyCacheHitParallel` | 18.3 ns / 0 B / 0 allocs | `Legacy…Parallel` 147.4 ns / 64 B / 1 alloc（复核 121.6–151.7） | **6.6x–8.3x** | **NOT MET** |
+| ④b QPS 并发 ≥10x | `QPSLimiterAllowParallel/{p5,legacy}` | 33.3 ns(1M) / 54.6 ns(64) | 62.0 / 61.3 ns | **1.86x / 1.12x**（串行 1.20x/1.16x） | **NOT MET** |
+| ④c ACL ≥10x | `ACLIdentityLookup/p5-atomic-load` | 0.26–0.39 ns / 0 B / 0 alloc | 44.7 ns / 88 B / 2 allocs | 125x–173x | MET（**但无 `RunParallel` 变体**，见 P-11） |
+| ⑤ `FillSlots` + HotKeyCache 失效 ≥10x | `FillSlotsInvalidation` | **215,205 ns（1024 slot）/ 95,774 B / 375 allocs** | `LegacyFillSlotsInvalidation` 4,456,677 ns / 0 allocs | **20.7x**（复核 20.7–23.1x） | **MET** |
+
+**head 独有重点基准（绝对数）**：`SessionRequestState` 12.2 ns vs legacy 151.1 ns（12.4x）；`RoutingSnapshotRCU` 11.3 ns vs 22.7 ns（Parallel 0.5 vs 46.9 ns）；`ConnWriterWrite` 5.8 ns vs 95.4 ns；`CoarseNowUnixNano` 1.2 ns vs `TimeNowUnixNano` 43.0 ns；`ConnOffheap*` **14.3x–17.3x**（B/op 18,783→520 等）；`MultiKeyMGet100` 单分片 off→on 277,953→37,061 ns（**7.5x**，allocs 1,604→532）、`MultiKeyMSet100` 278,204→34,110 ns（**8.2x**）。
+
+**双侧共有 40 个基准（名称逐字一致）**：绝大多数为 0.97x–1.13x 的中性结果。例外：`ConnOffheap16K/32K/64K/128K/256K` **14.3x–17.3x**（P7 堆外缓冲）；`RequestAllocConstructor` **0.47x**（57.2→121.0 ns）、`RequestAllocSeparate` 0.77x（68.4→88.7 ns）——head 更慢，见 P-14。
+
+**问题记录**（编号接续 P-08）
+
+### P-09 【major】判据 ④ HotKeyCache 并发仅 6.6x–8.3x，未达 ≥10x
+
+- 阶段：P4 / V2
+- 现象：`HotKeyCacheHitParallel` head 18.3 ns vs legacy 147.4 ns（复核 121.6–151.7 ns）→ **6.6x–8.3x**，全部采样均 < 10x。串行命中仅 1.62x；64 KiB 大值命中 114.7x（非并发）。
+- 复现命令：`cd /root/codis && go test -run XXX -bench=HotKeyCacheHit -benchmem -benchtime=1s -count=5 ./pkg/proxy`
+- 证据：`.runtime/codis-perf-1206/evidence/ecs-b/p4bench/head-pkg_proxy.txt`、`.runtime/codis-perf-1206/evidence/ecs-b/p4bench/head-verify-critical.txt`、`.runtime/codis-perf-1206/evidence/ecs-b/p4bench/head-verify-readonly.txt`
+- 初步归因（仅观察）：legacy 唯一可省成本是每命中 1 次 64 B 值拷贝；新实现剩余 18 ns 为分片锁/原子计数/查找，天花板约 3–8x。legacy 自身 CV 10–11% 使比值带 ±20%。**未验证。**
+
+### P-10 【major】判据 ④ QPS 并发仅 1.12x–1.86x，未达 ≥10x
+
+- 阶段：P4 / V2
+- 现象：`QPSLimiterAllowParallel` p5 vs legacy：1M 档 33.3 vs 62.0 ns（1.86x）、64 档 54.6 vs 61.3 ns（1.12x）；串行 1.20x / 1.16x。两版均 0 allocs。
+- 复现命令：`cd /root/codis && go test -run XXX -bench=QPSLimiterAllow -benchmem -benchtime=1s -count=5 ./pkg/proxy`
+- 证据：同 P-09
+- 初步归因（仅观察）：基准度量的是 GCRA 算术本身，P1 的粗粒度时钟在调用方、不在计时区间内，10x 在此口径下不可达。**未验证。**
+
+### P-11 【minor】ACL 分项无 `RunParallel` 基准
+
+- 阶段：P4 / V2
+- 现象：`ACLIdentityLookup` 只有 `p5-atomic-load` 与 `legacy-copy-under-rlock` 两个单协程子基准；严格按「并发」字面判据 ④c **NOT MEASURABLE**。单协程口径 125x–173x。
+- 复现命令：`cd /root/codis && go test -list Benchmark ./pkg/proxy | grep -i acl`
+- 证据：`.runtime/codis-perf-1206/evidence/ecs-b/p4bench/head-pkg_proxy.txt`
+
+### P-12 【minor】判据 ② 的四种模式无各自基准
+
+- 阶段：P4 / V2
+- 现象：`CLUSTER NODES` 的 `self` / `all` / 失败保留旧结果 / 空结果回退 `self` 四种模式仅由 `cluster_nodes_response_test.go:100/121/141/167` 四个功能测试覆盖，本轮 `-run XXX` 未执行；分配消除仅在 32 节点场景量化（267→0）。
+- 复现命令：`cd /root/codis && go test -run TestClusterNodes -v ./pkg/proxy`
+- 证据：`.runtime/codis-perf-1206/evidence/ecs-b/p4bench/report.md`
+
+### P-13 【major】判据 ②–⑤ 无法用真实 baseline 交叉验证
+
+- 阶段：P4 / V2
+- 现象：baseline `21f0b174` 只有 40 个基准（`pkg/proxy` + `pkg/proxy/redis`），不含 `ClusterNodesResponse32` / `SlotMapping*` / `HotKeyCache*` / `QPSLimiterAllow*` / `ACLIdentityLookup` / `FillSlotsInvalidation`。所有 before 数均来自 head 测试文件内冻结的 legacy 副本（`legacyClusterNodesBytes` / `legacySlotsMappingResp` / `legacyHotKeyCache` / `legacyQPSLimiter` / `legacyGetACLIdentity`）。
+- 影响：②③④⑤ 的倍数是「head vs head 内的 legacy 副本」，不是「head vs 真实 baseline」。
+- 证据：`.runtime/codis-perf-1206/evidence/ecs-b/p4bench/common-compare.csv`、`.runtime/codis-perf-1206/evidence/ecs-b/p4bench/all-bench.csv`
+- 初步归因（仅观察）：M1–M4 的基准测试是随改动新增的，baseline 天然没有。**未验证。**
+
+### P-14 【minor】`Request` 构造 head 慢 2.1x
+
+- 阶段：P4 / V2
+- 现象：`RequestAllocConstructor` 57.2→**121.0 ns**（0.47x）、`RequestAllocSeparate` 68.4→88.7 ns（0.77x）；对象 160→**256 B**。`-count=5` 稳定（CV < 0.5%）。
+- 复现命令：`cd /root/codis && go test -run XXX -bench=RequestAlloc -benchmem -benchtime=1s -count=5 ./pkg/proxy`
+- 证据：`.runtime/codis-perf-1206/evidence/ecs-b/p4bench/common-compare.csv`
+- 初步归因（仅观察）：新增 `RawReq`/`RawResp`(atomic.Pointer)/`SlotStripe`/`aggFences`/`seed` 使结构体跨 size class；两基准均不 `releaseRequest`，测的是池冷路径。**未验证。**
+
+### P-15 【minor】16 个 head 基准 CV > 5%
+
+- 阶段：P4 / V2
+- 现象：head CV > 5%：`ACLIdentityLookup/p5` 24.86%、`ConnOffheap128K` 18.36%、`RequestChan2048` 16.77%、`ConnOffheap256K` 16.54%、`Conn64K` 13.93%、`RequestAllocConstructor` 12.41%、`RequestChan128` 12.23%、`RequestChan256` 11.81%、`SkipCommandLog/after` 11.74%、`SlotMappingFullLegacy` 9.24%、`LegacyPipelineDepth32` 8.97%、`RestoreDebugLog/after` 8.69%、`EntrySerializeLegacy/256KiB` 8.55%、`LaneEncode/before` 8.25%、`RoutingSnapshotRCUParallel` 5.96%、`ReactorRawReplyFallback` 5.78%、`SkipCommandLog/before` 5.68%。baseline 7 项（`Conn64K` 21.58% 最高）。
+- 影响：判据 ①②③⑤ 的关键项 CV 均 < 1.5%，结论不受影响。
+- 证据：`.runtime/codis-perf-1206/evidence/ecs-b/p4bench/analysis-summary.txt`
+
+### P-16 【minor】亚纳秒基准低于计时分辨率
+
+- 阶段：P4 / V2
+- 现象：`ACLIdentityLookup/p5` 0.2555–0.3895 ns、`Seed16Precomputed` 0.3 ns、`RoutingSnapshotRCUParallel` 0.5 ns、`SkipCommandLog/after` 0.3 ns（`b.N` 已顶 1e9），疑被提升出循环。
+- 影响：ACL 应读作「≥125x（2→0 allocs 确凿）」而非精确值。
+- 证据：`.runtime/codis-perf-1206/evidence/ecs-b/p4bench/head-pkg_proxy.txt`
+
+### P-17 【minor】判据 ⑤ 达标但每次批失效仍 375 allocs / 95.8 KB
+
+- 阶段：P4 / V2
+- 现象：`FillSlotsInvalidation` 215,205 ns / 95,774 B / **375 allocs**（1024 slot）；legacy 4,456,677 ns / 0 allocs。比值 20.7x 达标，但绝对成本 193–216 µs/1024 slot（≈210 ns/slot）。
+- 复现命令：`cd /root/codis && go test -run XXX -bench=FillSlotsInvalidation -benchmem -benchtime=1s -count=5 ./pkg/proxy`
+- 证据：`.runtime/codis-perf-1206/evidence/ecs-b/p4bench/head-pkg_proxy.txt`
+- 初步归因（仅观察）：alloc 来自基准 StopTimer 区间内的 1024 次 store（非 `invalidateSlot`）；疑为 1024 次 `recordSlot` 的 `batchMu` 加锁主导，单次扫描只在 `invalidateSlotsBitmap` 发生一次。**未验证。**
+
+### P-18 【observation】Reactor 管道基准在 Linux 上仍远慢于 legacy
+
+- 阶段：P4 / V2（属 M4 范围，仅记录）
+- 现象：`ReactorPipelineDepth1` 2,158,780 ns（462 rps）vs legacy 10,908 ns（91.7k rps）；`ReactorPipelineDepth32` 69,939 ns（14.3k rps）vs legacy 4,983 ns（203.5k rps）。
+- 证据：`.runtime/codis-perf-1206/evidence/ecs-b/p4bench/head-pkg_proxy.txt`
+- 初步归因（仅观察）：legacy 基准走 `net.Pipe()`（无 syscall），reactor 走真实 loopback TCP + epoll，**介质不同，不能直读为引擎回归**。
+
+### P-19 【observation】本轮统一 `-run XXX`，未执行 `Test*AllocsPerRun` 类断言测试
+
+- 阶段：P4 / V2
+- 现象：分配结论全部来自 `-benchmem`；判据 ① 的 0 allocs 已 5 次复核。
+- 证据：`.runtime/codis-perf-1206/evidence/ecs-b/p4bench/report.md`
+
+### P-20 【observation】执行过程中曾误用 `GOFLAGS=-mod=mod`，已还原
+
+- 阶段：P4 / V2
+- 现象：主跑脚本设了 `GOFLAGS=-mod=mod`，Go 解析包时把两棵树 `go.mod` 中 6–7 个已成直接依赖的条目去掉了 `// indirect` 注释（**纯注释、依赖版本零变化、`go.sum` 未动**）。发现后已 `git checkout -- go.mod` 还原，并改用默认 `-mod=readonly` 复跑关键子集验证数值一致。
+- 现状：两棵树 `git status --porcelain` 均为**空**。
+- 影响：**后续复现请勿加 `-mod=mod`。**
+
+#### P6 组件基准（V4–V8） — **V4/V5 中途中止，V6–V8 未开始**
+
+**中止原因**：V4（100w/1000w key RDB 分析）与 V5（etcd 拓扑）单次执行耗时远超预期（1000w key 高基数 RDB 分析单个样本即需数分钟），按负责人指示暂停。
+
+**中止时的现场**（已全部清理并核验）：
+- 遗留进程已全部停止：孤儿 `run_rdb.py`（PID 153606）+ 其父 bash（152288）、`p6v45` 路径下的 dashboard/etcd、以及 3 套额外集群（端口段 23000 / 23300 / 23500 / 23700，共 14 个 `codis-server`）均已 kill；复核 **无 23xxx 监听、无 `.runtime/codis-perf-1206/evidence/ecs-a/p6v45/` 进程、无 `run_rdb.py` 进程**。
+- 原有两套集群（head 21000 段 / baseline 22000 段）**保持运行且健康**：4 个 proxy 全部 `PONG`。
+- 两个仓库 `git status --porcelain` 均为**空**（无产品代码/配置改动）。
+- 机器 load 已回落。
+
+**已产出但未纳入结论的中间产物**（保留在 ecs-a `.runtime/codis-perf-1206/evidence/ecs-a/p6v45/`，**未验证、不作为结论**）：
+`gen_dataset.py`（数据集生成）、`run_rdb.py`（RDB 分析 harness）、`v5_api.py` / `v5_admin.py` / `v5_consistency.py`（V5 三个测量脚本）、`pin.py`（绑核）、`harness/`、`head-v4/` `head-v5/` `head-v5nx/`（三套集群配置）、`evidence/`（已落盘的部分证据）、`logs/`。
+这些是子任务自建的 harness，**未经评审**，其正确性与口径均未验证；V4/V5 的判据（TopN 跨 DB 同名 key 顺序、前缀统计 `foo`/`foo:bar` 边界、火焰图 100% 一致；etcd 阶段 vs 端到端分开记录；稀疏槽位/嵌套深层键/坏 JSON/etcd 错误一致性）**本轮均未得出结论**。
+
+**V6–V8**（迁移/ACL/PITR、shake、FE/HA）：**未开始**。其中 V8 的 FE 压测原计划用 `wrk`/`hey`，两台机器均未安装。
+
+#### 资源释放记录（2026-12-06，`cleanup_mode` 由 `keep` 改为释放）
+
+机器删除前已把全部证据拉回本地 `.runtime/codis-perf-1206/evidence/`（该目录被 `.gitignore:25` 忽略）：
+
+| 来源 | 内容 | 大小 |
+| --- | --- | --- |
+| ecs-a | `p4/` — 有效 A/B 证据 `ab-32B-p16-nopersist.json`(3.6M)、`calibrate.json`、`smoke-direct.json`、`attempt1-persistence-keep.json` + 日志 | 3.9M |
+| ecs-a | `p3/` — valkey-benchmark 时代**无效** P3 证据（P-02 实证）+ 两份 `cluster.json` | 272K |
+| ecs-a | `p6v45/` — V4/V5 子任务自建 harness（`run_rdb.py` / `v5_*.py` / `gen_dataset.py` / `compare.py` / `digest*.sh` / `pin.py`）+ **61 份 evidence** + logs | ~114M |
+| ecs-a | `codis/.runtime/realmachine/` — **89 份** suite / build-contract / env / acl / qps / mirror / pitr / rdb / migration / ha 证据；`codis-baseline/.runtime/realmachine/` 基线侧 run_benchmark 证据 | ~1.3M |
+| ecs-a | `p1/`、`p1-gate.{sh,out}`、`build-contract.log`、`p2-head.log`、`p3-*.{sh,py}`、`p4-*.py` | 小 |
+| ecs-b | `p4bench/` — **P4 报告 `report.md`(37K)** + `all-bench.csv` + `common-compare.csv` + `table-common.md` + 原始基准输出，共 **49 个文件** | 384K |
+| ecs-b | `codis-baseline/.runtime/realmachine/` — 基线侧 suite 证据 **54 个文件**；`p2-baseline.log`、`build-*.log` | ~750K |
+
+压缩包 sha256 与远端一致：ecs-a `123262ce785af9902524c86f9783bd52bda288ba048575c89aaa8cf156c213dd`、ecs-b `2429e19ef18edfc56911fb80042efd1d176c0768bc92c7959f392168d77f41f5`。
+
+**未拉回（可再生）**：`p6v45/datasets`(792M，100w/1000w key RDB，可用 `gen_dataset.py` 重生成)、`p6v45/{head,base}-{v4,v5,v5nx}`(3G，集群工作目录)、`codis{,-baseline}/.runtime/realmachine/20261206T11{2807,2824}Z`(1.5G)、`/root/go`、各 `bin/`、`codis-bench` 二进制。
+
+**凭据说明**：`p3/cluster-{head,base}.json` 含 `xauth`（dashboard token），部分 evidence JSON 含测试用 password 字段——均为本地测试集群令牌，敏感度低，且 `.runtime/` 已被 git 忽略。已确认全证据目录**无任何真实私钥块**（`harness-base`/`harness-head` 中的 `PRIVATE KEY` 字符串是 Go 运行时/crypto 嵌入文本）。
+
+**释放结果（逐项云端复核）**
+
+| 资源 | ID | 复核结果 |
+| --- | --- | --- |
+| ECS | `<ecs-a-id>`（ecs-a）、`<ecs-b-id>`（ecs-b） | 删除任务 `<delete-job-a-id>`、`<delete-job-b-id>` 均 `SUCCESS`；`NovaShowServer` 返回 `itemNotFound` 404 |
+| EIP | `<ecs-a-eip-id>`、`<ecs-b-eip-id>` | `ShowPublicip/v3` 返回 `could not be found`；Region EIP 总数 **0** |
+| 独享带宽 | `<ecs-a-bandwidth-id>`、`<ecs-b-bandwidth-id>` | `ShowBandwidth/v2` 返回 `No Eip bandwidth exist` |
+| 云硬盘 | 随实例创建（`--delete_volume=true`） | `EVS ListVolumes` Region 总数 **0** |
+| 安全组 | `<sg-id>`（`<sg-name>`） | 已删除；该组残留规则 **0** |
+| 云端公钥 | `<keypair-name>` | 已删除；Region 密钥对总数 **0** |
+| 本地密钥材料 | `.runtime/codis-perf-1206/{ecs_key,ecs_key.pub,known_hosts}` | 已删除 |
+
+**释放前 EIP 三项复核仍成立**（`charge_mode=traffic` / `size=300` / `share_type=PER`，绑定到对应实例）。
+
+#### 待执行
+
+P2 全量功能回归（V1）→ P3 基线 A/B（V0-Pre）→ P4 微基准（V2）→ P5 吞吐/尾延迟（V3）→ P6 组件基准（V4–V8）→ P7 Profile 门禁 + Reactor 浸泡 + PGO → P8 登记。

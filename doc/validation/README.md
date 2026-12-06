@@ -128,7 +128,11 @@ A0–A8 功能与集成面已在 ENV-03 登记完成（见 [valkey9_codis_server
 
 各能力的真机验证脚本已入库到 `scripts/validation/`。**整体功能回归**（一次迭代后把集群拉起来、把各功能跑一遍）的方法、模块 ↔ 脚本总表与长期验证记录见[真机整体功能回归手册](functional_regression_zh.md)；本轮验证清单与执行顺序见[真机脚本验证清单](realmachine_checklist_zh.md)；脚本总索引（目录说明、快速开始、能力↔文档↔脚本总表、证据约定、实测与文档差异、限制）见 [scripts/validation/README.md](../../scripts/validation/README.md)。
 
-**10x 性能优化（M1–M4）的真机验证方案**见 [performance_10x_zh.md](performance_10x_zh.md)：基线 `21f0b174` 对照待测 `284f016e`，P0–P8 阶段划分、V0-Pre–V8 判据、A/B 交替测量设计、第 1 轮「只记录不修改」纪律、18 项行为变化观察清单、门禁与采集工具现状（`perf/run_benchmark.py --extended` 已补齐 V0-Pre/V3 的测量面，见其 §12）。**该方案尚未执行**，执行后在本索引新增 `ENV-04` 并更新「性能基线」行。浏览器用例路径相对 `scripts/validation/`。
+**10x 性能优化（M1–M4）的真机验证方案与第 1 轮执行记录**见 [performance_10x_zh.md](performance_10x_zh.md)：基线 `21f0b174` 对照待测 `284f016e`，P0–P8 阶段划分、V0-Pre–V8 判据、A/B 交替测量设计、第 1 轮「只记录不修改」纪律、18 项行为变化观察清单、门禁与采集工具现状。
+
+**状态：第 1 轮已部分执行（2026-12-06，ENV-04 候选，2 × 华为云 `ac9.8xlarge.2`，已释放）**——P0/P1/P2 通过，P3 重跑产出可信结论（P4 多键聚合 MGET 2.643x / MSET 1.405x），P4（V2）5 条判据 4 条 MET，P6 的 V4/V5 中途中止、V6–V8 未开始。**全程零产品代码修改**；20 条问题记录（P-01–P-20）见其 §13，其中 6 条需改产品代码、7 条需改压测工具。资源已全部释放，证据拉回本地 `.runtime/`（git 忽略）。
+
+**自研压测工具需求**（`tools/codis-bench` 的前身需求文档，最终以 Go 实现交付）见 [perf_harness_requirements_zh.md](perf_harness_requirements_zh.md)：记录了「每个数字都必须能自证有效」的硬要求、负载真实性/样本有效性/状态确定性/压测端性能四类需求，以及由 `valkey-benchmark` 单热键退化（P-02）引出的验收标准。浏览器用例路径相对 `scripts/validation/`。
 
 状态：**2026-12-04 已在 ENV-03 完成 Linux 真机全量功能脚本回归**（Valkey 9.2.1 + Proxy 命令镜像一期，含新增 `valkey` 10/10 与 `mirror` 6/6，见[手册 6.7 节](functional_regression_zh.md#67-linux-2026-12-04-env-03valkey-921--proxy-命令镜像一期全量回归4-轮收敛)）。
 
