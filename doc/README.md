@@ -75,3 +75,4 @@ Codis 是基于代理的高性能 Redis 集群方案。本目录是项目的全�
 - [../third_party/rdb/README.md](../third_party/rdb/README.md)：RDB 解析器 fork 相对上游 v1.3.2 的改动（RDB v13、stream/IDMP、KEY_META/SLOT_INFO 跳过）
 - [../cmd/fe/assets/README.md](../cmd/fe/assets/README.md)：codis-fe 前端的结构、部署到真实集群、内置 Mock 预览、状态与监控数据
 - [../scripts/validation/README.md](../scripts/validation/README.md)：真机验证脚本总索引（环境搭建 / 采集 / 清理、各能力场景脚本、Playwright 浏览器用例、证据约定）
+- [../tools/codis-bench/README.md](../tools/codis-bench/README.md)：独立 Go 性能压测组件（`codis-bench`）：零依赖跨平台编译、1024-slot 覆盖自证、噪声与持久化干扰检测、11 个测量项与 ABAB 交替对比
