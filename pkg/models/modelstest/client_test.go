@@ -265,3 +265,76 @@ func TestFaultsInjectRejections(t *testing.T) {
 		t.Fatalf("delete after clearing the refusal = %t, %v; want true, nil", ok, err)
 	}
 }
+
+func TestReadPrefixReturnsDirectChildValues(t *testing.T) {
+	c := NewState().NewClient()
+	for p, v := range map[string]string{
+		"/root/group/group-0001":       "v1",
+		"/root/group/group-0001/child": "nested",
+		"/root/group/group-0002":       "v2",
+		"/root/group-other":            "sibling",
+	} {
+		if err := c.Create(p, []byte(v)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	values, err := c.ReadPrefix("/root/group")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(values) != 2 {
+		t.Fatalf("prefix values = %v, want two direct children", values)
+	}
+	if string(values["/root/group/group-0001"]) != "v1" || string(values["/root/group/group-0002"]) != "v2" {
+		t.Fatalf("prefix values = %v, want the direct child values", values)
+	}
+}
+
+func TestReadPrefixSignalsNestedOnlyChild(t *testing.T) {
+	c := NewState().NewClient()
+	if err := c.Create("/root/group/group-0001/legacy", []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	values, err := c.ReadPrefix("/root/group")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, ok := values["/root/group/group-0001"]
+	if !ok || v != nil {
+		t.Fatalf("nested-only child = %v (present %t), want a present nil value", v, ok)
+	}
+}
+
+func TestReadPrefixEmptyDirectoryIsEmptyMap(t *testing.T) {
+	c := NewState().NewClient()
+	values, err := c.ReadPrefix("/root/empty")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if values == nil || len(values) != 0 {
+		t.Fatalf("empty directory = %v, want an empty map", values)
+	}
+}
+
+func TestReadPrefixInjectedErrorAndCallCount(t *testing.T) {
+	c := NewState().NewClient()
+	if err := c.Create("/root/group/group-0001", []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	injected := errors.New("injected etcd failure")
+	c.SetReadPrefixError(injected)
+	if _, err := c.ReadPrefix("/root/group"); !errors.Is(err, injected) {
+		t.Fatalf("injected ReadPrefix error = %v, want %v", err, injected)
+	}
+	if n := c.ReadPrefixCallCount(); n != 1 {
+		t.Fatalf("ReadPrefix call count = %d, want 1", n)
+	}
+	c.SetReadPrefixError(nil)
+	c.ResetReadPrefixCallCount()
+	if _, err := c.ReadPrefix("/root/group"); err != nil {
+		t.Fatalf("ReadPrefix after clearing the injected error: %v", err)
+	}
+	if n := c.ReadPrefixCallCount(); n != 1 {
+		t.Fatalf("ReadPrefix call count after reset = %d, want 1", n)
+	}
+}

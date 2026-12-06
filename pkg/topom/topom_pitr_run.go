@@ -402,7 +402,9 @@ func (m *PitrManager) stepSnapshot(ctx stdcontext.Context, job *PitrJob, deps Pi
 		return errors.Trace(err)
 	}
 	// Copy only the last segment file (valkey-check-aof only ftruncates it).
-	if err := copyFile(filepath.Join(job.AofDir, job.LastSegmentFile), filepath.Join(snapshotDir, job.LastSegmentFile)); err != nil {
+	// A reflink/COW clone keeps the outage window O(1) on supporting
+	// filesystems; unsupported ones transparently fall back to a full copy.
+	if err := cloneOrCopyFile(filepath.Join(job.AofDir, job.LastSegmentFile), filepath.Join(snapshotDir, job.LastSegmentFile)); err != nil {
 		_ = os.RemoveAll(snapshotDir)
 		return errors.Trace(err)
 	}

@@ -5,7 +5,9 @@ package topom
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
+	"os"
 
 	"github.com/CodisLabs/codis/pkg/utils/errors"
 	"github.com/CodisLabs/codis/pkg/utils/rpc"
@@ -43,23 +45,111 @@ func (s *apiServer) RDBAnalysisUpload(w http.ResponseWriter, req *http.Request) 
 		return
 	}
 	req.Body = http.MaxBytesReader(w, req.Body, manager.MaxUploadSize()+1)
-	if err := req.ParseMultipartForm(rdbAnalysisMultipartMemoryMax); err != nil {
-		s.writeError(w, errors.Trace(err))
-		return
-	}
-	file, header, err := req.FormFile("file")
+	reader, err := req.MultipartReader()
 	if err != nil {
 		s.writeError(w, errors.Trace(err))
 		return
 	}
-	defer file.Close()
 
-	options, err := parseRDBAnalysisOptionsFromRequest(req)
+	// FormValue used to merge URL query values with the multipart body, with
+	// the body taking precedence on the first occurrence. Reproduce that here
+	// so field-based legacy clients keep working.
+	values := make(map[string]string)
+	for name, list := range req.URL.Query() {
+		if len(list) > 0 {
+			values[name] = list[0]
+		}
+	}
+	bodyFields := make(map[string]bool)
+
+	var (
+		gotFile   bool
+		spillPath string
+		spillName string
+		spillSize int64
+	)
+	discardSpill := func() {
+		if spillPath != "" {
+			_ = os.Remove(spillPath)
+			spillPath = ""
+		}
+	}
+	defer discardSpill()
+
+	for {
+		part, err := reader.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			s.writeError(w, errors.Trace(err))
+			return
+		}
+		field := part.FormName()
+		if field != "file" || part.FileName() == "" {
+			text, err := io.ReadAll(part)
+			part.Close()
+			if err != nil {
+				s.writeError(w, errors.Trace(err))
+				return
+			}
+			if !bodyFields[field] {
+				bodyFields[field] = true
+				values[field] = string(text)
+			}
+			continue
+		}
+		if gotFile {
+			part.Close()
+			continue
+		}
+		gotFile = true
+		name := rdbAnalysisUploadName(part.FileName())
+		if !hasRDBAnalysisOptionValues(values) {
+			// Legacy order (file before options): the options are still
+			// unknown, so park the payload in exactly one controlled file
+			// under uploads/ and parse it once options arrive.
+			path, spilledName, size, spillErr := manager.spillUpload(name, part)
+			part.Close()
+			if spillErr != nil {
+				s.writeError(w, spillErr)
+				return
+			}
+			spillPath, spillName, spillSize = path, spilledName, size
+			continue
+		}
+
+		// Options arrived before the file: stream the multipart part straight
+		// into the decoder with zero disk writes.
+		options, optErr := parseRDBAnalysisOptionsFromValues(values)
+		if optErr != nil {
+			part.Close()
+			s.writeError(w, optErr)
+			return
+		}
+		job, err := manager.startUploadStream(name, part, options)
+		part.Close()
+		if err != nil {
+			s.writeError(w, err)
+			return
+		}
+		s.writeJSON(w, &RDBAnalysisStartResponse{ID: job.ID})
+		return
+	}
+
+	if !gotFile {
+		s.writeError(w, errors.Trace(http.ErrMissingFile))
+		return
+	}
+
+	options, err := parseRDBAnalysisOptionsFromValues(values)
 	if err != nil {
 		s.writeError(w, err)
 		return
 	}
-	job, err := manager.StartUpload(header.Filename, file, options)
+	path, name, size := spillPath, spillName, spillSize
+	spillPath = "" // ownership moves to the job
+	job, err := manager.startJob("upload:"+name, path, size, true, options)
 	if err != nil {
 		s.writeError(w, err)
 		return
@@ -174,19 +264,35 @@ func (s *apiServer) RDBAnalysisRemove(w http.ResponseWriter, req *http.Request) 
 	s.writeJSON(w, "OK")
 }
 
-func parseRDBAnalysisOptionsFromRequest(req *http.Request) (RDBAnalysisOptions, error) {
+// rdbAnalysisOptionFields are the multipart fields that carry analysis
+// options. When at least one has arrived before the file part, the upload can
+// stream straight into the decoder.
+var rdbAnalysisOptionFields = []string{
+	"options", "top_n", "max_depth", "regex", "include_expired", "prefix_separators",
+}
+
+func hasRDBAnalysisOptionValues(values map[string]string) bool {
+	for _, name := range rdbAnalysisOptionFields {
+		if _, ok := values[name]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func parseRDBAnalysisOptionsFromValues(values map[string]string) (RDBAnalysisOptions, error) {
 	var options RDBAnalysisOptions
-	if text := req.FormValue("options"); text != "" {
+	if text := values["options"]; text != "" {
 		if err := json.Unmarshal([]byte(text), &options); err != nil {
 			return options, errors.Trace(err)
 		}
 		return options, nil
 	}
-	options.TopN = parseRDBAnalysisInt(req.FormValue("top_n"))
-	options.MaxDepth = parseRDBAnalysisInt(req.FormValue("max_depth"))
-	options.Regex = req.FormValue("regex")
-	options.IncludeExpired = parseRDBAnalysisBool(req.FormValue("include_expired"))
-	options.PrefixSeparators = splitRDBAnalysisSeparators(req.FormValue("prefix_separators"))
+	options.TopN = parseRDBAnalysisInt(values["top_n"])
+	options.MaxDepth = parseRDBAnalysisInt(values["max_depth"])
+	options.Regex = values["regex"]
+	options.IncludeExpired = parseRDBAnalysisBool(values["include_expired"])
+	options.PrefixSeparators = splitRDBAnalysisSeparators(values["prefix_separators"])
 	return options, nil
 }
 

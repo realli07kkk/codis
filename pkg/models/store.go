@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"sort"
 
 	"github.com/google/uuid"
 
@@ -32,6 +33,10 @@ func LockPath(product string) string {
 
 func SlotPath(product string, sid int) string {
 	return filepath.Join(CodisDir, product, "slots", fmt.Sprintf("slot-%04d", sid))
+}
+
+func SlotDir(product string) string {
+	return filepath.Join(CodisDir, product, "slots")
 }
 
 func GroupDir(product string) string {
@@ -97,6 +102,10 @@ func (s *Store) LockPath() string {
 
 func (s *Store) SlotPath(sid int) string {
 	return SlotPath(s.product, sid)
+}
+
+func (s *Store) SlotDir() string {
+	return SlotDir(s.product)
 }
 
 func (s *Store) GroupDir() string {
@@ -453,6 +462,29 @@ func (s *Store) UpdateProxyQPSLimit(config *ProxyQPSLimit) error {
 }
 
 func (s *Store) SlotMappings() ([]*SlotMapping, error) {
+	if r, supported := s.client.(PrefixReader); supported {
+		values, err := r.ReadPrefix(s.SlotDir())
+		if err != nil {
+			return nil, err
+		}
+		slots := make([]*SlotMapping, MaxSlotNum)
+		for i := range slots {
+			slots[i] = &SlotMapping{Id: i}
+			b, exists := values[s.SlotPath(i)]
+			// A missing key, or the nil marker for a slot directory that only
+			// has nested keys, keeps the zero mapping returned by
+			// LoadSlotMapping(i, false).
+			if !exists || b == nil {
+				continue
+			}
+			m := &SlotMapping{}
+			if err := jsonDecode(m, b); err != nil {
+				return nil, err
+			}
+			slots[i] = m
+		}
+		return slots, nil
+	}
 	slots := make([]*SlotMapping, MaxSlotNum)
 	for i := range slots {
 		m, err := s.LoadSlotMapping(i, false)
@@ -484,7 +516,255 @@ func (s *Store) UpdateSlotMapping(m *SlotMapping) error {
 	return s.client.Update(s.SlotPath(m.Id), m.Encode())
 }
 
+// UpdateSlotMappings writes every given slot mapping, using one batched
+// BatchWriter call when the coordinator supports it and the historical per-key
+// loop otherwise. Batches are not one transaction: a BatchWriter may commit a
+// prefix of them and still report an error, so callers must treat a failure as
+// "some of these slots may have been written" and re-read before trusting their
+// cache. Nil entries are skipped, and when the same slot id appears twice the
+// last entry wins, matching the per-key loop.
+func (s *Store) UpdateSlotMappings(slots []*SlotMapping) error {
+	if len(slots) == 0 {
+		return nil
+	}
+	if w, ok := s.client.(BatchWriter); ok {
+		kvs := make(map[string][]byte, len(slots))
+		for _, m := range slots {
+			if m == nil {
+				continue
+			}
+			kvs[s.SlotPath(m.Id)] = m.Encode()
+		}
+		return w.UpdateBatch(kvs)
+	}
+	for _, m := range slots {
+		if m == nil {
+			continue
+		}
+		if err := s.client.Update(s.SlotPath(m.Id), m.Encode()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// dirtySlotIds returns the indexes of the nil entries of slots.
+func dirtySlotIds(slots []*SlotMapping) []int {
+	var ids []int
+	for i, m := range slots {
+		if m == nil {
+			ids = append(ids, i)
+		}
+	}
+	return ids
+}
+
+// LoadSlotMappingsInto resolves only the nil (dirty) entries of slots in place.
+// slots must be indexed by slot id (len(slots) == MaxSlotNum), as the topology
+// cache keeps it. A cache that lost a few slots therefore costs one prefix scan
+// instead of one read per dirty slot, and non-nil entries are never decoded
+// again, exactly like the historical LoadSlotMapping loop: a corrupt record only
+// fails the refill that actually needs it. A missing key, or a key that only has
+// nested keys under it, becomes the same zero mapping LoadSlotMapping(sid,
+// false) reports.
+func (s *Store) LoadSlotMappingsInto(slots []*SlotMapping) error {
+	dirty := dirtySlotIds(slots)
+	if len(dirty) == 0 {
+		return nil
+	}
+	if r, ok := s.client.(PrefixReader); ok {
+		values, err := r.ReadPrefix(s.SlotDir())
+		if err != nil {
+			return err
+		}
+		for _, sid := range dirty {
+			b := values[s.SlotPath(sid)]
+			if b == nil {
+				slots[sid] = &SlotMapping{Id: sid}
+				continue
+			}
+			m := &SlotMapping{}
+			if err := jsonDecode(m, b); err != nil {
+				return err
+			}
+			slots[sid] = m
+		}
+		return nil
+	}
+	for _, sid := range dirty {
+		m, err := s.LoadSlotMapping(sid, false)
+		if err != nil {
+			return err
+		}
+		if m != nil {
+			slots[sid] = m
+		} else {
+			slots[sid] = &SlotMapping{Id: sid}
+		}
+	}
+	return nil
+}
+
+// dirtyGroupIds returns the sorted keys of the nil group entries.
+func dirtyGroupIds(group map[int]*Group) []int {
+	ids := make([]int, 0, len(group))
+	for gid, g := range group {
+		if g == nil {
+			ids = append(ids, gid)
+		}
+	}
+	sort.Ints(ids)
+	return ids
+}
+
+// LoadGroupsInto resolves only the nil (dirty) entries of group in place with
+// one prefix scan when the client supports it. A record that is gone deletes
+// its key, reproducing the historical LoadGroup(gid, false) + delete behaviour;
+// a decoded record is stored under the gid that was looked up, exactly like the
+// old refill loop.
+func (s *Store) LoadGroupsInto(group map[int]*Group) error {
+	dirty := dirtyGroupIds(group)
+	if len(dirty) == 0 {
+		return nil
+	}
+	if r, ok := s.client.(PrefixReader); ok {
+		values, err := r.ReadPrefix(s.GroupDir())
+		if err != nil {
+			return err
+		}
+		for _, gid := range dirty {
+			b := values[s.GroupPath(gid)]
+			if b == nil {
+				delete(group, gid)
+				continue
+			}
+			g := &Group{}
+			if err := jsonDecode(g, b); err != nil {
+				return err
+			}
+			group[gid] = g
+		}
+		return nil
+	}
+	for _, gid := range dirty {
+		g, err := s.LoadGroup(gid, false)
+		if err != nil {
+			return err
+		}
+		if g != nil {
+			group[gid] = g
+		} else {
+			delete(group, gid)
+		}
+	}
+	return nil
+}
+
+// dirtyProxyTokens returns the sorted keys of the nil proxy entries.
+func dirtyProxyTokens(proxy map[string]*Proxy) []string {
+	tokens := make([]string, 0, len(proxy))
+	for token, p := range proxy {
+		if p == nil {
+			tokens = append(tokens, token)
+		}
+	}
+	sort.Strings(tokens)
+	return tokens
+}
+
+// LoadProxiesInto resolves only the nil (dirty) entries of proxy in place with
+// one prefix scan when the client supports it, mirroring LoadGroupsInto.
+func (s *Store) LoadProxiesInto(proxy map[string]*Proxy) error {
+	dirty := dirtyProxyTokens(proxy)
+	if len(dirty) == 0 {
+		return nil
+	}
+	if r, ok := s.client.(PrefixReader); ok {
+		values, err := r.ReadPrefix(s.ProxyDir())
+		if err != nil {
+			return err
+		}
+		for _, token := range dirty {
+			b := values[s.ProxyPath(token)]
+			if b == nil {
+				delete(proxy, token)
+				continue
+			}
+			p := &Proxy{}
+			if err := jsonDecode(p, b); err != nil {
+				return err
+			}
+			proxy[token] = p
+		}
+		return nil
+	}
+	for _, token := range dirty {
+		p, err := s.LoadProxy(token, false)
+		if err != nil {
+			return err
+		}
+		if p != nil {
+			proxy[token] = p
+		} else {
+			delete(proxy, token)
+		}
+	}
+	return nil
+}
+
+// readPrefixValues reads the direct child values under dir through the
+// optional PrefixReader. ok is false when the client has no PrefixReader, or
+// when a direct child key is missing while deeper nested keys exist (a nil
+// value in the map): the caller must then use the List + Read(..., true) path
+// so that the original ErrNotExist is reproduced exactly. A nil marker also
+// covers an existing child with an empty stored value, for which the same
+// fallback still reproduces the old read behavior. A non-nil err is a
+// coordinator failure and must be returned unchanged.
+func (s *Store) readPrefixValues(dir string) (values map[string][]byte, ok bool, err error) {
+	r, supported := s.client.(PrefixReader)
+	if !supported {
+		return nil, false, nil
+	}
+	values, err = r.ReadPrefix(dir)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, b := range values {
+		if b == nil {
+			return nil, false, nil
+		}
+	}
+	return values, true, nil
+}
+
+// sortedPrefixKeys returns the direct child paths in the same sorted order
+// List reports them, so decode errors and duplicate-id overwrites behave
+// exactly like the List + Read path.
+func sortedPrefixKeys(values map[string][]byte) []string {
+	keys := make([]string, 0, len(values))
+	for k := range values {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 func (s *Store) ListGroup() (map[int]*Group, error) {
+	values, ok, err := s.readPrefixValues(s.GroupDir())
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		group := make(map[int]*Group, len(values))
+		for _, path := range sortedPrefixKeys(values) {
+			g := &Group{}
+			if err := jsonDecode(g, values[path]); err != nil {
+				return nil, err
+			}
+			group[g.Id] = g
+		}
+		return group, nil
+	}
 	paths, err := s.client.List(s.GroupDir(), false)
 	if err != nil {
 		return nil, err
@@ -525,6 +805,21 @@ func (s *Store) DeleteGroup(gid int) error {
 }
 
 func (s *Store) ListProxy() (map[string]*Proxy, error) {
+	values, ok, err := s.readPrefixValues(s.ProxyDir())
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		proxy := make(map[string]*Proxy, len(values))
+		for _, path := range sortedPrefixKeys(values) {
+			p := &Proxy{}
+			if err := jsonDecode(p, values[path]); err != nil {
+				return nil, err
+			}
+			proxy[p.Token] = p
+		}
+		return proxy, nil
+	}
 	paths, err := s.client.List(s.ProxyDir(), false)
 	if err != nil {
 		return nil, err
@@ -580,8 +875,10 @@ func (s *Store) UpdateSentinel(p *Sentinel) error {
 	return s.client.Update(s.SentinelPath(), p.Encode())
 }
 
+var productNameRegexp = regexp.MustCompile(`^\w[\w\.\-]*$`)
+
 func ValidateProduct(name string) error {
-	if regexp.MustCompile(`^\w[\w\.\-]*$`).MatchString(name) {
+	if productNameRegexp.MatchString(name) {
 		return nil
 	}
 	return errors.Errorf("bad product name = %s", name)

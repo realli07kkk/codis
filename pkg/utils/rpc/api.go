@@ -14,10 +14,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
-	"github.com/CodisLabs/codis/pkg/utils"
 	"github.com/CodisLabs/codis/pkg/utils/errors"
 	"github.com/CodisLabs/codis/pkg/utils/log"
 	"github.com/CodisLabs/codis/pkg/utils/sync2/atomic2"
@@ -30,103 +28,49 @@ const (
 	MethodPost = "POST"
 )
 
-var (
-	client *http.Client
-
-	defaultIdleCleaner *idleConnCleaner
+// maxIdleConns and maxIdleConnsPerHost keep the shared client reusing
+// connections across bursts instead of dialing a new TCP connection whenever
+// more than the transport default of two requests per host are in flight.
+const (
+	maxIdleConns          = 512
+	maxIdleConnsPerHost   = 64
+	idleConnTimeout       = 90 * time.Second
+	transportReadBufSize  = 64 << 10
+	transportWriteBufSize = 64 << 10
 )
+
+var client *http.Client
 
 func init() {
 	var dials atomic2.Int64
-	tr := &http.Transport{}
-	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		c, err := (&net.Dialer{Timeout: time.Second}).DialContext(ctx, network, addr)
-		if err == nil {
-			log.Debugf("rpc: dial new connection to [%d] %s - %s",
-				dials.Incr()-1, network, addr)
-		}
-		return c, err
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := (&net.Dialer{Timeout: time.Second}).DialContext(ctx, network, addr)
+			if err == nil {
+				log.Debugf("rpc: dial new connection to [%d] %s - %s",
+					dials.Incr()-1, network, addr)
+			}
+			return c, err
+		},
+		MaxIdleConns:        maxIdleConns,
+		MaxIdleConnsPerHost: maxIdleConnsPerHost,
+		IdleConnTimeout:     idleConnTimeout,
+		ReadBufferSize:      transportReadBufSize,
+		WriteBufferSize:     transportWriteBufSize,
 	}
 	client = &http.Client{
 		Transport: tr,
 		Timeout:   time.Minute,
 	}
-	defaultIdleCleaner = newIdleConnCleaner(tr.CloseIdleConnections, time.Minute)
 }
 
-// idleConnCleaner periodically drops idle connections of a transport. It has an
-// explicit Start/Close lifecycle so a caller (a test, or a process shutdown
-// path) can stop it and wait for the loop instead of leaking a goroutine that
-// sleeps forever.
-type idleConnCleaner struct {
-	closeIdle func()
-	interval  time.Duration
-
-	mu   sync.Mutex
-	stop chan struct{}
-	wg   sync.WaitGroup
-}
-
-func newIdleConnCleaner(closeIdle func(), interval time.Duration) *idleConnCleaner {
-	return &idleConnCleaner{closeIdle: closeIdle, interval: interval}
-}
-
-// Start runs the cleanup loop. It is a no-op while the loop is running.
-func (c *idleConnCleaner) Start() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.stop != nil {
-		return
-	}
-	stop := make(chan struct{})
-	c.stop = stop
-
-	c.wg.Add(1)
-	go func() {
-		defer c.wg.Done()
-		defer utils.Recover("rpc idle connection cleaner")
-		ticker := time.NewTicker(c.interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stop:
-				return
-			case <-ticker.C:
-				c.closeIdle()
-			}
-		}
-	}()
-}
-
-// Close stops the cleanup loop, waits for it and drops the idle connections
-// once more. It is safe to call without Start and safe to call twice. The
-// mutex is held across stop and wait so a concurrent Start cannot attach a new
-// loop to the WaitGroup Close is waiting on.
-func (c *idleConnCleaner) Close() error {
-	c.mu.Lock()
-	if c.stop != nil {
-		close(c.stop)
-		c.stop = nil
-		c.wg.Wait()
-	}
-	c.mu.Unlock()
-
-	c.closeIdle()
-	return nil
-}
-
-func (c *idleConnCleaner) running() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.stop != nil
-}
-
-// CloseDefaultClient stops the shared client's idle connection cleanup loop and
-// drops idle connections. Requests already in flight are unaffected, and a
-// later request starts the loop again. Shutdown paths and tests should call it
-// so no background goroutine outlives the process work.
+// CloseDefaultClient drops the shared client's idle connections. Requests
+// already in flight are unaffected, and later requests dial fresh connections.
+// Shutdown paths and tests should call it so idle TCP connections do not
+// outlive the process work.
 func CloseDefaultClient() error {
-	return defaultIdleCleaner.Close()
+	client.CloseIdleConnections()
+	return nil
 }
 
 // ApiPostJsonWithContext posts args to url and aborts the request when ctx is
@@ -188,12 +132,14 @@ func responseBodyAsError(rsp *http.Response) (error, error) {
 	return e.TracedError(), nil
 }
 
+// apiMarshalJson encodes the admin API wire payload as compact JSON.
+// Indentation is only a terminal-reading concern and belongs in the
+// cmd/admin output layer, not on the wire.
 func apiMarshalJson(v any) ([]byte, error) {
-	return json.MarshalIndent(v, "", "    ")
+	return json.Marshal(v)
 }
 
 func apiRequestJson(method string, url string, args, reply any) error {
-	defaultIdleCleaner.Start()
 	return apiRequestJsonContext(context.Background(), client, method, url, args, reply)
 }
 
@@ -211,10 +157,6 @@ func redactRPCURL(raw string) string {
 	}
 	u.Path = strings.Join(parts, "/")
 	return u.String()
-}
-
-func apiRequestJsonWithClient(c *http.Client, method string, url string, args, reply any) error {
-	return apiRequestJsonContext(context.Background(), c, method, url, args, reply)
 }
 
 func apiRequestJsonContext(ctx context.Context, c *http.Client, method string, url string, args, reply any) error {
@@ -286,11 +228,9 @@ func ApiPutJsonWithTimeout(url string, args, reply any, timeout time.Duration) e
 	if timeout <= 0 {
 		return ApiPutJson(url, args, reply)
 	}
-	c := &http.Client{
-		Transport: client.Transport,
-		Timeout:   timeout,
-	}
-	return apiRequestJsonWithClient(c, MethodPut, url, args, reply)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return apiRequestJsonContext(ctx, client, MethodPut, url, args, reply)
 }
 
 func ApiPostJson(url string, args any) error {

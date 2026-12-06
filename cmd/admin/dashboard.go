@@ -65,19 +65,43 @@ func (t *cmdDashboard) newTopomClient() *topom.ApiClient {
 	}
 	log.Debugf("call rpc model OK")
 
+	// The xauth comes from the model, so the separate XPing handshake would
+	// only re-validate what the first real request already checks. Skipping it
+	// removes one serial round trip from every codis-admin command.
 	c.SetXAuth(p.ProductName)
-
-	log.Debugf("call rpc xping to dashboard %s", t.addr)
-	if err := c.XPing(); err != nil {
-		log.PanicErrorf(err, "call rpc xping to dashboard %s failed", t.addr)
-	}
-	log.Debugf("call rpc xping OK")
 
 	return c
 }
 
 func (t *cmdDashboard) handleOverview(cfg *adminConfig) {
+	var cmd = cfg.Command
+	switch cmd {
+	case "", "config", "model", "slots", "stats", "group", "proxy", "list-group", "list-proxy":
+	default:
+		cmd = ""
+	}
+
 	c := t.newTopomClient()
+
+	// --list-group / --list-proxy only print the topology models. The
+	// /api/topom/topology endpoint carries exactly those two arrays, so read
+	// that instead of Stats(), whose payload also renders the 1024 slots and
+	// every stats map.
+	if cmd == "list-group" || cmd == "list-proxy" {
+		log.Debugf("call rpc topology to dashboard %s", t.addr)
+		topology, err := c.Topology()
+		if err != nil {
+			log.PanicErrorf(err, "call rpc topology to dashboard %s failed", t.addr)
+		}
+		log.Debugf("call rpc topology OK")
+
+		b, err := json.MarshalIndent(listTopologyObject(cmd, topology), "", "    ")
+		if err != nil {
+			log.PanicErrorf(err, "json marshal failed")
+		}
+		fmt.Println(string(b))
+		return
+	}
 
 	log.Debugf("call rpc overview to dashboard %s", t.addr)
 	o, err := c.Overview()
@@ -85,13 +109,6 @@ func (t *cmdDashboard) handleOverview(cfg *adminConfig) {
 		log.PanicErrorf(err, "call rpc overview to dashboard %s failed", t.addr)
 	}
 	log.Debugf("call rpc overview OK")
-
-	var cmd = cfg.Command
-	switch cmd {
-	case "", "config", "model", "slots", "stats", "group", "proxy", "list-group", "list-proxy":
-	default:
-		cmd = ""
-	}
 
 	var obj any
 	switch cmd {
@@ -111,17 +128,9 @@ func (t *cmdDashboard) handleOverview(cfg *adminConfig) {
 		if o.Stats != nil {
 			obj = o.Stats.Group
 		}
-	case "list-group":
-		if o.Stats != nil {
-			obj = o.Stats.Group.Models
-		}
 	case "proxy":
 		if o.Stats != nil {
 			obj = o.Stats.Proxy
-		}
-	case "list-proxy":
-		if o.Stats != nil {
-			obj = o.Stats.Proxy.Models
 		}
 	}
 
@@ -130,6 +139,19 @@ func (t *cmdDashboard) handleOverview(cfg *adminConfig) {
 		log.PanicErrorf(err, "json marshal failed")
 	}
 	fmt.Println(string(b))
+}
+
+// listTopologyObject selects the array --list-group / --list-proxy print.
+// topology.Group / topology.Proxy carry exactly Stats().Group.Models /
+// Stats().Proxy.Models, so the rendered JSON is unchanged.
+func listTopologyObject(cmd string, topology *topom.Topology) any {
+	if topology == nil {
+		return nil
+	}
+	if cmd == "list-group" {
+		return topology.Group
+	}
+	return topology.Proxy
 }
 
 func (t *cmdDashboard) handleLogLevel(cfg *adminConfig) {

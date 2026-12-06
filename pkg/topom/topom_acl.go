@@ -5,18 +5,26 @@ package topom
 
 import (
 	"cmp"
+	stdcontext "context"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/CodisLabs/codis/pkg/models"
 	"github.com/CodisLabs/codis/pkg/utils/errors"
 	"github.com/CodisLabs/codis/pkg/utils/log"
 	"github.com/CodisLabs/codis/pkg/utils/redis"
+	"github.com/CodisLabs/codis/pkg/utils/sync2"
 )
 
 const aclRedisSyncTimeout = time.Second * 5
+
+// aclPublishConcurrency bounds how many backend Redis nodes are synced in
+// parallel. Each node turns its whole user list into a single pipeline, so this
+// is a cap on concurrent connections, not on commands.
+const aclPublishConcurrency = 16
 
 type ACLView struct {
 	Revision   int64          `json:"revision"`
@@ -55,15 +63,13 @@ var (
 	aclPasswordHashRe = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 )
 
+// GetACL renders the ACL from the published snapshot, lock-free.
 func (s *Topom) GetACL() (*ACLView, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	ctx, err := s.newContext()
+	snap, err := s.readTopoSnapshot()
 	if err != nil {
 		return nil, err
 	}
-	return newACLView(ctx.acl, s.aclSyncStatus(ctx.acl)), nil
+	return newACLView(snap.acl, snap.aclSyncStatus()), nil
 }
 
 func (s *Topom) UpdateACL(req *ACLUpdateRequest) (*ACLView, error) {
@@ -297,17 +303,72 @@ func (s *Topom) aclSyncStatus(acl *models.ACL) string {
 func (s *Topom) setACLSyncResult(revision int64, failed []string) {
 	s.aclSync.revision = revision
 	s.aclSync.failed = append(s.aclSync.failed[:0], failed...)
+	// Republish so the lock-free GetACL renders the new sync_status.
+	s.publishTopoSnapshot()
 }
 
 func (s *Topom) syncACLToRedis(ctx *context, acl *models.ACL) error {
 	if !shouldSyncACLRuntime(acl) {
 		return nil
 	}
-	addrs := aclTargetServerAddrs(ctx)
-	for _, addr := range addrs {
-		if err := s.syncACLToRedisServer(addr, acl, ctx.acl); err != nil {
-			log.ErrorErrorf(err, "redis %s sync acl failed", addr)
-			return errors.Errorf("redis %s sync acl failed", addr)
+	return s.syncACLToRedisAddrs(aclTargetServerAddrs(ctx), acl, ctx.acl, aclPublishConcurrency)
+}
+
+// aclRedisPool returns the persistent backend pool used for ACL fan-out. It is
+// shared with the stats collector so repeated publishes (and --acl-sync
+// recoveries) reuse established connections instead of dialing + PINGing every
+// node again. Both use the backend auth identity and the same 5s timeout.
+func (s *Topom) aclRedisPool() *redis.Pool {
+	return s.stats.redisp
+}
+
+// syncACLToRedisAddrs pushes acl to every addr with bounded concurrency. Each
+// node receives its whole command set as one pipeline. As soon as one node
+// fails no new node is started (in-flight ones are awaited), so the caller —
+// which persists the etcd revision only after this returns nil — never advances
+// the stored revision while a backend is known to have failed.
+func (s *Topom) syncACLToRedisAddrs(addrs []string, acl, current *models.ACL, limit int) error {
+	if len(addrs) == 0 {
+		return nil
+	}
+	if limit <= 0 {
+		limit = aclPublishConcurrency
+	}
+	pool := s.aclRedisPool()
+	ctx, cancel := stdcontext.WithCancel(stdcontext.Background())
+	defer cancel()
+
+	// Each index is written by exactly one goroutine and only read after
+	// Wait, so no further synchronization is needed.
+	errs := make([]error, len(addrs))
+	sem := make(chan struct{}, limit)
+	var wg sync.WaitGroup
+
+	for i, addr := range addrs {
+		if ctx.Err() != nil {
+			break
+		}
+		sem <- struct{}{}
+		if ctx.Err() != nil {
+			<-sem
+			break
+		}
+		wg.Add(1)
+		go func(i int, addr string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := s.syncACLToRedisServerPooled(pool, addr, acl, current); err != nil {
+				errs[i] = err
+				cancel()
+			}
+		}(i, addr)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			log.ErrorErrorf(err, "redis %s sync acl failed", addrs[i])
+			return errors.Errorf("redis %s sync acl failed: %s", addrs[i], err)
 		}
 	}
 	return nil
@@ -332,49 +393,47 @@ func aclTargetServerAddrs(ctx *context) []string {
 	return addrs
 }
 
-func (s *Topom) syncACLToRedisServer(addr string, acl *models.ACL, current *models.ACL) error {
-	c, err := redis.NewClientWithAuthIdentity(addr, s.config.BackendAuthIdentity(), aclRedisSyncTimeout)
-	if err != nil {
-		return err
-	}
-	defer c.Close()
+// aclPipelineCommand is one RESP command of a node's ACL pipeline plus a short
+// description used to pinpoint the failing command in errors.
+type aclPipelineCommand struct {
+	args []string
+	desc string
+}
 
-	if err := s.ensureBackendServiceUser(c); err != nil {
-		return err
+// aclServerCommands builds the ordered command set for one backend Redis node:
+// the service identity first (so the dashboard/proxy account never loses
+// access), then ACL SETUSER for every target user, then ACL DELUSER for users
+// removed since current. The order matches the historical serial executor.
+func (s *Topom) aclServerCommands(acl, current *models.ACL) []aclPipelineCommand {
+	var cmds []aclPipelineCommand
+	if s.config.BackendAuthUsername != "" && s.config.BackendAuthPassword != "" {
+		hash := models.ACLPasswordHash([]byte(s.config.BackendAuthPassword))
+		cmds = append(cmds, aclPipelineCommand{
+			args: []string{"ACL", "SETUSER", s.config.BackendAuthUsername, "reset", "on", "#" + hash, "+@all", "~*"},
+			desc: "ACL SETUSER " + s.config.BackendAuthUsername,
+		})
 	}
 	for _, user := range acl.Users {
-		if err := redisACLSetUser(c, user); err != nil {
-			return err
-		}
+		cmds = append(cmds, aclSetUserCommand(user))
 	}
 	for _, name := range removedACLUsers(current, acl) {
 		if serviceUser := s.config.BackendAuthUsername; serviceUser != "" && name == serviceUser {
 			continue
 		}
 		if name == "default" {
-			if err := redisACLSetUser(c, &models.ACLUser{Name: name, Enabled: false, Rules: []string{"nopass"}}); err != nil {
-				return err
-			}
+			cmds = append(cmds, aclSetUserCommand(&models.ACLUser{Name: name, Enabled: false, Rules: []string{"nopass"}}))
 			continue
 		}
-		if _, err := c.Do("ACL", "DELUSER", name); err != nil {
-			return err
-		}
+		cmds = append(cmds, aclPipelineCommand{
+			args: []string{"ACL", "DELUSER", name},
+			desc: "ACL DELUSER " + name,
+		})
 	}
-	return nil
+	return cmds
 }
 
-func (s *Topom) ensureBackendServiceUser(c *redis.Client) error {
-	if s.config.BackendAuthUsername == "" || s.config.BackendAuthPassword == "" {
-		return nil
-	}
-	hash := models.ACLPasswordHash([]byte(s.config.BackendAuthPassword))
-	_, err := c.Do("ACL", "SETUSER", s.config.BackendAuthUsername, "reset", "on", "#"+hash, "+@all", "~*")
-	return err
-}
-
-func redisACLSetUser(c *redis.Client, user *models.ACLUser) error {
-	args := []any{"SETUSER", user.Name, "reset"}
+func aclSetUserCommand(user *models.ACLUser) aclPipelineCommand {
+	args := []string{"ACL", "SETUSER", user.Name, "reset"}
 	if user.Enabled {
 		args = append(args, "on")
 	} else {
@@ -383,11 +442,90 @@ func redisACLSetUser(c *redis.Client, user *models.ACLUser) error {
 	for _, hash := range user.PasswordHashes {
 		args = append(args, "#"+hash)
 	}
-	for _, rule := range user.Rules {
-		args = append(args, rule)
+	args = append(args, user.Rules...)
+	return aclPipelineCommand{args: args, desc: "ACL SETUSER " + user.Name}
+}
+
+// syncACLToRedisServerPooled syncs one node over a pooled connection in a
+// single pipeline round trip. The returned error carries the failing command
+// but no node prefix; the fan-out adds it.
+func (s *Topom) syncACLToRedisServerPooled(pool *redis.Pool, addr string, acl, current *models.ACL) error {
+	cmds := s.aclServerCommands(acl, current)
+	if len(cmds) == 0 {
+		return nil
 	}
-	_, err := c.Do("ACL", args...)
-	return err
+	c, err := pool.GetClient(addr)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	_, flushed, err := executeACLPipeline(c, cmds)
+	pool.PutClient(c)
+	if err == nil || flushed {
+		return err
+	}
+	// Send only buffers, so a Flush failure means nothing reached the server:
+	// the pooled connection was stale (e.g. the node restarted after a stats
+	// probe). Retry the same idempotent pipeline once on a fresh connection.
+	fc, ferr := redis.NewClientWithAuthIdentity(addr, s.config.BackendAuthIdentity(), aclRedisSyncTimeout)
+	if ferr != nil {
+		return errors.Trace(err)
+	}
+	defer fc.Close()
+	if _, _, err := executeACLPipeline(fc, cmds); err != nil {
+		return err
+	}
+	return nil
+}
+
+// executeACLPipeline sends every command, flushes once and verifies every reply
+// individually. flushed reports whether the batch was actually written (a
+// Flush error is a transport failure before any reply); roundTrips is 1 once a
+// batch was flushed.
+func executeACLPipeline(c *redis.Client, cmds []aclPipelineCommand) (roundTrips int, flushed bool, err error) {
+	if len(cmds) == 0 {
+		return 0, true, nil
+	}
+	for _, cmd := range cmds {
+		if err := c.Send(cmd.args[0], aclCommandArgs(cmd.args[1:])...); err != nil {
+			return 0, false, errors.Errorf("%s: %s", cmd.desc, err)
+		}
+	}
+	if err := c.Flush(); err != nil {
+		return 0, false, errors.Trace(err)
+	}
+	for _, cmd := range cmds {
+		if _, err := c.Receive(); err != nil {
+			return 1, true, errors.Errorf("%s: %s", cmd.desc, err)
+		}
+	}
+	return 1, true, nil
+}
+
+func aclCommandArgs(args []string) []any {
+	out := make([]any, len(args))
+	for i, arg := range args {
+		out[i] = arg
+	}
+	return out
+}
+
+// syncACLToRedisServer applies the full command set to a single node over a
+// freshly dialed connection. Used when a server first joins a group, where a
+// dedicated verified connection is preferable to a shared pooled one.
+func (s *Topom) syncACLToRedisServer(addr string, acl *models.ACL, current *models.ACL) error {
+	cmds := s.aclServerCommands(acl, current)
+	if len(cmds) == 0 {
+		return nil
+	}
+	c, err := redis.NewClientWithAuthIdentity(addr, s.config.BackendAuthIdentity(), aclRedisSyncTimeout)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	defer c.Close()
+	if _, _, err := executeACLPipeline(c, cmds); err != nil {
+		return err
+	}
+	return nil
 }
 
 func removedACLUsers(current, next *models.ACL) []string {
@@ -416,17 +554,34 @@ func (s *Topom) syncACLToProxies(ctx *context, acl *models.ACL) ([]string, error
 		tokens = append(tokens, token)
 	}
 	slices.Sort(tokens)
-	var failed []string
+	if len(tokens) == 0 {
+		return nil, nil
+	}
+	// Fan out like resyncSlotMappings: every proxy is pushed concurrently and
+	// every failed token is aggregated so the existing idempotent-retry
+	// semantics of sync_status are preserved.
+	var fut sync2.Future
 	for _, token := range tokens {
 		p := ctx.proxy[token]
 		if p == nil {
 			continue
 		}
-		if err := s.newProxyClient(p).SetACL(acl); err != nil {
-			log.ErrorErrorf(err, "proxy-[%s] sync acl failed", p.Token)
-			failed = append(failed, p.Token)
+		fut.Add()
+		go func(p *models.Proxy) {
+			err := s.newProxyClient(p).SetACL(acl)
+			if err != nil {
+				log.ErrorErrorf(err, "proxy-[%s] sync acl failed", p.Token)
+			}
+			fut.Done(p.Token, err)
+		}(p)
+	}
+	var failed []string
+	for token, v := range fut.Wait() {
+		if err, ok := v.(error); ok && err != nil {
+			failed = append(failed, token)
 		}
 	}
+	slices.Sort(failed)
 	if len(failed) != 0 {
 		return failed, errors.Errorf("acl proxy sync failed: %s", strings.Join(failed, ","))
 	}

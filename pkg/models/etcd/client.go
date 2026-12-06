@@ -28,18 +28,47 @@ import (
 )
 
 var _ models.Client = (*Client)(nil)
+var _ models.PrefixReader = (*Client)(nil)
+var _ models.BatchReader = (*Client)(nil)
+var _ models.BatchWriter = (*Client)(nil)
+
+const (
+	// defaultMaxTxnOps caps the operations of one ReadBatch/UpdateBatch
+	// transaction. It matches etcd's own default --max-txn-ops, so a generated
+	// transaction is accepted by a default server; a smaller deployment can
+	// lower it through Options.MaxTxnOps.
+	defaultMaxTxnOps = 128
+	// defaultMaxTxnBytes caps the estimated serialized bytes of one
+	// UpdateBatch transaction at 1 MiB, leaving headroom under etcd's default
+	// --max-request-bytes of 1.5 MiB for the protobuf/gRPC framing.
+	defaultMaxTxnBytes = 1 << 20
+	// putOpFramingBytes is the conservative per-operation allowance for the
+	// framing of one OpPut (request op tag, PutRequest fields, length
+	// prefixes). Counting it keeps the byte limit on the serialized request
+	// rather than on the raw payload alone.
+	putOpFramingBytes = 64
+)
 
 // Options tunes the client. The zero value is usable.
 type Options struct {
 	// Logger overrides the SDK logger. When nil, SDK log entries are bridged
 	// into the Codis logger at warn level instead of being printed to stderr.
 	Logger *zap.Logger
+	// MaxTxnOps caps the operations of one ReadBatch/UpdateBatch transaction.
+	// Zero (or negative) uses defaultMaxTxnOps (128).
+	MaxTxnOps int
+	// MaxTxnBytes caps the estimated serialized bytes of one UpdateBatch
+	// transaction. Zero (or negative) uses defaultMaxTxnBytes (1 MiB).
+	MaxTxnBytes int
 }
 
 type Client struct {
 	client         *clientv3.Client
 	requestTimeout time.Duration
 	closed         atomic.Bool
+
+	maxTxnOps   int
+	maxTxnBytes int
 }
 
 // New builds a client from a validated connection config.
@@ -92,7 +121,12 @@ func NewWithOptions(cfg *Config, opts Options) (*Client, error) {
 		}
 		return nil, errors.Errorf("etcd client: initialize failed: %w", err)
 	}
-	return &Client{client: client, requestTimeout: c.RequestTimeout}, nil
+	return &Client{
+		client:         client,
+		requestTimeout: c.RequestTimeout,
+		maxTxnOps:      opts.MaxTxnOps,
+		maxTxnBytes:    opts.MaxTxnBytes,
+	}, nil
 }
 
 // tlsProbeReadTimeout bounds the post-handshake read used by preflightTLS.
@@ -406,24 +440,74 @@ func (c *Client) List(path string, must bool) ([]string, error) {
 	return results, nil
 }
 
+// ReadPrefix implements models.PrefixReader with one prefix scan. Each direct
+// child key maps to its stored value. A direct child that has no key of its
+// own but does have deeper nested keys is reported with a nil value, so the
+// caller can detect that the directory entry is missing while nested content
+// exists instead of reading the directory as empty.
+//
+// etcd encodes an empty stored value as a nil Value too, so a nil entry also
+// covers an existing child with an empty value. Callers that need the old
+// must-read semantics fall back to List + Read for any nil entry, which
+// reproduces them for both cases.
+func (c *Client) ReadPrefix(prefix string) (map[string][]byte, error) {
+	if err := c.checkOpen(); err != nil {
+		return nil, err
+	}
+	dir := strings.TrimSuffix(prefix, "/")
+	ctx, cancel := c.newContext()
+	defer cancel()
+	resp, err := c.client.Get(ctx, dir+"/", clientv3.WithPrefix())
+	if err != nil {
+		return nil, wrapOp("read-prefix", prefix, err)
+	}
+	results := make(map[string][]byte)
+	for _, kv := range resp.Kvs {
+		key := string(kv.Key)
+		child := directChild(dir, key)
+		if child == "" {
+			continue
+		}
+		if key == child {
+			results[child] = kv.Value
+			continue
+		}
+		// A deep key was seen without its direct child key so far. Keep the
+		// nil marker unless the direct child key itself shows up later.
+		if _, ok := results[child]; !ok {
+			results[child] = nil
+		}
+	}
+	return results, nil
+}
+
+// directChild returns the direct child path of key under dir, or "" when key
+// does not sit under dir + "/". Only the first path segment below dir is kept.
+func directChild(dir, key string) string {
+	prefix := dir + "/"
+	if !strings.HasPrefix(key, prefix) {
+		return ""
+	}
+	rest := strings.TrimPrefix(key, prefix)
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		rest = rest[:i]
+	}
+	if rest == "" {
+		return ""
+	}
+	return prefix + rest
+}
+
 // directChildren maps full keys under path to its direct child paths, dedupes
 // them and sorts them. /codis3/foo and /codis3/foo-bar stay isolated.
 func directChildren(path string, keys []string) []string {
-	prefix := path + "/"
 	seen := make(map[string]struct{}, len(keys))
 	results := make([]string, 0, len(keys))
 	for _, key := range keys {
-		if !strings.HasPrefix(key, prefix) {
+		full := directChild(path, key)
+		if full == "" {
 			continue
 		}
-		rest := strings.TrimPrefix(key, prefix)
-		if i := strings.IndexByte(rest, '/'); i >= 0 {
-			rest = rest[:i]
-		}
-		if rest == "" {
-			continue
-		}
-		full := prefix + rest
 		if _, ok := seen[full]; ok {
 			continue
 		}
@@ -432,6 +516,179 @@ func directChildren(path string, keys []string) []string {
 	}
 	slices.Sort(results)
 	return results
+}
+
+// ReadBatch implements models.BatchReader with one Txn(OpGet...) per chunk of
+// at most maxTxnOps keys. Keys are deduplicated and sorted first, so the chunk
+// boundaries, and therefore the round trips, are deterministic. Every key that
+// exists is returned, including an existing key with an empty value (a nil
+// value in the map); a missing key is absent, which is what lets a caller
+// reproduce the old Read(path, must) semantics. A failed transaction aborts the
+// remaining chunks, and the error names the first key of the failed chunk.
+// Reads are side-effect free, so a caller may retry.
+func (c *Client) ReadBatch(paths []string) (map[string][]byte, error) {
+	if err := c.checkOpen(); err != nil {
+		return nil, err
+	}
+	result := make(map[string][]byte, len(paths))
+	for _, chunk := range planReadBatches(paths, c.txnOpLimit()) {
+		ops := make([]clientv3.Op, 0, len(chunk))
+		for _, key := range chunk {
+			ops = append(ops, clientv3.OpGet(key))
+		}
+		ctx, cancel := c.newContext()
+		resp, err := c.client.Txn(ctx).Then(ops...).Commit()
+		cancel()
+		if err != nil {
+			return nil, wrapOp("read-batch", chunk[0], err)
+		}
+		// Responses are positional, but the key carried by each range
+		// response is authoritative, so an exact match is stored.
+		for _, r := range resp.Responses {
+			for _, kv := range r.GetResponseRange().GetKvs() {
+				result[string(kv.Key)] = kv.Value
+			}
+		}
+	}
+	return result, nil
+}
+
+// UpdateBatch implements models.BatchWriter with one Txn(OpPut...) per batch.
+//
+// The batches are not one cross-batch transaction: once a batch fails or its
+// result is unknown (timeout, disconnect), the remaining batches are NOT
+// attempted and the returned error says so. Keys already committed by earlier
+// batches stay committed, so the caller must not write through to any cache and
+// must mark every key of the operation dirty (or re-read them through a
+// linearizable prefix scan) so the cache converges with etcd. Retrying is safe
+// because OpPut overwrites.
+func (c *Client) UpdateBatch(kvs map[string][]byte) error {
+	if err := c.checkOpen(); err != nil {
+		return err
+	}
+	batches, err := planUpdateBatches(kvs, c.txnOpLimit(), c.txnByteLimit())
+	if err != nil {
+		return err
+	}
+	for i, batch := range batches {
+		ops := make([]clientv3.Op, 0, len(batch))
+		for _, put := range batch {
+			ops = append(ops, clientv3.OpPut(put.key, string(put.value)))
+		}
+		ctx, cancel := c.newContext()
+		_, err := c.client.Txn(ctx).Then(ops...).Commit()
+		cancel()
+		if err != nil {
+			return errors.Errorf("etcd client: update-batch: batch %d/%d (%d key(s)) failed, %d later batch(es) not attempted: %w",
+				i+1, len(batches), len(batch), len(batches)-i-1, wrapOp("update-batch", batch[0].key, err))
+		}
+	}
+	return nil
+}
+
+// txnOpLimit is the configured operation cap, defaulting to defaultMaxTxnOps.
+func (c *Client) txnOpLimit() int {
+	if c.maxTxnOps > 0 {
+		return c.maxTxnOps
+	}
+	return defaultMaxTxnOps
+}
+
+// txnByteLimit is the configured byte cap, defaulting to defaultMaxTxnBytes.
+func (c *Client) txnByteLimit() int {
+	if c.maxTxnBytes > 0 {
+		return c.maxTxnBytes
+	}
+	return defaultMaxTxnBytes
+}
+
+// batchKeyValue is one key/value pair of a planned UpdateBatch batch.
+type batchKeyValue struct {
+	key   string
+	value []byte
+}
+
+// putOpBytes is the conservative serialized size charged for one OpPut: the
+// key and value plus the per-operation framing allowance.
+func putOpBytes(key string, value []byte) int {
+	return len(key) + len(value) + putOpFramingBytes
+}
+
+// planReadBatches deduplicates and sorts the requested keys, then splits them
+// into chunks of at most maxOps keys. Sorting before splitting keeps the chunk
+// assignment deterministic across runs. Empty paths are ignored: they cannot
+// name a key.
+func planReadBatches(paths []string, maxOps int) [][]string {
+	if maxOps <= 0 {
+		maxOps = defaultMaxTxnOps
+	}
+	keys := make([]string, 0, len(paths))
+	seen := make(map[string]struct{}, len(paths))
+	for _, path := range paths {
+		if path == "" {
+			continue
+		}
+		if _, ok := seen[path]; ok {
+			continue
+		}
+		seen[path] = struct{}{}
+		keys = append(keys, path)
+	}
+	slices.Sort(keys)
+
+	batches := make([][]string, 0, (len(keys)+maxOps-1)/maxOps)
+	for len(keys) > 0 {
+		n := min(maxOps, len(keys))
+		batches = append(batches, keys[:n:n])
+		keys = keys[n:]
+	}
+	return batches
+}
+
+// planUpdateBatches sorts the key/value set and splits it into batches that
+// respect BOTH limits: at most maxOps operations and at most maxBytes estimated
+// serialized bytes. Sorting keeps the split, and therefore the etcd write
+// order, deterministic. A single pair that cannot fit in an empty batch is
+// reported instead of being written over the request limit.
+func planUpdateBatches(kvs map[string][]byte, maxOps, maxBytes int) ([][]batchKeyValue, error) {
+	if maxOps <= 0 {
+		maxOps = defaultMaxTxnOps
+	}
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxTxnBytes
+	}
+	keys := make([]string, 0, len(kvs))
+	for key := range kvs {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+
+	batches := make([][]batchKeyValue, 0, (len(keys)+maxOps-1)/maxOps)
+	var (
+		current []batchKeyValue
+		size    int
+	)
+	flush := func() {
+		if len(current) == 0 {
+			return
+		}
+		batches = append(batches, current)
+		current, size = nil, 0
+	}
+	for _, key := range keys {
+		value := kvs[key]
+		n := putOpBytes(key, value)
+		if n > maxBytes {
+			return nil, errors.Errorf("etcd update-batch: key %q needs %d bytes, over the %d-byte batch limit", key, n, maxBytes)
+		}
+		if len(current) >= maxOps || size+n > maxBytes {
+			flush()
+		}
+		current = append(current, batchKeyValue{key: key, value: value})
+		size += n
+	}
+	flush()
+	return batches, nil
 }
 
 func (c *Client) Close() error {

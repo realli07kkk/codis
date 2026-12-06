@@ -7,15 +7,15 @@ import (
 	"cmp"
 	"slices"
 	"sort"
-	"time"
 
 	"github.com/CodisLabs/codis/pkg/models"
 	"github.com/CodisLabs/codis/pkg/utils/errors"
 	"github.com/CodisLabs/codis/pkg/utils/log"
-	"github.com/CodisLabs/codis/pkg/utils/redis"
 )
 
 func (s *Topom) SlotCreateAction(sid int, gid int) error {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ctx, err := s.newContext()
@@ -50,6 +50,8 @@ func (s *Topom) SlotCreateAction(sid int, gid int) error {
 }
 
 func (s *Topom) SlotCreateActionSome(groupFrom, groupTo int, numSlots int) error {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ctx, err := s.newContext()
@@ -82,24 +84,34 @@ func (s *Topom) SlotCreateActionSome(groupFrom, groupTo int, numSlots int) error
 		pending = append(pending, m.Id)
 	}
 
+	// maxSlotActionIndex() used to be recomputed for every pending slot, which is
+	// O(len(pending) * MaxSlotNum). Each iteration assigns Index = max + 1, which
+	// strictly raises the maximum by exactly one, so the sequence of assigned
+	// indexes is identical to computing the maximum once and incrementing it.
+	// The mappings are collected in ascending slot order and written in one
+	// batch: UpdateBatch sorts the keys, and slot-%04d sorts numerically, so the
+	// etcd write order is unchanged.
+	nextIndex := ctx.maxSlotActionIndex() + 1
+	changed := make([]*models.SlotMapping, 0, len(pending))
 	for _, sid := range pending {
 		m, err := ctx.getSlotMapping(sid)
 		if err != nil {
+			s.markSlotsDirty(changed)
 			return err
 		}
-		defer s.dirtySlotsCache(m.Id)
 
 		m.Action.State = models.ActionPending
-		m.Action.Index = ctx.maxSlotActionIndex() + 1
+		m.Action.Index = nextIndex
+		nextIndex++
 		m.Action.TargetId = g.Id
-		if err := s.storeUpdateSlotMapping(m); err != nil {
-			return err
-		}
+		changed = append(changed, m)
 	}
-	return nil
+	return s.storeUpdateSlotMappings(changed)
 }
 
 func (s *Topom) SlotCreateActionRange(beg, end int, gid int, must bool) error {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ctx, err := s.newContext()
@@ -140,24 +152,30 @@ func (s *Topom) SlotCreateActionRange(beg, end int, gid int, must bool) error {
 		pending = append(pending, m.Id)
 	}
 
+	// See SlotCreateActionSome: computing the maximum once and incrementing it
+	// yields the same index sequence as recomputing it per slot, and the
+	// collected mappings are written in ascending slot order in one batch.
+	nextIndex := ctx.maxSlotActionIndex() + 1
+	changed := make([]*models.SlotMapping, 0, len(pending))
 	for _, sid := range pending {
 		m, err := ctx.getSlotMapping(sid)
 		if err != nil {
+			s.markSlotsDirty(changed)
 			return err
 		}
-		defer s.dirtySlotsCache(m.Id)
 
 		m.Action.State = models.ActionPending
-		m.Action.Index = ctx.maxSlotActionIndex() + 1
+		m.Action.Index = nextIndex
+		nextIndex++
 		m.Action.TargetId = g.Id
-		if err := s.storeUpdateSlotMapping(m); err != nil {
-			return err
-		}
+		changed = append(changed, m)
 	}
-	return nil
+	return s.storeUpdateSlotMappings(changed)
 }
 
 func (s *Topom) SlotRemoveAction(sid int) error {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ctx, err := s.newContext()
@@ -189,14 +207,10 @@ func (s *Topom) SlotActionPrepare() (int, bool, error) {
 }
 
 func (s *Topom) SlotActionPrepareFilter(accept, update func(m *models.SlotMapping) bool) (int, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	ctx, err := s.newContext()
-	if err != nil {
-		return 0, false, err
-	}
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
 
-	var minActionIndex = func(filter func(m *models.SlotMapping) bool) (picked *models.SlotMapping) {
+	var minActionIndex = func(ctx *context, filter func(m *models.SlotMapping) bool) (picked *models.SlotMapping) {
 		for _, m := range ctx.slots {
 			if m.Action.State == models.ActionNothing {
 				continue
@@ -213,8 +227,17 @@ func (s *Topom) SlotActionPrepareFilter(accept, update func(m *models.SlotMappin
 		return picked
 	}
 
+	// Phase 1 (Topom.mu held, no network I/O): pick the action and let the
+	// caller reserve it, then capture the plain values the admission check needs.
+	s.mu.Lock()
+	ctx, err := s.newContext()
+	if err != nil {
+		s.mu.Unlock()
+		return 0, false, err
+	}
+
 	var m = func() *models.SlotMapping {
-		var picked = minActionIndex(func(m *models.SlotMapping) bool {
+		var picked = minActionIndex(ctx, func(m *models.SlotMapping) bool {
 			return m.Action.State != models.ActionPending
 		})
 		if picked != nil {
@@ -223,33 +246,64 @@ func (s *Topom) SlotActionPrepareFilter(accept, update func(m *models.SlotMappin
 		if s.action.disabled.IsTrue() {
 			return nil
 		}
-		return minActionIndex(func(m *models.SlotMapping) bool {
+		return minActionIndex(ctx, func(m *models.SlotMapping) bool {
 			return m.Action.State == models.ActionPending
 		})
 	}()
 
 	if m == nil {
+		s.mu.Unlock()
 		return 0, false, nil
 	}
 
 	if update != nil && !update(m) {
+		s.mu.Unlock()
 		return 0, false, nil
 	}
 
 	log.Warnf("slot-[%d] action prepare:\n%s", m.Id, m.Encode())
 
-	// A pending/prepared action is only allowed to start when both the source
-	// and the target are Valkey codis-servers (D12 second line of defense).
-	var admitted bool
+	var (
+		sid    = m.Id
+		state  = m.Action.State
+		target = m.Action.TargetId
+		from   = ctx.getGroupMaster(m.GroupId)
+		dest   = ctx.getGroupMaster(target)
+	)
+	s.mu.Unlock()
 
-	switch m.Action.State {
-
-	case models.ActionPending:
-
-		if err := s.checkSlotActionServers(ctx, m); err != nil {
+	// Phase 2 (no lock): the D12 admission check is a set of real network round
+	// trips, so it must not run under Topom.mu. A pending, preparing or prepared
+	// action about to advance to migrating always re-checks the source and the
+	// target in real time; topoWriteMu is still held, so no topology write can
+	// race this decision.
+	switch state {
+	case models.ActionPending, models.ActionPreparing, models.ActionPrepared:
+		if err := s.checkSlotActionServers(sid, from, dest, true); err != nil {
 			return 0, false, err
 		}
-		admitted = true
+	}
+
+	// Phase 3 (Topom.mu held again): re-read the action and drive the state
+	// machine. The re-read only guards against a cache refill during phase 2;
+	// topoWriteMu kept every writer out in between.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ctx, err = s.newContext()
+	if err != nil {
+		return 0, false, err
+	}
+	m, err = ctx.getSlotMapping(sid)
+	if err != nil {
+		return 0, false, err
+	}
+	if m.Action.State != state || m.Action.TargetId != target {
+		return 0, false, nil
+	}
+
+	switch state {
+
+	case models.ActionPending:
 
 		defer s.dirtySlotsCache(m.Id)
 
@@ -282,12 +336,6 @@ func (s *Topom) SlotActionPrepareFilter(accept, update func(m *models.SlotMappin
 
 	case models.ActionPrepared:
 
-		if !admitted {
-			if err := s.checkSlotActionServers(ctx, m); err != nil {
-				return 0, false, err
-			}
-		}
-
 		defer s.dirtySlotsCache(m.Id)
 
 		log.Warnf("slot-[%d] resync to migrating", m.Id)
@@ -319,6 +367,8 @@ func (s *Topom) SlotActionPrepareFilter(accept, update func(m *models.SlotMappin
 }
 
 func (s *Topom) SlotActionComplete(sid int) error {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ctx, err := s.newContext()
@@ -369,119 +419,35 @@ func (s *Topom) SlotActionComplete(sid int) error {
 	}
 }
 
+// newSlotActionExecutor enters the slot action once and returns a closure that
+// runs a single migration batch. The batch loop in processSlotAction uses
+// newSlotActionMigration directly so it can hold one reused connection and the
+// current database across batches; this single-batch form is the historical
+// entry point kept for callers that step a batch at a time.
 func (s *Topom) newSlotActionExecutor(sid int) (func(db int) (remains int, nextdb int, err error), error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	ctx, err := s.newContext()
-	if err != nil {
+	m, err := s.newSlotActionMigration(sid)
+	if err != nil || m == nil {
 		return nil, err
 	}
 
-	m, err := ctx.getSlotMapping(sid)
-	if err != nil {
-		return nil, err
-	}
-
-	switch m.Action.State {
-
-	case models.ActionMigrating:
-
-		if s.action.disabled.IsTrue() {
-			return nil, nil
-		}
-		if ctx.isGroupPromoting(m.GroupId) {
-			return nil, nil
-		}
-		if ctx.isGroupPromoting(m.Action.TargetId) {
-			return nil, nil
-		}
-
-		// A migrating action that was persisted before a dashboard restart
-		// never passed through SlotActionPrepareFilter in this process; re-run
-		// the same admission check before issuing any SLOTSMGRT*/SLOTS* command
-		// so a source or target that is no longer a Valkey codis-server cannot
-		// resume the migration.
-		if err := s.checkSlotActionServers(ctx, m); err != nil {
-			return nil, err
-		}
-
-		from := ctx.getGroupMaster(m.GroupId)
-		dest := ctx.getGroupMaster(m.Action.TargetId)
-
-		s.action.executor.Incr()
-
-		return func(db int) (int, int, error) {
-			defer s.action.executor.Decr()
-			if from == "" {
-				return 0, -1, nil
-			}
-			c, err := s.action.redisp.GetClient(from)
-			if err != nil {
-				return 0, -1, err
-			}
-			defer s.action.redisp.PutClient(c)
-
-			if err := c.Select(db); err != nil {
-				return 0, -1, err
-			}
-			var do func() (int, error)
-
-			method, _ := models.ParseForwardMethod(s.config.MigrationMethod)
-			switch method {
-			case models.ForwardSync:
-				do = func() (int, error) {
-					return c.MigrateSlot(sid, dest)
-				}
-			case models.ForwardSemiAsync:
-				var option = &redis.MigrateSlotAsyncOption{
-					MaxBulks: s.config.MigrationAsyncMaxBulks,
-					MaxBytes: s.config.MigrationAsyncMaxBytes.AsInt(),
-					NumKeys:  s.config.MigrationAsyncNumKeys,
-					Timeout: min(time.Second*5,
-						s.config.MigrationTimeout.Duration()),
-				}
-				do = func() (int, error) {
-					return c.MigrateSlotAsync(sid, dest, option)
-				}
-			default:
-				log.Panicf("unknown forward method %d", int(method))
-			}
-
-			n, err := do()
-			if err != nil {
-				return 0, -1, err
-			} else if n != 0 {
-				return n, db, nil
-			}
-
-			nextdb := -1
-			m, err := c.InfoKeySpace()
-			if err != nil {
-				return 0, -1, err
-			}
-			for i := range m {
-				if (nextdb == -1 || i < nextdb) && db < i {
-					nextdb = i
-				}
-			}
-			return 0, nextdb, nil
-
-		}, nil
-
-	case models.ActionFinished:
-
-		return func(int) (int, int, error) {
+	return func(db int) (int, int, error) {
+		defer m.close()
+		if m.finished || m.from == "" {
 			return 0, -1, nil
-		}, nil
-
-	default:
-
-		return nil, errors.Errorf("slot-[%d] action state is invalid", m.Id)
-
-	}
+		}
+		c, err := s.action.redisp.GetClient(m.from)
+		if err != nil {
+			serverAdmission.invalidate(m.from)
+			return 0, -1, err
+		}
+		defer s.action.redisp.PutClient(c)
+		return m.exec(c, db)
+	}, nil
 }
 
 func (s *Topom) SlotsAssignGroup(slots []*models.SlotMapping) error {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ctx, err := s.newContext()
@@ -520,18 +486,17 @@ func (s *Topom) SlotsAssignGroup(slots []*models.SlotMapping) error {
 	}
 
 	for _, m := range slots {
-		defer s.dirtySlotsCache(m.Id)
-
 		log.Warnf("slot-[%d] will be mapped to group-[%d]", m.Id, m.GroupId)
-
-		if err := s.storeUpdateSlotMapping(m); err != nil {
-			return err
-		}
+	}
+	if err := s.storeUpdateSlotMappings(slots); err != nil {
+		return err
 	}
 	return s.resyncSlotMappings(ctx, slots...)
 }
 
 func (s *Topom) SlotsAssignOffline(slots []*models.SlotMapping) error {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ctx, err := s.newContext()
@@ -556,18 +521,17 @@ func (s *Topom) SlotsAssignOffline(slots []*models.SlotMapping) error {
 	}
 
 	for _, m := range slots {
-		defer s.dirtySlotsCache(m.Id)
-
 		log.Warnf("slot-[%d] will be mapped to group-[%d] (offline)", m.Id, m.GroupId)
-
-		if err := s.storeUpdateSlotMapping(m); err != nil {
-			return err
-		}
+	}
+	if err := s.storeUpdateSlotMappings(slots); err != nil {
+		return err
 	}
 	return s.resyncSlotMappings(ctx, slots...)
 }
 
 func (s *Topom) SlotsRebalance(confirm bool) (map[int]int, error) {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ctx, err := s.newContext()
@@ -735,19 +699,26 @@ func (s *Topom) SlotsRebalance(confirm bool) (map[int]int, error) {
 	}
 	slices.Sort(slotIds)
 
+	// See SlotCreateActionSome: computing the maximum once and incrementing it
+	// yields the same index sequence as recomputing it per slot, and the
+	// collected mappings are written in ascending slot order in one batch.
+	nextIndex := ctx.maxSlotActionIndex() + 1
+	changed := make([]*models.SlotMapping, 0, len(slotIds))
 	for _, sid := range slotIds {
 		m, err := ctx.getSlotMapping(sid)
 		if err != nil {
+			s.markSlotsDirty(changed)
 			return nil, err
 		}
-		defer s.dirtySlotsCache(m.Id)
 
 		m.Action.State = models.ActionPending
-		m.Action.Index = ctx.maxSlotActionIndex() + 1
+		m.Action.Index = nextIndex
+		nextIndex++
 		m.Action.TargetId = plans[sid]
-		if err := s.storeUpdateSlotMapping(m); err != nil {
-			return nil, err
-		}
+		changed = append(changed, m)
+	}
+	if err := s.storeUpdateSlotMappings(changed); err != nil {
+		return nil, err
 	}
 	return plans, nil
 }

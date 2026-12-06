@@ -18,6 +18,9 @@ import (
 type cmdAdmin struct {
 	product     string
 	coordinator coordarg.Args
+	// newClient opens the coordinator client. Tests replace it with an
+	// in-memory client so the dump/restore/list logic runs without etcd.
+	newClient func() (models.Client, error)
 }
 
 func (t *cmdAdmin) Main(cfg *adminConfig) {
@@ -41,7 +44,13 @@ func (t *cmdAdmin) Main(cfg *adminConfig) {
 }
 
 func (t *cmdAdmin) newTopomClient() models.Client {
-	c, err := t.coordinator.NewClient("")
+	newClient := t.newClient
+	if newClient == nil {
+		newClient = func() (models.Client, error) {
+			return t.coordinator.NewClient("")
+		}
+	}
+	c, err := newClient()
 	if err != nil {
 		log.PanicErrorf(err, "create etcd client failed")
 	}
@@ -137,6 +146,32 @@ func (t *cmdAdmin) handleConfigDump() {
 	t.dumpConfigV3()
 }
 
+// stepError keeps the CLI message of the step that failed attached to the
+// error, so a handler body can be factored out without changing the printed
+// text. A nil err marks a message that has never carried an underlying cause.
+type stepError struct {
+	format string
+	args   []any
+	err    error
+}
+
+func (e *stepError) Error() string { return fmt.Sprintf(e.format, e.args...) }
+
+func (e *stepError) Unwrap() error { return e.err }
+
+// panicStep raises the log.Panic* call the handler used to make inline, so a
+// factored out step reports the same message and exit code as before.
+func panicStep(err error) {
+	var step *stepError
+	if stderrors.As(err, &step) {
+		if step.err != nil {
+			log.PanicErrorf(step.err, step.format, step.args...)
+		}
+		log.Panicf(step.format, step.args...)
+	}
+	log.PanicErrorf(err, "config operation failed")
+}
+
 type ConfigV3 struct {
 	Slots []*models.SlotMapping `json:"slots,omitempty"`
 	Group []*models.Group       `json:"group,omitempty"`
@@ -147,28 +182,9 @@ func (t *cmdAdmin) dumpConfigV3() {
 	store := t.newTopomStore()
 	defer store.Close()
 
-	group, err := store.ListGroup()
+	config, err := t.readConfigV3(store)
 	if err != nil {
-		log.PanicErrorf(err, "list group failed")
-	}
-	proxy, err := store.ListProxy()
-	if err != nil {
-		log.PanicErrorf(err, "list proxy failed")
-	}
-
-	if len(group) == 0 && len(proxy) == 0 {
-		log.Panicf("cann't find product = %s [v3]", t.product)
-	}
-
-	slots, err := store.SlotMappings()
-	if err != nil {
-		log.PanicErrorf(err, "list slots failed")
-	}
-
-	config := &ConfigV3{
-		Slots: slots,
-		Group: models.SortGroup(group),
-		Proxy: models.SortProxy(proxy),
+		panicStep(err)
 	}
 
 	b, err := json.MarshalIndent(config, "", "    ")
@@ -176,6 +192,35 @@ func (t *cmdAdmin) dumpConfigV3() {
 		log.PanicErrorf(err, "json marshal failed")
 	}
 	fmt.Println(string(b))
+}
+
+// readConfigV3 reads the whole product topology for --config-dump. Each read
+// goes through Store, which uses the coordinated prefix scan (one round trip
+// per directory) instead of one read per group, proxy or slot.
+func (t *cmdAdmin) readConfigV3(store *models.Store) (*ConfigV3, error) {
+	group, err := store.ListGroup()
+	if err != nil {
+		return nil, &stepError{format: "list group failed", err: err}
+	}
+	proxy, err := store.ListProxy()
+	if err != nil {
+		return nil, &stepError{format: "list proxy failed", err: err}
+	}
+
+	if len(group) == 0 && len(proxy) == 0 {
+		return nil, &stepError{format: "cann't find product = %s [v3]", args: []any{t.product}}
+	}
+
+	slots, err := store.SlotMappings()
+	if err != nil {
+		return nil, &stepError{format: "list slots failed", err: err}
+	}
+
+	return &ConfigV3{
+		Slots: slots,
+		Group: models.SortGroup(group),
+		Proxy: models.SortProxy(proxy),
+	}, nil
 }
 
 func (t *cmdAdmin) loadJsonConfigV1(file string) map[string]any {
@@ -360,66 +405,106 @@ func (t *cmdAdmin) handleConfigRestore(cfg *adminConfig) {
 		return
 	}
 
+	if err := t.restoreConfigV3(store, config); err != nil {
+		panicStep(err)
+	}
+}
+
+// restoreConfigV3 writes a dumped topology into an empty product: it keeps the
+// historical emptiness check and then writes slots, groups and proxies.
+func (t *cmdAdmin) restoreConfigV3(store *models.Store, config *ConfigV3) error {
 	proxy, err := store.ListProxy()
 	if err != nil {
-		log.PanicErrorf(err, "list proxy failed")
+		return &stepError{format: "list proxy failed", err: err}
 	}
 	group, err := store.ListGroup()
 	if err != nil {
-		log.PanicErrorf(err, "list group failed")
+		return &stepError{format: "list group failed", err: err}
 	}
 
 	if len(group) != 0 || len(proxy) != 0 {
-		log.Panicf("product %s is not empty", t.product)
+		return &stepError{format: "product %s is not empty", args: []any{t.product}}
 	}
+	return writeConfigV3(store, config)
+}
 
-	for _, s := range config.Slots {
-		if err := store.UpdateSlotMapping(s); err != nil {
-			log.PanicErrorf(err, "restore slot-%04d failed", s.Id)
+// writeConfigV3 writes the dump in the historical order: slots, then groups,
+// then proxies. Every kind goes through one batched client call (etcd
+// Txn(OpPut...) chunks capped by the BatchWriter's transaction limits) instead
+// of one put per key. A client without BatchWriter keeps the historical per-key
+// loop and its error text.
+func writeConfigV3(store *models.Store, config *ConfigV3) error {
+	if err := store.UpdateSlotMappings(config.Slots); err != nil {
+		return &stepError{format: "restore slots failed", err: err}
+	}
+	if err := writeGroups(store, config.Group); err != nil {
+		return err
+	}
+	return writeProxies(store, config.Proxy)
+}
+
+// writeGroups writes every group with one BatchWriter call when the client
+// supports it, and with the historical per-key loop otherwise.
+func writeGroups(store *models.Store, groups []*models.Group) error {
+	if len(groups) == 0 {
+		return nil
+	}
+	if w, ok := store.Client().(models.BatchWriter); ok {
+		kvs := make(map[string][]byte, len(groups))
+		for _, g := range groups {
+			kvs[store.GroupPath(g.Id)] = g.Encode()
 		}
+		if err := w.UpdateBatch(kvs); err != nil {
+			return &stepError{format: "restore group failed", err: err}
+		}
+		return nil
 	}
-
-	for _, g := range config.Group {
+	for _, g := range groups {
 		if err := store.UpdateGroup(g); err != nil {
-			log.PanicErrorf(err, "restore group-%04d failed", g.Id)
+			return &stepError{format: "restore group-%04d failed", args: []any{g.Id}, err: err}
 		}
 	}
+	return nil
+}
 
-	for _, p := range config.Proxy {
+// writeProxies writes every proxy with one BatchWriter call when the client
+// supports it, and with the historical per-key loop otherwise.
+func writeProxies(store *models.Store, proxies []*models.Proxy) error {
+	if len(proxies) == 0 {
+		return nil
+	}
+	if w, ok := store.Client().(models.BatchWriter); ok {
+		kvs := make(map[string][]byte, len(proxies))
+		for _, p := range proxies {
+			kvs[store.ProxyPath(p.Token)] = p.Encode()
+		}
+		if err := w.UpdateBatch(kvs); err != nil {
+			return &stepError{format: "restore proxy failed", err: err}
+		}
+		return nil
+	}
+	for _, p := range proxies {
 		if err := store.UpdateProxy(p); err != nil {
-			log.PanicErrorf(err, "restore proxy-%s failed", p.Token)
+			return &stepError{format: "restore proxy-%s failed", args: []any{p.Token}, err: err}
 		}
 	}
+	return nil
+}
+
+// dashboardListEntry is one product of --dashboard-list. The field order is
+// part of the operator-facing output.
+type dashboardListEntry struct {
+	Name      string `json:"name"`
+	Dashboard string `json:"dashboard"`
 }
 
 func (t *cmdAdmin) handleDashboardList(cfg *adminConfig) {
 	client := t.newTopomClient()
 	defer client.Close()
 
-	list, err := client.List(models.CodisDir, false)
+	nodes, err := listDashboards(client)
 	if err != nil {
-		log.PanicErrorf(err, "list products failed")
-	}
-
-	nodes := []any{}
-
-	for _, path := range list {
-		var elem = &struct {
-			Name      string `json:"name"`
-			Dashboard string `json:"dashboard"`
-		}{filepath.Base(path), ""}
-
-		if b, err := client.Read(models.LockPath(elem.Name), false); err != nil {
-			log.PanicErrorf(err, "read topom of product %s failed", elem.Name)
-		} else if b != nil {
-			var t = &models.Topom{}
-			if err := json.Unmarshal(b, t); err != nil {
-				log.PanicErrorf(err, "decode json failed")
-			}
-			elem.Dashboard = t.AdminAddr
-		}
-
-		nodes = append(nodes, elem)
+		panicStep(err)
 	}
 
 	if b, err := json.MarshalIndent(nodes, "", "    "); err != nil {
@@ -427,4 +512,57 @@ func (t *cmdAdmin) handleDashboardList(cfg *adminConfig) {
 	} else {
 		fmt.Println(string(b))
 	}
+}
+
+// listDashboards resolves the dashboard address of every product. The product
+// list is one List round trip; the lock records then come from one ReadBatch
+// per maxTxnOps products instead of one read per product. When the client has
+// no BatchReader, or the batch read fails (the failure cannot be attributed to
+// a single product), the historical per-product read runs instead, so the
+// reported error text stays exactly the same.
+func listDashboards(client models.Client) ([]*dashboardListEntry, error) {
+	list, err := client.List(models.CodisDir, false)
+	if err != nil {
+		return nil, &stepError{format: "list products failed", err: err}
+	}
+
+	entries := make([]*dashboardListEntry, 0, len(list))
+	paths := make([]string, 0, len(list))
+	for _, path := range list {
+		name := filepath.Base(path)
+		entries = append(entries, &dashboardListEntry{Name: name})
+		paths = append(paths, models.LockPath(name))
+	}
+
+	var values map[string][]byte
+	batched := false
+	if r, ok := client.(models.BatchReader); ok {
+		values, err = r.ReadBatch(paths)
+		if err != nil {
+			log.Debugf("batch read topom of products failed (%v), falling back to per-product reads", err)
+		} else {
+			batched = true
+		}
+	}
+
+	for i, path := range paths {
+		var b []byte
+		if batched {
+			b = values[path]
+		} else {
+			b, err = client.Read(path, false)
+			if err != nil {
+				return nil, &stepError{format: "read topom of product %s failed", args: []any{entries[i].Name}, err: err}
+			}
+		}
+		if b == nil {
+			continue
+		}
+		var t = &models.Topom{}
+		if err := json.Unmarshal(b, t); err != nil {
+			return nil, &stepError{format: "decode json failed", err: err}
+		}
+		entries[i].Dashboard = t.AdminAddr
+	}
+	return entries, nil
 }

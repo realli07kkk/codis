@@ -909,8 +909,11 @@ dashboard.component('analysisPage', {
                     if (!form.file) { errors.file = '请选择要上传的 RDB 文件'; }
                     path = '/api/topom/rdb-analysis/upload/{xauth}';
                     body = new FormData();
-                    if (form.file) { body.append('file', form.file); }
+                    // options must precede the file part: the dashboard streams
+                    // the RDB straight into the decoder when it already knows
+                    // the options, avoiding any intermediate upload file.
                     body.append('options', angular.toJson(options));
+                    if (form.file) { body.append('file', form.file); }
                     config = {
                         transformRequest: angular.identity,
                         headers: {'Content-Type': undefined}

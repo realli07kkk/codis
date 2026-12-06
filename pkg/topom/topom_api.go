@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	_ "net/http/pprof"
@@ -46,6 +47,8 @@ func newApiServer(t *Topom) http.Handler {
 	r.Get("/api/topom/model", api.Model)
 	r.Get("/api/topom/xping/{xauth}", api.XPing)
 	r.Get("/api/topom/stats/{xauth}", api.Stats)
+	r.Get("/api/topom/topology/{xauth}", api.Topology)
+	r.Get("/api/topom/health/{xauth}", api.Health)
 	r.Get("/api/topom/slots/{xauth}", api.Slots)
 	r.Put("/api/topom/reload/{xauth}", api.Reload)
 	r.Put("/api/topom/shutdown/{xauth}", api.Shutdown)
@@ -270,6 +273,84 @@ func (s *apiServer) Stats(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	s.writeJSON(w, stats)
+}
+
+// Topology is the lightweight topology view behind codis-admin's --list-group
+// and --list-proxy. Its two arrays are exactly Stats().Group.Models and
+// Stats().Proxy.Models (same types, same models.SortGroup / models.SortProxy
+// order), so a caller that only prints the topology pulls far less: no 1024
+// slot array and none of the group / proxy / sentinel stats maps.
+type Topology struct {
+	Group []*models.Group `json:"group"`
+	Proxy []*models.Proxy `json:"proxy"`
+}
+
+// Topology serves the compact topology view. It reads the published immutable
+// snapshot, so it is lock-free and returns the same closed / not-online errors
+// as Stats().
+func (s *apiServer) Topology(w http.ResponseWriter, req *http.Request) {
+	if err := s.verifyXAuth(req); err != nil {
+		s.writeError(w, err)
+		return
+	}
+	snap, err := s.topom.readTopoSnapshot()
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	s.writeJSON(w, &Topology{
+		Group: models.SortGroup(snap.group),
+		Proxy: models.SortProxy(snap.proxy),
+	})
+}
+
+// Health serves the compact liveness view codis-ha uses for sub-second
+// failover. Query parameters:
+//
+//	probe=1     re-check the targeted groups right now (200ms budget)
+//	gid=N       group to probe; repeatable and/or comma separated. Omitted
+//	            means every group.
+//
+// The response carries the proxy online state, the per-server
+// role/master_addr/master_link_status/master_link_down_since_seconds/error/
+// timeout/missing fields, plus the compact ordered group and proxy topology
+// (with each proxy's liveness class) the failover decision needs. It stays far
+// smaller than Stats() because it never renders the 1024 slots or the full
+// stats maps.
+func (s *apiServer) Health(w http.ResponseWriter, req *http.Request) {
+	if err := s.verifyXAuth(req); err != nil {
+		s.writeError(w, err)
+		return
+	}
+	gids, err := parseHealthGIDs(req)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	h, err := s.topom.Health(gids, req.URL.Query().Get("probe") == "1")
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	s.writeJSON(w, h)
+}
+
+func parseHealthGIDs(req *http.Request) ([]int, error) {
+	var gids []int
+	for _, value := range req.URL.Query()["gid"] {
+		for _, item := range strings.Split(value, ",") {
+			item = strings.TrimSpace(item)
+			if item == "" {
+				continue
+			}
+			gid, err := strconv.Atoi(item)
+			if err != nil {
+				return nil, errors.New("invalid gid")
+			}
+			gids = append(gids, gid)
+		}
+	}
+	return gids, nil
 }
 
 func (s *apiServer) Slots(w http.ResponseWriter, req *http.Request) {
@@ -979,6 +1060,44 @@ func (c *ApiClient) Stats() (*Stats, error) {
 		return nil, err
 	}
 	return stats, nil
+}
+
+// Topology fetches the compact group / proxy topology, which is what
+// codis-admin's --list-group and --list-proxy print. It avoids Stats() and
+// therefore the 1024 slot array and the stats maps.
+func (c *ApiClient) Topology() (*Topology, error) {
+	url := c.encodeURL("/api/topom/topology/%s", c.xauth)
+	topology := &Topology{}
+	if err := rpc.ApiGetJson(url, topology); err != nil {
+		return nil, err
+	}
+	return topology, nil
+}
+
+// Health fetches the compact liveness view. With probe set it asks the
+// dashboard to re-check the given groups right now; an empty gids slice probes
+// every group.
+func (c *ApiClient) Health(gids []int, probe bool) (*Health, error) {
+	url := c.encodeURL("/api/topom/health/%s", c.xauth)
+	var args []string
+	if probe {
+		args = append(args, "probe=1")
+	}
+	if len(gids) != 0 {
+		values := make([]string, 0, len(gids))
+		for _, gid := range gids {
+			values = append(values, strconv.Itoa(gid))
+		}
+		args = append(args, "gid="+strings.Join(values, ","))
+	}
+	if len(args) != 0 {
+		url += "?" + strings.Join(args, "&")
+	}
+	h := &Health{}
+	if err := rpc.ApiGetJson(url, h); err != nil {
+		return nil, err
+	}
+	return h, nil
 }
 
 func (c *ApiClient) Slots() ([]*models.Slot, error) {

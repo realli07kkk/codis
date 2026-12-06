@@ -264,7 +264,21 @@ func (c *Client) Shutdown() error {
 }
 
 func (c *Client) Info() (map[string]string, error) {
-	text, err := replyString(c.Do("INFO"))
+	reply, err := c.Do("INFO")
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	return parseInfoReply(reply)
+}
+
+// InfoOnly returns the parsed INFO reply without the extra CONFIG GET
+// maxmemory round trip. Use InfoFull when the maxmemory setting is needed.
+func (c *Client) InfoOnly() (map[string]string, error) {
+	return c.Info()
+}
+
+func parseInfoReply(reply any) (map[string]string, error) {
+	text, err := replyString(reply)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -304,29 +318,45 @@ func (c *Client) InfoKeySpace() (map[int]string, error) {
 }
 
 func (c *Client) InfoFull() (map[string]string, error) {
-	if info, err := c.Info(); err != nil {
+	// INFO and CONFIG GET are independent, so send them in a single pipeline
+	// and read both replies after one round trip.
+	if err := c.Send("INFO"); err != nil {
 		return nil, errors.Trace(err)
-	} else {
-		host := info["master_host"]
-		port := info["master_port"]
-		if host != "" || port != "" {
-			info["master_addr"] = net.JoinHostPort(host, port)
-		}
-		r, err := c.Do("CONFIG", "GET", "maxmemory")
-		if err != nil {
-			return nil, errors.Trace(err)
-		}
-		p, err := replyValues(r)
-		if err != nil || len(p) != 2 {
-			return nil, errors.Errorf("invalid response = %v", r)
-		}
-		v, err := replyInt(p[1])
-		if err != nil {
-			return nil, errors.Errorf("invalid response = %v", r)
-		}
-		info["maxmemory"] = strconv.Itoa(v)
-		return info, nil
 	}
+	if err := c.Send("CONFIG", "GET", "maxmemory"); err != nil {
+		return nil, errors.Trace(err)
+	}
+	if err := c.Flush(); err != nil {
+		return nil, errors.Trace(err)
+	}
+	infoReply, err := c.Receive()
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	configReply, err := c.Receive()
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+
+	info, err := parseInfoReply(infoReply)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	host := info["master_host"]
+	port := info["master_port"]
+	if host != "" || port != "" {
+		info["master_addr"] = net.JoinHostPort(host, port)
+	}
+	p, err := replyValues(configReply)
+	if err != nil || len(p) != 2 {
+		return nil, errors.Errorf("invalid response = %v", configReply)
+	}
+	v, err := replyInt(p[1])
+	if err != nil {
+		return nil, errors.Errorf("invalid response = %v", configReply)
+	}
+	info["maxmemory"] = strconv.Itoa(v)
+	return info, nil
 }
 
 func (c *Client) SetMaster(master string) error {
@@ -458,13 +488,20 @@ func (c *Client) Role() (string, error) {
 
 var ErrClosedPool = errors.New("use of closed redis pool")
 
+// defaultMaxIdlePerAddr bounds the idle clients the pool keeps for a single
+// address. Connections beyond it are closed instead of pooled, so a burst of
+// concurrent control-plane calls cannot leave an unbounded number of idle TCP
+// connections (and server-side client slots) behind.
+const defaultMaxIdlePerAddr = 16
+
 type Pool struct {
 	mu sync.Mutex
 
 	auth RedisAuthIdentity
 	pool map[string]*list.List
 
-	timeout time.Duration
+	timeout        time.Duration
+	maxIdlePerAddr int
 
 	exit struct {
 		C chan struct{}
@@ -480,7 +517,8 @@ func NewPool(auth string, timeout time.Duration) *Pool {
 func NewPoolWithAuthIdentity(auth RedisAuthIdentity, timeout time.Duration) *Pool {
 	p := &Pool{
 		auth: auth, timeout: timeout,
-		pool: make(map[string]*list.List),
+		maxIdlePerAddr: defaultMaxIdlePerAddr,
+		pool:           make(map[string]*list.List),
 	}
 	p.exit.C = make(chan struct{})
 
@@ -576,14 +614,18 @@ func (p *Pool) PutClient(c *Client) {
 	defer p.mu.Unlock()
 	if !c.isRecyclable() || p.closed {
 		c.Close()
-	} else {
-		cache := p.pool[c.Addr]
-		if cache == nil {
-			cache = list.New()
-			p.pool[c.Addr] = cache
-		}
-		cache.PushFront(c)
+		return
 	}
+	cache := p.pool[c.Addr]
+	if cache == nil {
+		cache = list.New()
+		p.pool[c.Addr] = cache
+	}
+	if p.maxIdlePerAddr > 0 && cache.Len() >= p.maxIdlePerAddr {
+		c.Close()
+		return
+	}
+	cache.PushFront(c)
 }
 
 func (p *Pool) Info(addr string) (_ map[string]string, err error) {

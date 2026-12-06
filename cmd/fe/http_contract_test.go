@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -107,9 +106,11 @@ func TestFEReverseProxyRoutesAndForwarding(t *testing.T) {
 		"":       host,
 		"broken": "not-a-host-port",
 	}})
+	t.Cleanup(func() { _ = r.Close() })
+
+	feWaitFor(t, "the first published snapshot", func() bool { return r.GetProxy("alpha") != nil })
 
 	names := r.GetNames()
-	sort.Strings(names)
 	if len(names) != 2 || names[0] != "alpha" || names[1] != "broken" {
 		t.Fatalf("names = %v, want [alpha broken]", names)
 	}
@@ -277,16 +278,24 @@ func TestCodisFEStaticAndProxyHTTPContract(t *testing.T) {
 		return resp.StatusCode, resp.Header, string(b)
 	}
 
-	// The reverse proxy map is populated lazily by /list. Check the
-	// unprimed behavior first, then prime it so the subtests below do not
-	// depend on execution order.
-	status, _, body := request(t, "GET", "/api/topom/model?forward=fe-test")
-	if status != http.StatusForbidden {
-		t.Fatalf("unprimed reverse proxy status = %d, body = %q", status, body)
-	}
-	status, _, body = request(t, "GET", "/list")
-	if status != http.StatusOK {
-		t.Fatalf("prime reverse proxy via /list: status = %d, body = %q", status, body)
+	// Discovery runs in a background goroutine now (O1), so the dashboard is
+	// routable without any priming request. Poll the forward route until the
+	// first background snapshot is published: the old implementation only
+	// populated the route table from inside /list, which is exactly the
+	// request-path coupling this milestone removes.
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		status, _, body := request(t, "GET", "/api/topom/model?forward=fe-test")
+		if status == http.StatusOK {
+			if !strings.Contains(body, "GET /api/topom/model?forward=fe-test") {
+				t.Fatalf("forwarded body = %q", body)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("background discovery never published the route: status = %d, body = %q", status, body)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	t.Run("static index at root", func(t *testing.T) {

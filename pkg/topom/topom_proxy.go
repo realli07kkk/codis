@@ -12,6 +12,8 @@ import (
 )
 
 func (s *Topom) CreateProxy(addr string) error {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ctx, err := s.newContext()
@@ -43,6 +45,8 @@ func (s *Topom) CreateProxy(addr string) error {
 }
 
 func (s *Topom) OnlineProxy(addr string) error {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ctx, err := s.newContext()
@@ -76,6 +80,8 @@ func (s *Topom) OnlineProxy(addr string) error {
 }
 
 func (s *Topom) RemoveProxy(token string, force bool) error {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ctx, err := s.newContext()
@@ -123,9 +129,37 @@ func (s *Topom) newProxyClient(p *models.Proxy) *proxy.ApiClient {
 	return c
 }
 
+// nextDispatchVersion returns the (DispatchEpoch, DispatchSeq) stamped on a
+// new FillSlots dispatch intent. Callers must hold s.mu.
+//
+// DispatchEpoch is the CreateRevision of the persistent /topom lock this
+// Dashboard holds, so two Dashboard tenures can never share an epoch. It is
+// only meaningful while online; a Topom with no lock emits an unversioned
+// (0, 0) intent, which proxies accept only before they have a watermark.
+func (s *Topom) nextDispatchVersion() (epoch, seq int64) {
+	s.dispatchSeq++
+	if s.lock == nil {
+		return 0, 0
+	}
+	return s.lock.CreateRevision, s.dispatchSeq
+}
+
+// stampDispatchVersion writes one dispatch version onto a per-proxy slot
+// slice. Each proxy gets its own models.Slot copies from ctx.toSlotSlice, so
+// they can be stamped in place without sharing state across the fan-out.
+func stampDispatchVersion(slots []*models.Slot, epoch, seq int64) {
+	for _, m := range slots {
+		m.DispatchEpoch = epoch
+		m.DispatchSeq = seq
+	}
+}
+
 func (s *Topom) reinitProxy(ctx *context, p *models.Proxy, c *proxy.ApiClient) error {
 	log.Warnf("proxy-[%s] reinit:\n%s", p.Token, p.Encode())
-	if err := c.FillSlots(ctx.toSlotSlice(ctx.slots, p)...); err != nil {
+	epoch, seq := s.nextDispatchVersion()
+	slots := ctx.toSlotSlice(ctx.slots, p)
+	stampDispatchVersion(slots, epoch, seq)
+	if err := c.FillSlots(slots...); err != nil {
 		log.ErrorErrorf(err, "proxy-[%s] fillslots failed", p.Token)
 		return errors.Errorf("proxy-[%s] fillslots failed", p.Token)
 	}
@@ -158,11 +192,17 @@ func (s *Topom) resyncSlotMappings(ctx *context, slots ...*models.SlotMapping) e
 	if len(slots) == 0 {
 		return nil
 	}
+	// One dispatch intent for the whole batch, fanned out to every proxy with
+	// the same version so a proxy that missed an earlier push can use the
+	// per-slot (epoch, seq) watermarks to reject a late replay.
+	epoch, seq := s.nextDispatchVersion()
 	var fut sync2.Future
 	for _, p := range ctx.proxy {
 		fut.Add()
 		go func(p *models.Proxy) {
-			err := s.newProxyClient(p).FillSlots(ctx.toSlotSlice(slots, p)...)
+			push := ctx.toSlotSlice(slots, p)
+			stampDispatchVersion(push, epoch, seq)
+			err := s.newProxyClient(p).FillSlots(push...)
 			if err != nil {
 				log.ErrorErrorf(err, "proxy-[%s] resync slots failed", p.Token)
 			}

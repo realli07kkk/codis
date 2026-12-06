@@ -28,16 +28,64 @@ import (
 	"github.com/CodisLabs/codis/pkg/utils/sync2/atomic2"
 )
 
+// Lock ordering (single, acyclic):
+//
+//	topoWriteMu → mu → cache.hooks (a list.List, mutated with mu held)
+//
+// topoWriteMu serializes topology writes only: slot, group, proxy and sentinel
+// mutations of the persistent topology, and the sentinel-driven master switch
+// (SwitchMasters) that rewrites a group. It is always acquired before mu and is
+// never taken by a reader, by a stats collection, by RDB analysis, by PITR, by
+// the data-integration console or by the slot-migration loop, so a slow
+// topology write never blocks those and they never serialize behind it.
+//
+// mu is the state mutex of the object: it guards the mutable cache, the stats
+// maps, ha.masters, aclSync, online/closed and every store call. It is held for
+// the whole body of a write method (which is what makes a write-then-publish
+// sequence linearizable), and no other lock may be acquired while holding it.
+//
+// The per-context ctx.hosts mutex (context.go) is leaf-level and is never held
+// while acquiring either Topom mutex.
+//
+// Readers of the read-only APIs (Stats, Slots, Overview, GetACL,
+// hotKeyCacheFanoutTargets, codisTopologySnapshot) take no mutex at all: they
+// load the immutable snapshot published in topo/statsView with one atomic load.
 type Topom struct {
+	// topoWriteMu serializes topology writes; see the lock ordering above.
+	topoWriteMu sync.Mutex
+
 	mu sync.Mutex
+
+	// topo is the published immutable topology snapshot read by the lock-free
+	// read APIs. It is rebuilt and swapped while mu is held
+	// (publishTopoSnapshot), so a reader always observes a complete topology.
+	topo atomic.Pointer[topoSnapshot]
+
+	// statsView is the published immutable view of the collected stats;
+	// publishStatsView rebuilds it while mu is held.
+	statsView atomic.Pointer[statsSnapshot]
+
+	// closedFlag and onlineFlag mirror closed/online for readers that must not
+	// take mu (the HTTP layer, IsClosed/IsOnline, the read-only APIs). They are
+	// always written under mu, in the same critical section as the field they
+	// mirror, so a lock-free reader sees either the old or the new state and
+	// can never observe an online topom as closed or vice versa.
+	closedFlag atomic.Bool
+	onlineFlag atomic.Bool
 
 	xauth string
 	model *models.Topom
 	store *models.Store
 	// lock is the persistent topom lock this process holds, nil while the
 	// topom is not online. It is guarded by mu.
-	lock  *models.LockOwnership
-	cache struct {
+	lock *models.LockOwnership
+	// dispatchSeq is the per-process D4 dispatch counter. It is incremented
+	// once for every new FillSlots dispatch intent (including Prepared, the
+	// timeout rollback to Preparing, Migrating, Finished and the group-only
+	// GroupPromote resync) and guarded by mu. It starts at 0; the first
+	// stamped intent is 1.
+	dispatchSeq int64
+	cache       struct {
 		hooks list.List
 		slots []*models.SlotMapping
 		group map[int]*models.Group
@@ -85,6 +133,23 @@ type Topom struct {
 
 		servers map[string]*RedisStats
 		proxies map[string]*ProxyStats
+
+		// maxmemory caches the CONFIG GET maxmemory value of every server so
+		// the periodic refresh pays that second round trip at most once per
+		// statsMaxmemoryPeriod. Guarded by mu.
+		maxmemory struct {
+			at  map[string]time.Time
+			val map[string]string
+		}
+
+		// collecting marks the servers whose collection from an earlier cycle
+		// is still running, so a hung node cannot stack one goroutine per
+		// refresh cycle. Guarded by mu.
+		collecting map[string]bool
+
+		// clients keeps the warm per-server connection used by the periodic
+		// collection; see collectRedisStats. Guarded by mu.
+		clients map[string]*redis.Client
 	}
 
 	rdbAnalysis *RDBAnalysisManager
@@ -138,6 +203,13 @@ func New(client models.Client, config *Config) (*Topom, error) {
 	s.stats.redisp = redis.NewPoolWithAuthIdentity(config.BackendAuthIdentity(), time.Second*5)
 	s.stats.servers = make(map[string]*RedisStats)
 	s.stats.proxies = make(map[string]*ProxyStats)
+	s.stats.maxmemory.at = make(map[string]time.Time)
+	s.stats.maxmemory.val = make(map[string]string)
+	s.stats.collecting = make(map[string]bool)
+	s.stats.clients = make(map[string]*redis.Client)
+	// Publish the empty stats view so Stats() never has to fall back to a nil
+	// view (its JSON shape must stay "{}" instead of "null").
+	s.publishStatsView()
 	s.rdbAnalysis = NewRDBAnalysisManager(config)
 	s.pitr = NewPitrManager(config)
 	s.dataMigration = newDataMigrationManager(config, s)
@@ -189,6 +261,7 @@ func (s *Topom) Close() error {
 		return nil
 	}
 	s.closed = true
+	s.closedFlag.Store(true)
 	defer close(s.closeDone)
 	close(s.exit.C)
 
@@ -212,6 +285,10 @@ func (s *Topom) Close() error {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for addr, c := range s.stats.clients {
+		c.Close()
+		delete(s.stats.clients, addr)
+	}
 	for _, p := range []*redis.Pool{
 		s.action.redisp, s.stats.redisp, s.ha.redisp,
 	} {
@@ -246,6 +323,7 @@ func (s *Topom) releaseLock() error {
 	}
 	s.lock = nil
 	s.online = false
+	s.onlineFlag.Store(false)
 	return s.store.ReleaseLock(owner)
 }
 
@@ -267,6 +345,7 @@ func (s *Topom) Start(routines bool) error {
 		// failure below can always clean up with this revision.
 		s.lock = owner
 		s.online = true
+		s.onlineFlag.Store(true)
 	}
 
 	if !routines {
@@ -279,17 +358,23 @@ func (s *Topom) Start(routines bool) error {
 		}
 		return err
 	}
+	// Publish the freshly loaded topology so the read-only APIs are lock-free
+	// from the first request on.
+	s.publishTopoSnapshot()
 	s.rewatchSentinels(ctx.sentinel.Servers)
 
-	s.startPeriodic("topom redis stats refresh", time.Second, func() {
-		w, _ := s.RefreshRedisStats(time.Second)
+	period := s.statsRefreshPeriod()
+	timeout := s.statsCollectTimeout()
+
+	s.startPeriodic("topom redis stats refresh", period, func() {
+		w, _ := s.RefreshRedisStats(timeout)
 		if w != nil {
 			w.Wait()
 		}
 	})
 
-	s.startPeriodic("topom proxy stats refresh", time.Second, func() {
-		w, _ := s.RefreshProxyStats(time.Second)
+	s.startPeriodic("topom proxy stats refresh", period, func() {
+		w, _ := s.RefreshProxyStats(timeout)
 		if w != nil {
 			w.Wait()
 		}
@@ -377,6 +462,31 @@ func (s *Topom) XAuth() string {
 	return s.xauth
 }
 
+// statsRefreshPeriodMin is the floor of the configured stats refresh cadence,
+// so a mistyped value cannot turn the periodic refresh into a busy loop.
+const statsRefreshPeriodMin = 100 * time.Millisecond
+
+// statsRefreshPeriod is the configured Dashboard stats refresh cadence. A
+// zero value (an older config file without the key) keeps the 1s default.
+func (s *Topom) statsRefreshPeriod() time.Duration {
+	d := s.config.StatsRefreshPeriod.Duration()
+	switch {
+	case d <= 0:
+		return time.Second
+	case d < statsRefreshPeriodMin:
+		return statsRefreshPeriodMin
+	default:
+		return d
+	}
+}
+
+// statsCollectTimeout is the per-node budget of one stats collection. It never
+// drops below one second: lowering the refresh cadence for fast failover must
+// not report a transiently slow but healthy node as faulty.
+func (s *Topom) statsCollectTimeout() time.Duration {
+	return max(s.statsRefreshPeriod(), time.Second)
+}
+
 func (s *Topom) Model() *models.Topom {
 	return s.model
 }
@@ -388,9 +498,16 @@ func (s *Topom) newContext() (*context, error) {
 		return nil, ErrClosedTopom
 	}
 	if s.online {
-		if err := s.refillCache(); err != nil {
+		if changed, err := s.refillCache(); err != nil {
 			return nil, err
 		} else {
+			if changed {
+				// The cache just converged with the coordinator (initial load,
+				// Reload, or a dirty entry re-read after a failed write):
+				// republish so the lock-free readers see what the re-read
+				// converged to.
+				s.publishTopoSnapshot()
+			}
 			ctx := &context{}
 			ctx.slots = s.cache.slots
 			ctx.group = s.cache.group
@@ -407,49 +524,49 @@ func (s *Topom) newContext() (*context, error) {
 	}
 }
 
+// Stats renders the topology and the collected stats. It is lock-free: the
+// topology comes from the published immutable snapshot and the stats from the
+// published stats view, so a slow topology write cannot delay it.
 func (s *Topom) Stats() (*Stats, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	ctx, err := s.newContext()
+	snap, err := s.readTopoSnapshot()
 	if err != nil {
 		return nil, err
 	}
+	view := s.readStatsView()
 
 	stats := &Stats{}
-	stats.Closed = s.closed
+	stats.Closed = s.closedFlag.Load()
 
-	stats.Slots = ctx.slots
+	stats.Slots = snap.slots
 
-	stats.Group.Models = models.SortGroup(ctx.group)
+	stats.Group.Models = models.SortGroup(snap.group)
 	stats.Group.Stats = map[string]*RedisStats{}
-	for _, g := range ctx.group {
+	for _, g := range snap.group {
 		for _, x := range g.Servers {
-			if v := s.stats.servers[x.Addr]; v != nil {
+			if v := view.servers[x.Addr]; v != nil {
 				stats.Group.Stats[x.Addr] = v
 			}
 		}
 	}
 
-	stats.Proxy.Models = models.SortProxy(ctx.proxy)
-	stats.Proxy.Stats = s.stats.proxies
+	stats.Proxy.Models = models.SortProxy(snap.proxy)
+	stats.Proxy.Stats = view.proxies
 
 	stats.SlotAction.Interval = s.action.interval.Int64()
 	stats.SlotAction.Disabled = s.action.disabled.Bool()
 	stats.SlotAction.Progress.Status = s.action.progress.status.Load().(string)
 	stats.SlotAction.Executor = s.action.executor.Int64()
 
-	stats.HA.Model = ctx.sentinel
+	stats.HA.Model = snap.sentinel
 	stats.HA.Stats = map[string]*RedisStats{}
-	for _, server := range ctx.sentinel.Servers {
-		if v := s.stats.servers[server]; v != nil {
+	for _, server := range snap.sentinel.Servers {
+		if v := view.servers[server]; v != nil {
 			stats.HA.Stats[server] = v
 		}
 	}
 	stats.HA.Masters = make(map[string]string)
-	if s.ha.masters != nil {
-		for gid, addr := range s.ha.masters {
-			stats.HA.Masters[strconv.Itoa(gid)] = addr
-		}
+	for gid, addr := range view.masters {
+		stats.HA.Masters[strconv.Itoa(gid)] = addr
 	}
 	return stats, nil
 }
@@ -491,16 +608,16 @@ func (s *Topom) Config() *Config {
 	return s.config
 }
 
+// IsOnline reports whether the topom holds the product lock. It is lock-free:
+// the HTTP layer and the periodic loops call it on every tick, and it must not
+// queue behind a slow topology write.
 func (s *Topom) IsOnline() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.online && !s.closed
+	return s.onlineFlag.Load() && !s.closedFlag.Load()
 }
 
+// IsClosed reports whether the topom is shutting down, lock-free; see IsOnline.
 func (s *Topom) IsClosed() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.closed
+	return s.closedFlag.Load()
 }
 
 // Done returns a channel that is closed when the topom starts shutting down.
@@ -527,24 +644,30 @@ func (s *Topom) SetSlotActionDisabled(value bool) {
 	log.Warnf("set action disabled = %t", value)
 }
 
+// Slots renders every slot from the published snapshot, lock-free.
 func (s *Topom) Slots() ([]*models.Slot, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	ctx, err := s.newContext()
+	snap, err := s.readTopoSnapshot()
 	if err != nil {
 		return nil, err
 	}
-	return ctx.toSlotSlice(ctx.slots, nil), nil
+	return snap.toSlotSlice(nil), nil
 }
 
+// Reload re-reads the whole topology from the coordinator and publishes it.
+//
+// The refresh is best effort, exactly like the previous dirty-only version: a
+// store failure is logged here and surfaces on the next context that needs the
+// missing part (the cache keeps the dirty entry), while the read-only APIs keep
+// serving the last complete snapshot instead of a partial one.
 func (s *Topom) Reload() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.newContext()
-	if err != nil {
+	if _, err := s.newContext(); err != nil {
 		return err
 	}
-	defer s.dirtyCacheAll()
+	s.dirtyCacheAll()
+	_, _ = s.newContext()
+	s.publishTopoSnapshot()
 	return nil
 }
 

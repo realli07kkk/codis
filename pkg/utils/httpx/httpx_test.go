@@ -6,10 +6,12 @@ package httpx
 import (
 	"bytes"
 	"compress/gzip"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/CodisLabs/codis/pkg/utils/log"
@@ -219,6 +221,138 @@ func TestGzip(t *testing.T) {
 			t.Fatalf("body was not plain text")
 		}
 	})
+}
+
+func decodeGzipBody(t *testing.T, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	zr, err := gzip.NewReader(bytes.NewReader(rec.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("gzip reader: %v", err)
+	}
+	defer zr.Close()
+	got, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatalf("read gzip body: %v", err)
+	}
+	return string(got)
+}
+
+// TestGzipShortBody covers the "OK" style response: the pooled writer must
+// still emit a valid gzip stream that round-trips the original bytes.
+func TestGzipShortBody(t *testing.T) {
+	const body = "OK"
+	h := Chain(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		_, _ = io.WriteString(w, body)
+	}), Gzip())
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if got := rec.Header().Get("Content-Encoding"); got != "gzip" {
+		t.Fatalf("Content-Encoding = %q", got)
+	}
+	if got := decodeGzipBody(t, rec); got != body {
+		t.Fatalf("decoded body = %q, want %q", got, body)
+	}
+}
+
+// TestGzipHeaderOnly verifies a handler that writes only a status line still
+// produces a valid (empty) gzip stream, matching the pre-pool behaviour.
+func TestGzipHeaderOnly(t *testing.T) {
+	h := Chain(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}), Gzip())
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	if got := decodeGzipBody(t, rec); got != "" {
+		t.Fatalf("decoded body = %q, want empty", got)
+	}
+}
+
+// TestGzipConcurrentReuse exercises the shared sync.Pool from many goroutines
+// so `go test -race` proves writers are never handed out twice at once and
+// that Reset(io.Discard) does not leak one response into another.
+func TestGzipConcurrentReuse(t *testing.T) {
+	const workers, iterations = 32, 20
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*iterations)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				body := strings.Repeat(fmt.Sprintf("worker-%d-iter-%d;", w, i), 1+i%7)
+				h := Chain(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+					_, _ = io.WriteString(rw, body)
+				}), Gzip())
+				req := httptest.NewRequest("GET", "/", nil)
+				req.Header.Set("Accept-Encoding", "gzip")
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+
+				zr, err := gzip.NewReader(bytes.NewReader(rec.Body.Bytes()))
+				if err != nil {
+					errs <- fmt.Errorf("worker %d iter %d: gzip reader: %w", w, i, err)
+					return
+				}
+				got, err := io.ReadAll(zr)
+				_ = zr.Close()
+				if err != nil {
+					errs <- fmt.Errorf("worker %d iter %d: read: %w", w, i, err)
+					return
+				}
+				if string(got) != body {
+					errs <- fmt.Errorf("worker %d iter %d: body mismatch (got %q want %q)", w, i, got, body)
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+}
+
+func benchmarkGzipBody() string {
+	return strings.Repeat(`{"revision":7,"slots":[1,2,3],"name":"codis"}`, 64)
+}
+
+// BenchmarkGzipPooled is the middleware path after S3.
+func BenchmarkGzipPooled(b *testing.B) {
+	body := benchmarkGzipBody()
+	h := Chain(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		_, _ = io.WriteString(w, body)
+	}), Gzip())
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+	}
+}
+
+// BenchmarkGzipUnpooled is the pre-S3 path: a fresh gzip.Writer per response.
+func BenchmarkGzipUnpooled(b *testing.B) {
+	body := benchmarkGzipBody()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rec := httptest.NewRecorder()
+		gz := gzip.NewWriter(rec)
+		_, _ = io.WriteString(gz, body)
+		_ = gz.Close()
+	}
 }
 
 func TestContentType(t *testing.T) {

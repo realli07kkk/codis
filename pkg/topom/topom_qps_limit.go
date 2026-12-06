@@ -25,12 +25,15 @@ type ProxyQPSLimitUpdateRequest struct {
 	Limit int64 `json:"limit"`
 }
 
+// GetProxyQPSLimit renders the current limit from the published topology
+// snapshot, lock-free, so it does not queue behind a slow topology write. The
+// sync status still probes every proxy over HTTP, which takes no state mutex.
 func (s *Topom) GetProxyQPSLimit() (*ProxyQPSLimitView, error) {
-	config, proxies, err := s.snapshotProxyQPSLimit()
+	snap, err := s.readTopoSnapshot()
 	if err != nil {
 		return nil, err
 	}
-	return newProxyQPSLimitView(config, s.proxyQPSLimitSyncStatus(proxies, config)), nil
+	return newProxyQPSLimitView(snap.proxyQPSLimit, s.proxyQPSLimitSyncStatus(snap.proxy, snap.proxyQPSLimit)), nil
 }
 
 func (s *Topom) UpdateProxyQPSLimit(req *ProxyQPSLimitUpdateRequest) (*ProxyQPSLimitView, error) {
@@ -55,37 +58,12 @@ func (s *Topom) UpdateProxyQPSLimit(req *ProxyQPSLimitUpdateRequest) (*ProxyQPSL
 	return newProxyQPSLimitView(config, "ready"), nil
 }
 
-func (s *Topom) snapshotProxyQPSLimit() (*models.ProxyQPSLimit, map[string]*models.Proxy, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	ctx, err := s.newContext()
-	if err != nil {
-		return nil, nil, err
-	}
-	config := cloneProxyQPSLimit(ctx.proxyQPSLimit)
-	proxies := cloneProxyQPSLimitProxies(ctx.proxy)
-	return config, proxies, nil
-}
-
 func cloneProxyQPSLimit(config *models.ProxyQPSLimit) *models.ProxyQPSLimit {
 	if config == nil {
 		return nil
 	}
 	cp := *config
 	return &cp
-}
-
-func cloneProxyQPSLimitProxies(input map[string]*models.Proxy) map[string]*models.Proxy {
-	proxies := make(map[string]*models.Proxy, len(input))
-	for token, p := range input {
-		if p == nil {
-			continue
-		}
-		cp := *p
-		proxies[token] = &cp
-	}
-	return proxies
 }
 
 func (s *Topom) buildProxyQPSLimit(current *models.ProxyQPSLimit, req *ProxyQPSLimitUpdateRequest) (*models.ProxyQPSLimit, error) {

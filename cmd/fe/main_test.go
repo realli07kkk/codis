@@ -511,20 +511,18 @@ func TestFEDynamicLoaderKeepsLastAddressOnReadFailure(t *testing.T) {
 func TestFEReverseProxyKeepsLastSnapshotOnReloadFailure(t *testing.T) {
 	loader := &feScriptedLoader{routes: map[string]string{"alpha": "127.0.0.1:18080"}}
 	r := NewReverseProxy(loader)
+	t.Cleanup(func() { _ = r.Close() })
 
-	names := r.GetNames()
-	if len(names) != 1 || names[0] != "alpha" {
-		t.Fatalf("names = %v, want [alpha]", names)
-	}
+	feWaitFor(t, "the first published snapshot", func() bool { return r.GetProxy("alpha") != nil })
 
 	loader.mu.Lock()
 	loader.failures, loader.err = -1, errors.New("etcd list /codis3: context deadline exceeded")
 	loader.mu.Unlock()
-	r.Lock()
-	r.loadAt = time.Time{}
-	r.Unlock()
+	// One explicit refresh stands in for the ticker firing; the 5s timer is
+	// exercised by TestFEReverseProxyRefreshesInTheBackground.
+	r.refresh()
 
-	names = r.GetNames()
+	names := r.GetNames()
 	if len(names) != 1 || names[0] != "alpha" {
 		t.Fatalf("names after a failed reload = %v, want the previous [alpha]", names)
 	}

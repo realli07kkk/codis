@@ -4,8 +4,11 @@
 package topom
 
 import (
+	"bufio"
 	"cmp"
+	"container/heap"
 	stdcontext "context"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"math"
@@ -35,11 +38,14 @@ const (
 	RDBAnalysisStatusError    = "error"
 	RDBAnalysisStatusCanceled = "canceled"
 
-	rdbAnalysisDefaultTopN        = 20
-	rdbAnalysisDefaultMaxDepth    = 3
-	rdbAnalysisMaxDepth           = 16
-	rdbAnalysisSnapshotInterval   = 128
-	rdbAnalysisMultipartMemoryMax = 32 << 20
+	rdbAnalysisDefaultTopN      = 20
+	rdbAnalysisDefaultMaxDepth  = 3
+	rdbAnalysisMaxDepth         = 16
+	rdbAnalysisProgressInterval = 128
+	// rdbAnalysisReadBufferSize is the D1c read buffer used by parseJob. The
+	// decoder wraps its reader in its own small bufio.Reader, so handing it a
+	// large buffered reader is what turns the OS reads into 4 MiB chunks.
+	rdbAnalysisReadBufferSize = 4 << 20
 )
 
 type RDBAnalysisOptions struct {
@@ -100,6 +106,12 @@ type RDBAnalysisJob struct {
 	cancel  stdcontext.CancelFunc
 	path    string
 	cleanup bool
+	// reader is set only for jobs whose payload is streamed (uploaded multipart
+	// body or a remote-fetch HTTP body); such jobs never hit the disk.
+	reader io.ReadCloser
+	// maxBytes, when positive, caps a streamed reader and makes parseJob report
+	// an "exceeds max size" error once the payload goes past the limit.
+	maxBytes int64
 }
 
 func (j *RDBAnalysisJob) Snapshot() *RDBAnalysisJob {
@@ -117,6 +129,8 @@ func (j *RDBAnalysisJob) Snapshot() *RDBAnalysisJob {
 	x.cancel = nil
 	x.path = ""
 	x.cleanup = false
+	x.reader = nil
+	x.maxBytes = 0
 	return &x
 }
 
@@ -130,20 +144,40 @@ func (j *RDBAnalysisJob) setStatus(status string, err error) {
 	}
 }
 
+// updateProgress publishes only the lightweight counters while a job runs. The
+// summaries are exported once by updateSnapshot when the parse loop ends, so
+// progress reporting never pays for a full export.
+func (j *RDBAnalysisJob) updateProgress(snapshot *rdbAnalysisSnapshot) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.applyProgressLocked(snapshot)
+}
+
+// updateSnapshot publishes the final summaries. It is only called when the job
+// finishes parsing.
 func (j *RDBAnalysisJob) updateSnapshot(snapshot *rdbAnalysisSnapshot) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	j.applyProgressLocked(snapshot)
+	j.TypeSummary = snapshot.typeSummary()
+	j.DBSummary = snapshot.dbSummary()
+	j.TopBigKeys = snapshot.topBigKeys.export()
+	j.TopHotKeys = snapshot.topHotKeys.export()
+	j.PrefixSummary = snapshot.prefixSummary()
+	j.FlameGraph = snapshot.flameRoot.export()
+	if j.FileSize <= 0 {
+		// Streamed payloads have no known length up front (chunked remote
+		// fetch or a multipart file part); publish the decoded byte count.
+		j.FileSize = snapshot.bytesRead
+	}
+}
+
+func (j *RDBAnalysisJob) applyProgressLocked(snapshot *rdbAnalysisSnapshot) {
 	j.UpdatedAt = time.Now()
 	j.BytesRead = snapshot.bytesRead
 	j.ObjectsRead = snapshot.objectsRead
 	j.DBCount = len(snapshot.dbSet)
 	j.TotalSize = snapshot.totalSize
-	j.TypeSummary = snapshot.typeSummary()
-	j.DBSummary = snapshot.dbSummary()
-	j.TopBigKeys = append([]RDBAnalysisKeyEntry(nil), snapshot.topBigKeys...)
-	j.TopHotKeys = append([]RDBAnalysisKeyEntry(nil), snapshot.topHotKeys...)
-	j.PrefixSummary = snapshot.prefixSummary()
-	j.FlameGraph = snapshot.flameRoot.export()
 }
 
 type RDBAnalysisManager struct {
@@ -226,32 +260,85 @@ func (m *RDBAnalysisManager) StartWorkspace(path string, options RDBAnalysisOpti
 	return m.startJob("workspace:"+rel, abs, st.Size(), false, options)
 }
 
-func (m *RDBAnalysisManager) StartUpload(filename string, reader io.Reader, options RDBAnalysisOptions) (*RDBAnalysisJob, error) {
-	if err := os.MkdirAll(filepath.Join(m.workspace, "uploads"), 0755); err != nil {
-		return nil, errors.Trace(err)
-	}
+func rdbAnalysisUploadName(filename string) string {
 	name := filepath.Base(filename)
 	if name == "." || name == string(filepath.Separator) {
-		name = "upload.rdb"
+		return "upload.rdb"
 	}
+	return name
+}
+
+// spillUpload writes reader to exactly one controlled file under uploads/ and
+// enforces the same max upload size as the streaming parser. It is used by the
+// legacy file-before-options upload order, where the options are not known yet
+// and the payload therefore has to be held somewhere until they arrive.
+func (m *RDBAnalysisManager) spillUpload(filename string, reader io.Reader) (path, name string, size int64, err error) {
+	if err = os.MkdirAll(filepath.Join(m.workspace, "uploads"), 0755); err != nil {
+		return "", "", 0, errors.Trace(err)
+	}
+	name = rdbAnalysisUploadName(filename)
 	tmp, err := os.CreateTemp(filepath.Join(m.workspace, "uploads"), "rdb-analysis-*.rdb")
 	if err != nil {
-		return nil, errors.Trace(err)
+		return "", "", 0, errors.Trace(err)
 	}
-	path := tmp.Name()
-	defer tmp.Close()
-
+	path = tmp.Name()
 	limited := &io.LimitedReader{R: reader, N: m.maxUpload + 1}
-	n, err := io.Copy(tmp, limited)
-	if err != nil {
+	n, copyErr := io.Copy(tmp, limited)
+	if closeErr := tmp.Close(); copyErr == nil && closeErr != nil {
+		copyErr = closeErr
+	}
+	if copyErr != nil {
 		os.Remove(path)
-		return nil, errors.Trace(err)
+		return "", "", 0, errors.Trace(copyErr)
 	}
 	if n > m.maxUpload {
 		os.Remove(path)
-		return nil, errors.Errorf("rdb upload exceeds max size %s", bytesize.Int64(m.maxUpload).HumanString())
+		return "", "", 0, errors.Errorf("rdb upload exceeds max size %s", bytesize.Int64(m.maxUpload).HumanString())
+	}
+	return path, name, n, nil
+}
+
+func (m *RDBAnalysisManager) StartUpload(filename string, reader io.Reader, options RDBAnalysisOptions) (*RDBAnalysisJob, error) {
+	path, name, n, err := m.spillUpload(filename, reader)
+	if err != nil {
+		return nil, err
 	}
 	return m.startJob("upload:"+name, path, n, true, options)
+}
+
+// startUploadStream parses a multipart file part directly. Nothing is written
+// to disk: the part is pumped through an in-memory pipe into the parse job and
+// the handler only returns once the body has been consumed.
+func (m *RDBAnalysisManager) startUploadStream(filename string, part io.Reader, options RDBAnalysisOptions) (*RDBAnalysisJob, error) {
+	name := rdbAnalysisUploadName(filename)
+	pr, pw := io.Pipe()
+	job, err := m.startStreamingJob("upload:"+name, pr, 0, 0, options)
+	if err != nil {
+		pw.Close()
+		return nil, err
+	}
+	limited := &io.LimitedReader{R: part, N: m.maxUpload + 1}
+	n, copyErr := io.Copy(pw, limited)
+	if copyErr != nil {
+		_ = pw.CloseWithError(copyErr)
+		if stderrors.Is(copyErr, io.ErrClosedPipe) {
+			// The parser stopped reading (invalid RDB, concurrency cancel,
+			// early parse error); surface the job so the caller polls it
+			// exactly like a normal parse failure. startStreamingJob already
+			// returned a snapshot.
+			return job, nil
+		}
+		m.Remove(job.ID)
+		return nil, errors.Trace(copyErr)
+	}
+	if n > m.maxUpload {
+		err := errors.Errorf("rdb upload exceeds max size %s", bytesize.Int64(m.maxUpload).HumanString())
+		_ = pw.CloseWithError(err)
+		m.Remove(job.ID)
+		return nil, err
+	}
+	_ = pw.Close()
+	return job, nil
 }
 
 func (m *RDBAnalysisManager) newRemoteFetchHTTPClient() *http.Client {
@@ -335,18 +422,33 @@ func (m *RDBAnalysisManager) Close() {
 }
 
 func (m *RDBAnalysisManager) startJob(source, path string, fileSize int64, cleanup bool, options RDBAnalysisOptions) (*RDBAnalysisJob, error) {
+	return m.startJobWithReader(source, path, nil, 0, fileSize, cleanup, options)
+}
+
+// startStreamingJob creates a job that parses reader directly. The job owns
+// the reader and closes it when parsing finishes or fails. maxBytes, when
+// positive, caps the streamed payload.
+func (m *RDBAnalysisManager) startStreamingJob(source string, reader io.ReadCloser, fileSize, maxBytes int64, options RDBAnalysisOptions) (*RDBAnalysisJob, error) {
+	return m.startJobWithReader(source, "", reader, maxBytes, fileSize, false, options)
+}
+
+func (m *RDBAnalysisManager) startJobWithReader(source, path string, reader io.ReadCloser, maxBytes, fileSize int64, cleanup bool, options RDBAnalysisOptions) (*RDBAnalysisJob, error) {
 	options = m.normalizeOptions(options)
-	if err := m.checkConcurrentLimit(); err != nil {
-		if cleanup {
+	cleanupOnError := func() {
+		if reader != nil {
+			_ = reader.Close()
+		}
+		if cleanup && path != "" {
 			_ = os.Remove(path)
 		}
+	}
+	if err := m.checkConcurrentLimit(); err != nil {
+		cleanupOnError()
 		return nil, err
 	}
 	id, err := newRDBAnalysisJobID()
 	if err != nil {
-		if cleanup {
-			_ = os.Remove(path)
-		}
+		cleanupOnError()
 		return nil, err
 	}
 
@@ -365,6 +467,8 @@ func (m *RDBAnalysisManager) startJob(source, path string, fileSize int64, clean
 		cancel:    cancel,
 		path:      path,
 		cleanup:   cleanup,
+		reader:    reader,
+		maxBytes:  maxBytes,
 	}
 	m.jobs[id] = job
 	m.pruneLocked()
@@ -498,13 +602,26 @@ func (m *RDBAnalysisManager) runJob(ctx stdcontext.Context, job *RDBAnalysisJob)
 }
 
 func (m *RDBAnalysisManager) parseJob(ctx stdcontext.Context, job *RDBAnalysisJob) error {
-	file, err := os.Open(job.path)
-	if err != nil {
-		return errors.Trace(err)
+	var source io.Reader
+	if job.reader != nil {
+		source = job.reader
+		defer job.reader.Close()
+	} else {
+		file, err := os.Open(job.path)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		defer file.Close()
+		source = file
 	}
-	defer file.Close()
+	var limiter *rdbAnalysisLimitReader
+	if job.maxBytes > 0 {
+		limiter = &rdbAnalysisLimitReader{r: source, remaining: job.maxBytes}
+		source = limiter
+	}
+	buffered := bufio.NewReaderSize(source, rdbAnalysisReadBufferSize)
 
-	decoder := parser.NewDecoder(file)
+	decoder := parser.NewDecoder(buffered)
 	snapshot, err := newRDBAnalysisSnapshot(job.Options)
 	if err != nil {
 		return err
@@ -516,8 +633,8 @@ func (m *RDBAnalysisManager) parseJob(ctx stdcontext.Context, job *RDBAnalysisJo
 		}
 		if snapshot.accept(object, now) {
 			snapshot.add(object, int64(decoder.GetReadCount()))
-			if snapshot.objectsRead%rdbAnalysisSnapshotInterval == 0 {
-				job.updateSnapshot(snapshot)
+			if snapshot.objectsRead%rdbAnalysisProgressInterval == 0 {
+				job.updateProgress(snapshot)
 			}
 		} else {
 			snapshot.bytesRead = int64(decoder.GetReadCount())
@@ -529,10 +646,40 @@ func (m *RDBAnalysisManager) parseJob(ctx stdcontext.Context, job *RDBAnalysisJo
 	if ctx.Err() != nil {
 		return nil
 	}
+	if limiter != nil && limiter.exceeded {
+		return errors.Errorf("rdb remote fetch exceeds max size %s", bytesize.Int64(m.maxUpload).HumanString())
+	}
 	if err != nil {
 		return errors.Trace(err)
 	}
 	return nil
+}
+
+// rdbAnalysisLimitReader caps a streamed payload. It only reports exceeded when
+// a byte past the limit actually arrives, so a payload of exactly the limit is
+// still accepted.
+type rdbAnalysisLimitReader struct {
+	r         io.Reader
+	remaining int64
+	exceeded  bool
+}
+
+func (l *rdbAnalysisLimitReader) Read(p []byte) (int, error) {
+	if l.remaining <= 0 {
+		var probe [1]byte
+		n, err := l.r.Read(probe[:])
+		if n > 0 {
+			l.exceeded = true
+			return 0, io.ErrUnexpectedEOF
+		}
+		return 0, err
+	}
+	if int64(len(p)) > l.remaining {
+		p = p[:l.remaining]
+	}
+	n, err := l.r.Read(p)
+	l.remaining -= int64(n)
+	return n, err
 }
 
 type rdbAnalysisSnapshot struct {
@@ -545,8 +692,9 @@ type rdbAnalysisSnapshot struct {
 	typeStats   map[string]*RDBAnalysisSummary
 	dbStats     map[int]*RDBAnalysisSummary
 	prefixStats map[string]*RDBAnalysisSummary
-	topBigKeys  []RDBAnalysisKeyEntry
-	topHotKeys  []RDBAnalysisKeyEntry
+	topBigKeys  *rdbAnalysisTopKeys
+	topHotKeys  *rdbAnalysisTopKeys
+	seq         int64
 	flameRoot   *rdbAnalysisFlameBuilder
 }
 
@@ -566,6 +714,8 @@ func newRDBAnalysisSnapshot(options RDBAnalysisOptions) (*rdbAnalysisSnapshot, e
 		typeStats:   make(map[string]*RDBAnalysisSummary),
 		dbStats:     make(map[int]*RDBAnalysisSummary),
 		prefixStats: make(map[string]*RDBAnalysisSummary),
+		topBigKeys:  newRDBAnalysisTopKeys(options.TopN, true),
+		topHotKeys:  newRDBAnalysisTopKeys(options.TopN, false),
 		flameRoot:   newRDBAnalysisFlameBuilder("root"),
 	}, nil
 }
@@ -598,7 +748,6 @@ func (s *rdbAnalysisSnapshot) add(object rdbmodel.RedisObject, bytesRead int64) 
 	}
 	typeStat.Size += size
 	typeStat.KeyCount++
-	typeStat.SizeReadable = bytesize.Int64(typeStat.Size).HumanString()
 
 	dbStat := s.dbStats[db]
 	if dbStat == nil {
@@ -607,14 +756,14 @@ func (s *rdbAnalysisSnapshot) add(object rdbmodel.RedisObject, bytesRead int64) 
 	}
 	dbStat.Size += size
 	dbStat.KeyCount++
-	dbStat.SizeReadable = bytesize.Int64(dbStat.Size).HumanString()
 
-	entry := newRDBAnalysisKeyEntry(object, 0)
-	s.topBigKeys = addTopKeyBySize(s.topBigKeys, entry, s.options.TopN)
+	s.seq++
+	entry := newRDBAnalysisKeyEntry(object)
+	s.topBigKeys.add(entry, s.seq)
 	if evict, ok := object.(rdbmodel.EvictionInfo); ok {
 		if freq := evict.GetFreq(); freq >= 0 {
 			entry.Frequency = freq
-			s.topHotKeys = addTopKeyByFrequency(s.topHotKeys, entry, s.options.TopN)
+			s.topHotKeys.add(entry, s.seq)
 		}
 	}
 
@@ -626,7 +775,6 @@ func (s *rdbAnalysisSnapshot) add(object rdbmodel.RedisObject, bytesRead int64) 
 		}
 		stat.Size += size
 		stat.KeyCount++
-		stat.SizeReadable = bytesize.Int64(stat.Size).HumanString()
 	}
 	s.flameRoot.add(db, object.GetKey(), size, s.options.PrefixSeparators, s.options.MaxDepth)
 }
@@ -634,7 +782,7 @@ func (s *rdbAnalysisSnapshot) add(object rdbmodel.RedisObject, bytesRead int64) 
 func (s *rdbAnalysisSnapshot) typeSummary() []RDBAnalysisSummary {
 	list := make([]RDBAnalysisSummary, 0, len(s.typeStats))
 	for _, stat := range s.typeStats {
-		list = append(list, *stat)
+		list = append(list, exportRDBAnalysisSummary(stat))
 	}
 	slices.SortStableFunc(list, func(a, b RDBAnalysisSummary) int {
 		if a.Size == b.Size {
@@ -648,7 +796,7 @@ func (s *rdbAnalysisSnapshot) typeSummary() []RDBAnalysisSummary {
 func (s *rdbAnalysisSnapshot) dbSummary() []RDBAnalysisSummary {
 	list := make([]RDBAnalysisSummary, 0, len(s.dbStats))
 	for _, stat := range s.dbStats {
-		list = append(list, *stat)
+		list = append(list, exportRDBAnalysisSummary(stat))
 	}
 	slices.SortStableFunc(list, func(a, b RDBAnalysisSummary) int {
 		return cmp.Compare(a.DB, b.DB)
@@ -659,7 +807,7 @@ func (s *rdbAnalysisSnapshot) dbSummary() []RDBAnalysisSummary {
 func (s *rdbAnalysisSnapshot) prefixSummary() []RDBAnalysisSummary {
 	list := make([]RDBAnalysisSummary, 0, len(s.prefixStats))
 	for _, stat := range s.prefixStats {
-		list = append(list, *stat)
+		list = append(list, exportRDBAnalysisSummary(stat))
 	}
 	slices.SortStableFunc(list, func(a, b RDBAnalysisSummary) int {
 		if a.Size == b.Size {
@@ -673,46 +821,125 @@ func (s *rdbAnalysisSnapshot) prefixSummary() []RDBAnalysisSummary {
 	return list
 }
 
-func newRDBAnalysisKeyEntry(object rdbmodel.RedisObject, frequency int64) RDBAnalysisKeyEntry {
-	size := int64(object.GetSize())
+// exportRDBAnalysisSummary copies a live aggregate and renders its human size,
+// keeping HumanString out of the per-key ingest loop.
+func exportRDBAnalysisSummary(stat *RDBAnalysisSummary) RDBAnalysisSummary {
+	out := *stat
+	out.SizeReadable = bytesize.Int64(out.Size).HumanString()
+	return out
+}
+
+func newRDBAnalysisKeyEntry(object rdbmodel.RedisObject) RDBAnalysisKeyEntry {
 	return RDBAnalysisKeyEntry{
 		DB:           object.GetDBIndex(),
 		Key:          object.GetKey(),
 		Type:         object.GetType(),
-		Size:         size,
-		SizeReadable: bytesize.Int64(size).HumanString(),
+		Size:         int64(object.GetSize()),
 		ElementCount: object.GetElemCount(),
 		Encoding:     object.GetEncoding(),
-		Frequency:    frequency,
 	}
 }
 
-func addTopKeyBySize(list []RDBAnalysisKeyEntry, entry RDBAnalysisKeyEntry, limit int) []RDBAnalysisKeyEntry {
-	list = append(list, entry)
-	slices.SortStableFunc(list, func(a, b RDBAnalysisKeyEntry) int {
-		if a.Size == b.Size {
-			return cmp.Compare(a.Key, b.Key)
-		}
-		return cmp.Compare(b.Size, a.Size)
-	})
-	if len(list) > limit {
-		list = list[:limit]
-	}
-	return list
+// rdbAnalysisTopKey is a key-entry candidate plus the monotonically increasing
+// input-arrival sequence number used to break ties between records that compare
+// equal on the primary metric and key name (for example the same key name in
+// two different databases).
+type rdbAnalysisTopKey struct {
+	entry RDBAnalysisKeyEntry
+	seq   int64
 }
 
-func addTopKeyByFrequency(list []RDBAnalysisKeyEntry, entry RDBAnalysisKeyEntry, limit int) []RDBAnalysisKeyEntry {
-	list = append(list, entry)
-	slices.SortStableFunc(list, func(a, b RDBAnalysisKeyEntry) int {
-		if a.Frequency == b.Frequency {
-			return cmp.Compare(a.Key, b.Key)
-		}
-		return cmp.Compare(b.Frequency, a.Frequency)
-	})
-	if len(list) > limit {
-		list = list[:limit]
+// rdbAnalysisTopKeys keeps the best limit candidates in a min-heap whose root
+// is the worst retained candidate. bySize selects Size as the primary metric
+// (top big keys); otherwise Frequency is used (top hot keys).
+type rdbAnalysisTopKeys struct {
+	bySize bool
+	limit  int
+	items  []rdbAnalysisTopKey
+}
+
+func newRDBAnalysisTopKeys(limit int, bySize bool) *rdbAnalysisTopKeys {
+	return &rdbAnalysisTopKeys{bySize: bySize, limit: limit}
+}
+
+func (h *rdbAnalysisTopKeys) metric(rec rdbAnalysisTopKey) int64 {
+	if h.bySize {
+		return rec.entry.Size
 	}
-	return list
+	return rec.entry.Frequency
+}
+
+// rankCompare orders candidates exactly like the previous stable full sort:
+// larger metric first, then smaller key, then earlier arrival (smaller seq).
+func (h *rdbAnalysisTopKeys) rankCompare(a, b rdbAnalysisTopKey) int {
+	if av, bv := h.metric(a), h.metric(b); av != bv {
+		return cmp.Compare(bv, av)
+	}
+	if c := cmp.Compare(a.entry.Key, b.entry.Key); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.seq, b.seq)
+}
+
+func (h *rdbAnalysisTopKeys) add(entry RDBAnalysisKeyEntry, seq int64) {
+	if h.limit <= 0 {
+		return
+	}
+	rec := rdbAnalysisTopKey{entry: entry, seq: seq}
+	if len(h.items) < h.limit {
+		heap.Push(h, rec)
+		return
+	}
+	if h.rankCompare(rec, h.items[0]) < 0 {
+		h.items[0] = rec
+		heap.Fix(h, 0)
+	}
+}
+
+// export returns the retained candidates in final order (best first) and
+// renders their human-readable sizes. The heap itself is left untouched.
+func (h *rdbAnalysisTopKeys) export() []RDBAnalysisKeyEntry {
+	if len(h.items) == 0 {
+		return nil
+	}
+	tmp := &rdbAnalysisTopKeys{
+		bySize: h.bySize,
+		limit:  h.limit,
+		items:  append([]rdbAnalysisTopKey(nil), h.items...),
+	}
+	out := make([]RDBAnalysisKeyEntry, len(tmp.items))
+	for i := len(out) - 1; i >= 0; i-- {
+		out[i] = heap.Pop(tmp).(rdbAnalysisTopKey).entry
+	}
+	for i := range out {
+		out[i].SizeReadable = bytesize.Int64(out[i].Size).HumanString()
+	}
+	return out
+}
+
+func (h *rdbAnalysisTopKeys) Len() int {
+	return len(h.items)
+}
+
+// Less reports whether heap[i] ranks after heap[j], so the heap root is the
+// candidate that would be evicted first.
+func (h *rdbAnalysisTopKeys) Less(i, j int) bool {
+	return h.rankCompare(h.items[i], h.items[j]) > 0
+}
+
+func (h *rdbAnalysisTopKeys) Swap(i, j int) {
+	h.items[i], h.items[j] = h.items[j], h.items[i]
+}
+
+func (h *rdbAnalysisTopKeys) Push(x any) {
+	h.items = append(h.items, x.(rdbAnalysisTopKey))
+}
+
+func (h *rdbAnalysisTopKeys) Pop() any {
+	n := len(h.items)
+	rec := h.items[n-1]
+	h.items = h.items[:n-1]
+	return rec
 }
 
 func analysisPrefixes(db int, key string, separators []string, maxDepth int) []string {

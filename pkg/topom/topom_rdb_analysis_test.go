@@ -5,12 +5,18 @@ package topom
 
 import (
 	"bytes"
+	"cmp"
 	stdcontext "context"
 	"encoding/base64"
+	"fmt"
+	"io"
+	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,9 +25,11 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	rdbmodel "github.com/hdt3213/rdb/model"
 
 	"github.com/CodisLabs/codis/pkg/models"
 	"github.com/CodisLabs/codis/pkg/utils/assert"
+	"github.com/CodisLabs/codis/pkg/utils/bytesize"
 )
 
 const rdbAnalysisFixtureBase64 = "UkVESVMwMDAz/gAAFmtleV9pbl96ZXJvdGhfZGF0YWJhc2UEemVyb/4CABZrZXlfaW5fc2Vjb25kX2RhdGFiYXNlBnNlY29uZP8="
@@ -262,18 +270,317 @@ func TestRDBAnalysisOptionsAndPrefixHelpers(t *testing.T) {
 }
 
 func TestRDBAnalysisTopHotKeysSortsByFrequency(t *testing.T) {
-	keys := []RDBAnalysisKeyEntry{
+	top := newRDBAnalysisTopKeys(2, false)
+	var seq int64
+	for _, key := range []RDBAnalysisKeyEntry{
 		{Key: "b", Frequency: 1},
 		{Key: "c", Frequency: 2},
 		{Key: "a", Frequency: 2},
+	} {
+		seq++
+		top.add(key, seq)
 	}
-	var top []RDBAnalysisKeyEntry
-	for _, key := range keys {
-		top = addTopKeyByFrequency(top, key, 2)
+	got := top.export()
+	assert.Must(t, len(got) == 2)
+	assert.Must(t, got[0].Key == "a")
+	assert.Must(t, got[1].Key == "c")
+}
+
+// fakeRDBAnalysisObject and fakeRDBAnalysisObjectLFU implement the two rdb
+// object interfaces the snapshot consumes: plain objects and objects carrying
+// LFU eviction metadata.
+type fakeRDBAnalysisObject struct {
+	typ  string
+	key  string
+	enc  string
+	db   int
+	size int
+	elem int
+	exp  *time.Time
+}
+
+func (o *fakeRDBAnalysisObject) GetType() string           { return o.typ }
+func (o *fakeRDBAnalysisObject) GetKey() string            { return o.key }
+func (o *fakeRDBAnalysisObject) GetDBIndex() int           { return o.db }
+func (o *fakeRDBAnalysisObject) GetExpiration() *time.Time { return o.exp }
+func (o *fakeRDBAnalysisObject) GetSize() int              { return o.size }
+func (o *fakeRDBAnalysisObject) GetElemCount() int         { return o.elem }
+func (o *fakeRDBAnalysisObject) GetEncoding() string       { return o.enc }
+
+type fakeRDBAnalysisObjectLFU struct {
+	fakeRDBAnalysisObject
+	freq int64
+}
+
+func (o *fakeRDBAnalysisObjectLFU) GetIdleTime() int64 { return -1 }
+func (o *fakeRDBAnalysisObjectLFU) GetFreq() int64     { return o.freq }
+
+type rdbAnalysisTopKeyCaseObject struct {
+	db   int
+	size int
+	freq int64 // -1 means the object carries no eviction info
+	key  string
+}
+
+func (o rdbAnalysisTopKeyCaseObject) object() rdbmodel.RedisObject {
+	base := fakeRDBAnalysisObject{typ: "string", key: o.key, enc: "raw", db: o.db, size: o.size}
+	if o.freq < 0 {
+		return &base
 	}
+	return &fakeRDBAnalysisObjectLFU{fakeRDBAnalysisObject: base, freq: o.freq}
+}
+
+func (o rdbAnalysisTopKeyCaseObject) entry(freq int64) RDBAnalysisKeyEntry {
+	return RDBAnalysisKeyEntry{
+		DB:           o.db,
+		Key:          o.key,
+		Type:         "string",
+		Size:         int64(o.size),
+		SizeReadable: bytesize.Int64(int64(o.size)).HumanString(),
+		Encoding:     "raw",
+		Frequency:    freq,
+	}
+}
+
+// referenceAddTopKeyBySize / referenceAddTopKeyByFrequency are verbatim copies
+// of the pre-heap implementation; they are the oracle for output equivalence.
+func referenceAddTopKeyBySize(list []RDBAnalysisKeyEntry, entry RDBAnalysisKeyEntry, limit int) []RDBAnalysisKeyEntry {
+	list = append(list, entry)
+	slices.SortStableFunc(list, func(a, b RDBAnalysisKeyEntry) int {
+		if a.Size == b.Size {
+			return cmp.Compare(a.Key, b.Key)
+		}
+		return cmp.Compare(b.Size, a.Size)
+	})
+	if len(list) > limit {
+		list = list[:limit]
+	}
+	return list
+}
+
+func referenceAddTopKeyByFrequency(list []RDBAnalysisKeyEntry, entry RDBAnalysisKeyEntry, limit int) []RDBAnalysisKeyEntry {
+	list = append(list, entry)
+	slices.SortStableFunc(list, func(a, b RDBAnalysisKeyEntry) int {
+		if a.Frequency == b.Frequency {
+			return cmp.Compare(a.Key, b.Key)
+		}
+		return cmp.Compare(b.Frequency, a.Frequency)
+	})
+	if len(list) > limit {
+		list = list[:limit]
+	}
+	return list
+}
+
+func referenceTopKeys(objects []rdbAnalysisTopKeyCaseObject, limit int, bySize bool) []RDBAnalysisKeyEntry {
+	var list []RDBAnalysisKeyEntry
+	for _, o := range objects {
+		if bySize {
+			list = referenceAddTopKeyBySize(list, o.entry(0), limit)
+			continue
+		}
+		if o.freq < 0 {
+			continue
+		}
+		list = referenceAddTopKeyByFrequency(list, o.entry(o.freq), limit)
+	}
+	if len(list) == 0 {
+		return nil
+	}
+	return list
+}
+
+func snapshotTopKeys(t *testing.T, objects []rdbAnalysisTopKeyCaseObject, limit int, bySize bool) []RDBAnalysisKeyEntry {
+	t.Helper()
+	options := RDBAnalysisOptions{TopN: limit, PrefixSeparators: []string{":"}, MaxDepth: rdbAnalysisDefaultMaxDepth}
+	snapshot, err := newRDBAnalysisSnapshot(options)
+	assert.MustNoError(t, err)
+	for _, o := range objects {
+		snapshot.add(o.object(), 0)
+	}
+	if bySize {
+		return snapshot.topBigKeys.export()
+	}
+	return snapshot.topHotKeys.export()
+}
+
+func compareRDBAnalysisTopKeys(t *testing.T, name string, got, want []RDBAnalysisKeyEntry) {
+	t.Helper()
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s: top keys mismatch\n got: %+v\nwant: %+v", name, got, want)
+	}
+}
+
+func TestRDBAnalysisTopKeysMatchStableSort(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		topN    int
+		objects []rdbAnalysisTopKeyCaseObject
+	}{
+		{
+			name: "fewer than topn",
+			topN: 5,
+			objects: []rdbAnalysisTopKeyCaseObject{
+				{key: "a", size: 10}, {key: "b", size: 30}, {key: "c", size: 20},
+			},
+		},
+		{
+			name: "exactly topn",
+			topN: 3,
+			objects: []rdbAnalysisTopKeyCaseObject{
+				{key: "a", size: 10}, {key: "b", size: 30}, {key: "c", size: 20},
+			},
+		},
+		{
+			name: "more than topn",
+			topN: 3,
+			objects: []rdbAnalysisTopKeyCaseObject{
+				{key: "a", size: 10}, {key: "b", size: 30}, {key: "c", size: 20},
+				{key: "d", size: 40}, {key: "e", size: 5}, {key: "f", size: 25},
+			},
+		},
+		{
+			name: "size ties broken by key",
+			topN: 2,
+			objects: []rdbAnalysisTopKeyCaseObject{
+				{key: "d", size: 10}, {key: "b", size: 10}, {key: "c", size: 10}, {key: "a", size: 10},
+			},
+		},
+		{
+			name: "same key across databases broken by arrival",
+			topN: 2,
+			objects: []rdbAnalysisTopKeyCaseObject{
+				{db: 0, key: "dup", size: 10},
+				{db: 1, key: "dup", size: 10},
+				{db: 2, key: "dup", size: 10},
+			},
+		},
+		{
+			name: "same key across databases keeps larger arrival out on rank switch",
+			topN: 3,
+			objects: []rdbAnalysisTopKeyCaseObject{
+				{db: 0, key: "dup", size: 10},
+				{db: 1, key: "dup", size: 10},
+				{db: 2, key: "bigger", size: 40},
+				{db: 3, key: "dup", size: 10},
+			},
+		},
+		{
+			name: "topn zero",
+			topN: 0,
+			objects: []rdbAnalysisTopKeyCaseObject{
+				{key: "a", size: 10}, {key: "b", size: 20},
+			},
+		},
+		{
+			name: "frequency ties broken by key",
+			topN: 2,
+			objects: []rdbAnalysisTopKeyCaseObject{
+				{key: "d", size: 10, freq: 3}, {key: "b", size: 10, freq: 3},
+				{key: "c", size: 10, freq: 3}, {key: "a", size: 10, freq: 1},
+			},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			for _, bySize := range []bool{true, false} {
+				got := snapshotTopKeys(t, c.objects, c.topN, bySize)
+				want := referenceTopKeys(c.objects, c.topN, bySize)
+				compareRDBAnalysisTopKeys(t, fmt.Sprintf("%s bySize=%v", c.name, bySize), got, want)
+			}
+		})
+	}
+}
+
+func TestRDBAnalysisTopKeysMatchStableSortRandomized(t *testing.T) {
+	rng := rand.New(rand.NewSource(20240117))
+	keys := []string{"alpha", "beta", "gamma", "delta", "dup", "dup", "epsilon"}
+	for _, bySize := range []bool{true, false} {
+		for _, topN := range []int{1, 2, 3, 7, 20} {
+			for round := 0; round < 20; round++ {
+				objects := make([]rdbAnalysisTopKeyCaseObject, 0, 500)
+				for i := 0; i < 500; i++ {
+					freq := int64(-1)
+					if !bySize {
+						freq = int64(rng.Intn(6))
+					}
+					objects = append(objects, rdbAnalysisTopKeyCaseObject{
+						db:   rng.Intn(3),
+						size: 1 + rng.Intn(8),
+						freq: freq,
+						key:  keys[rng.Intn(len(keys))],
+					})
+				}
+				got := snapshotTopKeys(t, objects, topN, bySize)
+				want := referenceTopKeys(objects, topN, bySize)
+				compareRDBAnalysisTopKeys(t, fmt.Sprintf("bySize=%v topN=%d round=%d", bySize, topN, round), got, want)
+			}
+		}
+	}
+}
+
+// TestRDBAnalysisProgressDoesNotExportSummaries pins the decoupling: in-run
+// updates only carry counters, the summaries arrive with the final snapshot.
+func TestRDBAnalysisProgressDoesNotExportSummaries(t *testing.T) {
+	snapshot, err := newRDBAnalysisSnapshot(RDBAnalysisOptions{TopN: 10, PrefixSeparators: []string{":"}})
+	assert.MustNoError(t, err)
+	snapshot.add(rdbAnalysisTopKeyCaseObject{key: "svc:user:1", size: 10}.object(), 128)
+
+	job := &RDBAnalysisJob{mu: &sync.Mutex{}}
+	job.updateProgress(snapshot)
+	assert.Must(t, job.ObjectsRead == 1)
+	assert.Must(t, job.BytesRead == 128)
+	assert.Must(t, job.TotalSize == 10)
+	assert.Must(t, job.DBCount == 1)
+	assert.Must(t, len(job.TypeSummary) == 0)
+	assert.Must(t, len(job.DBSummary) == 0)
+	assert.Must(t, len(job.TopBigKeys) == 0)
+	assert.Must(t, len(job.TopHotKeys) == 0)
+	assert.Must(t, len(job.PrefixSummary) == 0)
+	assert.Must(t, job.FlameGraph == nil)
+
+	job.updateSnapshot(snapshot)
+	assert.Must(t, len(job.TypeSummary) == 1)
+	assert.Must(t, len(job.DBSummary) == 1)
+	assert.Must(t, len(job.TopBigKeys) == 1)
+	assert.Must(t, len(job.PrefixSummary) == 2)
+	assert.Must(t, job.FlameGraph != nil)
+}
+
+// TestRDBAnalysisPrefixAndFlameGraphSemantics pins the documented D1a
+// invariant: "foo" (10 B) + "foo:bar" (20 B) yields db0:foo:* = 20 B with one
+// key in the prefix summary, while the flame node for db0 -> foo aggregates
+// its own value plus descendants = 30 B.
+func TestRDBAnalysisPrefixAndFlameGraphSemantics(t *testing.T) {
+	snapshot, err := newRDBAnalysisSnapshot(RDBAnalysisOptions{TopN: 20, PrefixSeparators: []string{":"}, MaxDepth: rdbAnalysisDefaultMaxDepth})
+	assert.MustNoError(t, err)
+	snapshot.add(rdbAnalysisTopKeyCaseObject{db: 0, key: "foo", size: 10}.object(), 0)
+	snapshot.add(rdbAnalysisTopKeyCaseObject{db: 0, key: "foo:bar", size: 20}.object(), 0)
+
+	prefixes := snapshot.prefixSummary()
+	assert.Must(t, len(prefixes) == 1)
+	assert.Must(t, prefixes[0].Name == "db0:foo:*")
+	assert.Must(t, prefixes[0].Size == 20)
+	assert.Must(t, prefixes[0].KeyCount == 1)
+	assert.Must(t, prefixes[0].SizeReadable == bytesize.Int64(20).HumanString())
+
+	root := snapshot.flameRoot.export()
+	assert.Must(t, root != nil)
+	assert.Must(t, root.Value == 30)
+	assert.Must(t, len(root.Children) == 1)
+	db := root.Children[0]
+	assert.Must(t, db.Name == "db0")
+	assert.Must(t, db.Value == 30)
+	assert.Must(t, len(db.Children) == 1)
+	foo := db.Children[0]
+	assert.Must(t, foo.Name == "foo")
+	assert.Must(t, foo.Value == 30)
+
+	top := snapshot.topBigKeys.export()
 	assert.Must(t, len(top) == 2)
-	assert.Must(t, top[0].Key == "a")
-	assert.Must(t, top[1].Key == "c")
+	assert.Must(t, top[0].Key == "foo:bar")
+	assert.Must(t, top[0].SizeReadable == bytesize.Int64(20).HumanString())
+	assert.Must(t, top[1].Key == "foo")
+	assert.Must(t, top[1].SizeReadable == bytesize.Int64(10).HumanString())
 }
 
 func TestApiRDBAnalysis(t *testing.T) {
@@ -443,7 +750,9 @@ func TestApiRDBAnalysisRemoteFetchStartsJob(t *testing.T) {
 	assert.Must(t, done.Status == RDBAnalysisStatusDone)
 	assert.Must(t, done.Source == "remote-http:"+addr+"/remote.rdb")
 	assert.Must(t, done.ObjectsRead == 2)
-	assert.Must(t, remoteFetchTempFileCount(t, topom.rdbAnalysis) == 1)
+	// D1b: the remote body is streamed straight into the decoder, so the job
+	// never creates a workspace/remote file.
+	assert.Must(t, remoteFetchTempFileCount(t, topom.rdbAnalysis) == 0)
 
 	assert.MustNoError(t, client.RemoveRDBAnalysis(id))
 	assert.Must(t, remoteFetchTempFileCount(t, topom.rdbAnalysis) == 0)
@@ -550,7 +859,7 @@ func remoteFetchTempFileCount(t *testing.T, manager *RDBAnalysisManager) int {
 	return len(entries)
 }
 
-func TestRDBAnalysisRemoteFetchDownloadsToTempFile(t *testing.T) {
+func TestRDBAnalysisRemoteFetchStreamsBody(t *testing.T) {
 	manager := newRemoteFetchTestManager(t)
 	defer manager.Close()
 	data, err := base64.StdEncoding.DecodeString(rdbAnalysisFixtureBase64)
@@ -567,13 +876,14 @@ func TestRDBAnalysisRemoteFetchDownloadsToTempFile(t *testing.T) {
 
 	file, err := manager.fetchRemoteRDB(stdcontext.Background(), remoteFetchTarget(server))
 	assert.MustNoError(t, err)
-	defer os.Remove(file.path)
+	defer file.body.Close()
 	assert.Must(t, auth == "secret")
 	assert.Must(t, file.size == int64(len(data)))
 	assert.Must(t, file.source == "remote-http:"+remoteFetchAddr(server)+"/dump.rdb")
-	got, err := os.ReadFile(file.path)
+	got, err := io.ReadAll(file.body)
 	assert.MustNoError(t, err)
 	assert.Must(t, string(got) == string(data))
+	assert.Must(t, remoteFetchTempFileCount(t, manager) == 0)
 }
 
 func TestRDBAnalysisRemoteFetchRejectsHTTPError(t *testing.T) {
@@ -633,14 +943,23 @@ func TestRDBAnalysisRemoteFetchRejectsOversizedBody(t *testing.T) {
 	defer manager.Close()
 	manager.maxUpload = 3
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		// Flush first so the body is chunked and has no Content-Length: the
+		// limit can then only be enforced while streaming.
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
 		w.Write([]byte("1234"))
 	}))
 	defer server.Close()
 
-	_, err := manager.fetchRemoteRDB(stdcontext.Background(), remoteFetchTarget(server))
-	assert.Must(t, err != nil)
-	assert.Must(t, strings.Contains(err.Error(), "exceeds max size"))
+	job, err := manager.startRemoteFetch(stdcontext.Background(), remoteFetchTarget(server), RDBAnalysisOptions{})
+	assert.MustNoError(t, err)
+	done := waitRDBAnalysisJob(t, func() (*RDBAnalysisJob, error) {
+		return manager.Get(job.ID)
+	})
+	assert.Must(t, done.Status == RDBAnalysisStatusError)
+	assert.Must(t, strings.Contains(done.Error, "exceeds max size"))
 	assert.Must(t, remoteFetchTempFileCount(t, manager) == 0)
+	assert.MustNoError(t, manager.Remove(job.ID))
 }
 
 func TestRDBAnalysisRemoteFetchHonorsContextCancel(t *testing.T) {

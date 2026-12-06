@@ -24,6 +24,24 @@ type Slot struct {
 	ForwardMethod int `json:"forward_method,omitempty"`
 
 	ReplicaGroups [][]string `json:"replica_groups,omitempty"`
+
+	// DispatchEpoch and DispatchSeq are the D4 dispatch version of this
+	// routing payload, stamped by the Dashboard that emitted it:
+	//
+	//   DispatchEpoch = the /topom lock LockOwnership.CreateRevision of the
+	//                   Dashboard tenure that issued the FillSlots. Different
+	//                   tenures therefore get strictly different epochs.
+	//   DispatchSeq   = a per-process monotonic counter incremented for every
+	//                   new FillSlots dispatch intent (Prepared, the timeout
+	//                   rollback to Preparing, Migrating, Finished and the
+	//                   group-only GroupPromote resync included).
+	//
+	// They are optional on the wire so a local startup --fillslots file and an
+	// old (pre-D4) Dashboard keep working until a proxy establishes a
+	// watermark. The proxy treats a payload with both fields zero as
+	// unversioned. See pkg/proxy/router.go for the two-level validation.
+	DispatchEpoch int64 `json:"dispatch_epoch,omitempty"`
+	DispatchSeq   int64 `json:"dispatch_seq,omitempty"`
 }
 
 func ParseForwardMethod(s string) (int, bool) {

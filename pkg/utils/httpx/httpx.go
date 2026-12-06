@@ -15,10 +15,36 @@ import (
 	"path"
 	"runtime/debug"
 	"strings"
+	"sync"
 
 	"github.com/CodisLabs/codis/pkg/utils"
 	"github.com/CodisLabs/codis/pkg/utils/log"
 )
+
+// gzipWriters pools compressor state (~800KB per writer at the default level)
+// so a request does not pay for a fresh gzip.Writer allocation. Writers are
+// reset to io.Discard before returning so no reference to a response writer
+// outlives the request.
+var gzipWriters = sync.Pool{
+	New: func() any {
+		gz, err := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		if err != nil {
+			panic(err)
+		}
+		return gz
+	},
+}
+
+func acquireGzipWriter(w io.Writer) *gzip.Writer {
+	gz := gzipWriters.Get().(*gzip.Writer)
+	gz.Reset(w)
+	return gz
+}
+
+func releaseGzipWriter(gz *gzip.Writer) {
+	gz.Reset(io.Discard)
+	gzipWriters.Put(gz)
+}
 
 // Root is the ServeMux pattern that matches "/" only. A bare "/" pattern is a
 // subtree in ServeMux, so the admin APIs register this pattern instead.
@@ -104,11 +130,11 @@ func Gzip() Middleware {
 			header := w.Header()
 			header.Set("Content-Encoding", "gzip")
 			header.Set("Vary", "Accept-Encoding")
-			gz := gzip.NewWriter(w)
-			gw := &gzipResponseWriter{ResponseWriter: w, writer: gz}
+			gw := &gzipResponseWriter{ResponseWriter: w}
 			defer func() {
 				header.Del("Content-Length")
 				if !gw.wrote {
+					// No body was written, so there is no compressor state to create.
 					// Closing an unused gzip.Writer emits a header and footer. During
 					// panic unwinding that would mark the outer recovery writer as
 					// written and turn the eventual 500 into a false 200 response.
@@ -116,7 +142,15 @@ func Gzip() Middleware {
 					header.Del("Vary")
 					return
 				}
-				_ = gz.Close()
+				if gw.writer == nil {
+					// A handler that wrote only a status line still needs a valid
+					// (empty) gzip stream, matching the writer the middleware used to
+					// create up front for every gzip request.
+					gw.writer = acquireGzipWriter(gw.ResponseWriter)
+				}
+				_ = gw.writer.Close()
+				releaseGzipWriter(gw.writer)
+				gw.writer = nil
 			}()
 			next.ServeHTTP(gw, req)
 		})
@@ -136,11 +170,14 @@ func (w *gzipResponseWriter) WriteHeader(status int) {
 
 func (w *gzipResponseWriter) Write(p []byte) (int, error) {
 	w.wrote = true
+	if w.writer == nil {
+		w.writer = acquireGzipWriter(w.ResponseWriter)
+	}
 	return w.writer.Write(p)
 }
 
 func (w *gzipResponseWriter) Flush() {
-	if w.wrote {
+	if w.writer != nil {
 		_ = w.writer.Flush()
 	}
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {

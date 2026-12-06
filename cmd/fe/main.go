@@ -12,13 +12,12 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
-	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/CodisLabs/codis/pkg/models"
@@ -31,11 +30,27 @@ import (
 	"github.com/CodisLabs/codis/pkg/utils/sync2/atomic2"
 )
 
-var roundTripper http.RoundTripper
+// Reverse-proxy connection-pool tuning (O1). The previous zero-value
+// http.Transport kept only http.DefaultMaxIdleConnsPerHost (2) idle
+// connections per dashboard, so every concurrent burst beyond two requests
+// closed them again and the next request paid a fresh dial. The pool is now
+// sized for the concurrent console traffic and the idle connections live for
+// 90s; the every-minute CloseIdleConnections() goroutine is gone with it.
+const (
+	maxIdleConns        = 512
+	maxIdleConnsPerHost = 128
+	idleConnTimeout     = 90 * time.Second
+)
+
+var roundTripper *http.Transport
 
 func init() {
 	var dials atomic2.Int64
-	tr := &http.Transport{}
+	tr := &http.Transport{
+		MaxIdleConns:        maxIdleConns,
+		MaxIdleConnsPerHost: maxIdleConnsPerHost,
+		IdleConnTimeout:     idleConnTimeout,
+	}
 	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		c, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, network, addr)
 		if err == nil {
@@ -44,12 +59,6 @@ func init() {
 		}
 		return c, err
 	}
-	go func() {
-		for {
-			time.Sleep(time.Minute)
-			tr.CloseIdleConnections()
-		}
-	}()
 	roundTripper = tr
 }
 
@@ -140,6 +149,15 @@ func main() {
 		log.PanicErrorf(err, "get stat of %s failed", indexFile)
 	}
 
+	// The assets are loaded into the read-only in-memory cache once, here, so
+	// no request (static or /list / ?forward=) ever probes the disk again.
+	cache, err := loadAssets(assets)
+	if err != nil {
+		log.PanicErrorf(err, "load assets from %s failed", assets)
+	}
+	files, compressed := cache.stats()
+	log.Warnf("loaded %d static assets into memory (%d with a gzip variant)", files, compressed)
+
 	var loader ConfigLoader
 	if cfg.DashboardList.Provided {
 		file := cfg.DashboardList.Value
@@ -170,7 +188,8 @@ func main() {
 	}
 
 	router := NewReverseProxy(loader)
-	m := newFEServer(assets, router)
+	defer router.Close()
+	m := newFEServer(cache, router)
 
 	l, err := net.Listen("tcp", listen)
 	if err != nil {
@@ -205,18 +224,22 @@ func main() {
 // static assets are served first, then the GET /list route, then the catch-all
 // that forwards to a dashboard or answers 403.
 type feServer struct {
-	assets http.Dir
+	assets *assetCache
 	router *ReverseProxy
 }
 
 // newFEServer wraps feServer with the shared recovery middleware, which logs
 // panics and answers 500 when nothing has been written yet.
-func newFEServer(assets string, router *ReverseProxy) http.Handler {
-	return httpx.Chain(&feServer{assets: http.Dir(assets), router: router}, httpx.Recovery())
+func newFEServer(assets *assetCache, router *ReverseProxy) http.Handler {
+	return httpx.Chain(&feServer{assets: assets, router: router}, httpx.Recovery())
 }
 
 func (s *feServer) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	if s.serveStatic(w, req) {
+	// The asset lookup is an in-memory map read of the startup snapshot, so
+	// /list and ?forward= requests no longer execute the failing os.Open()
+	// disk syscall the old static-first pass made before every route. The
+	// precedence is unchanged: an existing asset still wins over the routes.
+	if s.assets.serve(w, req) {
 		return
 	}
 	// martini appended an optional "/" to every route pattern, so /list and
@@ -225,7 +248,6 @@ func (s *feServer) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if p := req.URL.Path; p == "/list" || p == "/list/" {
 		if req.Method == http.MethodGet || req.Method == http.MethodHead {
 			names := s.router.GetNames()
-			slices.Sort(names)
 			status, body := rpc.ApiResponseJson(names)
 			httpx.WriteResponse(w, status, body)
 			return
@@ -236,52 +258,6 @@ func (s *feServer) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	} else {
 		w.WriteHeader(http.StatusForbidden)
 	}
-}
-
-// serveStatic serves a request from the assets directory. It mirrors
-// martini.Static: only GET and HEAD are considered, a directory without a
-// trailing slash redirects with 302 to the slash form (keeping the query), a
-// directory with one serves its index.html, and anything that cannot be served
-// reports false so the caller falls through to the routes. It deliberately
-// avoids http.FileServer, whose 301 redirects and directory listings would
-// change the contract.
-func (s *feServer) serveStatic(w http.ResponseWriter, req *http.Request) bool {
-	if req.Method != http.MethodGet && req.Method != http.MethodHead {
-		return false
-	}
-	name := req.URL.Path
-	f, err := s.assets.Open(name)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-
-	fi, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	if fi.IsDir() {
-		if !strings.HasSuffix(name, "/") {
-			dest := url.URL{
-				Path:     name + "/",
-				RawQuery: req.URL.RawQuery,
-				Fragment: req.URL.Fragment,
-			}
-			http.Redirect(w, req, dest.String(), http.StatusFound)
-			return true
-		}
-		name = path.Join(name, "index.html")
-		f, err = s.assets.Open(name)
-		if err != nil {
-			return false
-		}
-		defer f.Close()
-		if fi, err = f.Stat(); err != nil || fi.IsDir() {
-			return false
-		}
-	}
-	http.ServeContent(w, req, name, fi.ModTime(), f)
-	return true
 }
 
 type ConfigLoader interface {
@@ -322,8 +298,18 @@ type DynamicLoader struct {
 	last map[string]string
 }
 
+// Reload discovers every dashboard in 1 + ceil(M / maxTxnOps) coordinator
+// round trips for M products: one List("/codis3") for the product names (the
+// backend fetches key names only and de-duplicates the children client-side)
+// and one batched ReadBatch for all <product>/topom values. No slot key is
+// ever read, and the per-product serial Read of the old implementation is
+// gone.
+//
+// A client that does not implement models.BatchReader keeps the old
+// per-product read path. The same path also runs for one round when the batch
+// read fails, so a single unreadable topom keeps its last address instead of
+// freezing discovery until the next refresh.
 func (l *DynamicLoader) Reload() (map[string]string, error) {
-	var m = make(map[string]string)
 	list, err := l.client.List(models.CodisDir, false)
 	if err != nil {
 		return nil, errors.Trace(err)
@@ -332,13 +318,39 @@ func (l *DynamicLoader) Reload() (map[string]string, error) {
 	last := l.last
 	l.mu.Unlock()
 
+	products := make([]string, 0, len(list))
+	for _, path := range list {
+		products = append(products, filepath.Base(path))
+	}
+
+	var m = make(map[string]string, len(products))
 	keepLast := func(product string) {
 		if addr, ok := last[product]; ok {
 			m[product] = addr
 		}
 	}
-	for _, path := range list {
-		product := filepath.Base(path)
+	if br, ok := l.client.(models.BatchReader); ok {
+		paths := make([]string, 0, len(products))
+		for _, product := range products {
+			paths = append(paths, models.LockPath(product))
+		}
+		values, err := br.ReadBatch(paths)
+		if err != nil {
+			log.WarnErrorf(err, "read topom batch failed, falling back to one read per product")
+		} else {
+			for _, product := range products {
+				// Absent = the topom key does not exist, and a nil value = it
+				// exists with no bytes. Both used to come back as nil from the
+				// per-product Read and were skipped.
+				if b, ok := values[models.LockPath(product)]; ok && b != nil {
+					l.decodeTopom(product, b, m, keepLast)
+				}
+			}
+			l.setLast(m)
+			return m, nil
+		}
+	}
+	for _, product := range products {
 		b, err := l.client.Read(models.LockPath(product), false)
 		if err != nil {
 			log.WarnErrorf(err, "read topom of product %s failed, keeping its last dashboard", product)
@@ -348,19 +360,30 @@ func (l *DynamicLoader) Reload() (map[string]string, error) {
 		if b == nil {
 			continue
 		}
-		var t = &models.Topom{}
-		if err := json.Unmarshal(b, t); err != nil {
-			log.WarnErrorf(err, "decode json of product %s failed, keeping its last dashboard", product)
-			keepLast(product)
-			continue
-		}
-		m[product] = t.AdminAddr
+		l.decodeTopom(product, b, m, keepLast)
 	}
 
+	l.setLast(m)
+	return m, nil
+}
+
+// decodeTopom decodes one product's topom into m. A product whose topom cannot
+// be decoded keeps its last dashboard address.
+func (l *DynamicLoader) decodeTopom(product string, b []byte, m map[string]string, keepLast func(string)) {
+	var t = &models.Topom{}
+	if err := json.Unmarshal(b, t); err != nil {
+		log.WarnErrorf(err, "decode json of product %s failed, keeping its last dashboard", product)
+		keepLast(product)
+		return
+	}
+	m[product] = t.AdminAddr
+}
+
+// setLast remembers m as the addresses a later failed read falls back to.
+func (l *DynamicLoader) setLast(m map[string]string) {
 	l.mu.Lock()
 	l.last = m
 	l.mu.Unlock()
-	return m, nil
 }
 
 // firstRefreshAttempts and firstRefreshInterval bound the startup refresh of
@@ -406,34 +429,82 @@ func isRejected(err error) bool {
 	return models.IsRejected(err) || etcdclient.Classify(err) == etcdclient.KindRejected
 }
 
-type ReverseProxy struct {
-	sync.Mutex
-	loadAt time.Time
-	loader ConfigLoader
+// refreshInterval is the cadence of the background dashboard discovery. It is
+// a variable so tests can shrink it.
+var refreshInterval = 5 * time.Second
+
+// routeSnapshot is one immutable generation of the dashboard routing table.
+// Every ReverseProxy reader only loads the pointer, so no reader ever takes a
+// lock and a slow coordinator can never stall request handling.
+type routeSnapshot struct {
 	routes map[string]*httputil.ReverseProxy
+	names  []string // sorted product names that have a route
 }
 
+// ReverseProxy maps a product name to the reverse proxy of its dashboard.
+//
+// Discovery runs in a background goroutine on a refreshInterval ticker (O1):
+// the first pass runs immediately, later passes every 5s. Each pass builds a
+// new immutable routeSnapshot and publishes it atomically; the previous
+// snapshot stays live while the refresh runs, and a failed refresh keeps it.
+type ReverseProxy struct {
+	loader ConfigLoader
+	table  atomic.Pointer[routeSnapshot]
+
+	// refreshMu serialises the startup/background passes against a manual one.
+	// It is never taken by GetProxy or GetNames.
+	refreshMu sync.Mutex
+
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+// NewReverseProxy publishes an empty routing table and starts the background
+// refresher. Until the first pass completes GetProxy returns nil (the catch-all
+// answers 403); a Loader failure keeps the last published table.
 func NewReverseProxy(loader ConfigLoader) *ReverseProxy {
-	r := &ReverseProxy{}
-	r.loader = loader
-	r.routes = make(map[string]*httputil.ReverseProxy)
+	r := &ReverseProxy{loader: loader, done: make(chan struct{})}
+	r.table.Store(&routeSnapshot{routes: make(map[string]*httputil.ReverseProxy)})
+	go r.loop()
 	return r
 }
 
-func (r *ReverseProxy) reload(d time.Duration) {
-	if time.Since(r.loadAt) < d {
-		return
-	}
-	r.loadAt = time.Now()
+// Close stops the background refresher. A pass already running is allowed to
+// finish and publish, so Close never blocks on the coordinator.
+func (r *ReverseProxy) Close() error {
+	r.closeOnce.Do(func() { close(r.done) })
+	return nil
+}
 
-	// A failed reload keeps the last successful snapshot: a coordinator outage
-	// must never be translated into an empty dashboard list.
+// loop refreshes once immediately and then once per refreshInterval.
+func (r *ReverseProxy) loop() {
+	r.refresh()
+	t := time.NewTicker(refreshInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-t.C:
+			r.refresh()
+		case <-r.done:
+			return
+		}
+	}
+}
+
+// refresh performs one discovery pass and publishes the result.
+func (r *ReverseProxy) refresh() {
+	r.refreshMu.Lock()
+	defer r.refreshMu.Unlock()
+
 	m, err := r.loader.Reload()
 	if err != nil {
+		// A failed reload keeps the last successful snapshot: a coordinator
+		// outage must never be translated into an empty dashboard list.
 		log.WarnErrorf(err, "reload reverse proxy failed, keeping the last dashboard list")
 		return
 	}
 	routes := make(map[string]*httputil.ReverseProxy, len(m))
+	names := make([]string, 0, len(m))
 	for name, host := range m {
 		if name == "" || host == "" {
 			continue
@@ -442,23 +513,20 @@ func (r *ReverseProxy) reload(d time.Duration) {
 		p := httputil.NewSingleHostReverseProxy(u)
 		p.Transport = roundTripper
 		routes[name] = p
-	}
-	r.routes = routes
-}
-
-func (r *ReverseProxy) GetProxy(name string) *httputil.ReverseProxy {
-	r.Lock()
-	defer r.Unlock()
-	return r.routes[name]
-}
-
-func (r *ReverseProxy) GetNames() []string {
-	r.Lock()
-	defer r.Unlock()
-	r.reload(time.Second * 5)
-	var names []string
-	for name, _ := range r.routes {
 		names = append(names, name)
 	}
-	return names
+	slices.Sort(names)
+	r.table.Store(&routeSnapshot{routes: routes, names: names})
+}
+
+// GetProxy returns the reverse proxy of name, or nil. It is lock-free: it only
+// loads the current snapshot pointer.
+func (r *ReverseProxy) GetProxy(name string) *httputil.ReverseProxy {
+	return r.table.Load().routes[name]
+}
+
+// GetNames returns the sorted product names of the current snapshot. The
+// returned slice is a copy the caller owns, and the call is lock-free.
+func (r *ReverseProxy) GetNames() []string {
+	return slices.Clone(r.table.Load().names)
 }

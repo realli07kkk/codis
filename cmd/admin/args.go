@@ -289,6 +289,14 @@ var adminProxyCommands = []string{
 }
 
 func parseAdminProxyMode(cfg *adminConfig, parsed *cli.Args, positional string) error {
+	// D4 deliberately has no online --force route-change entry point: the
+	// allowed set below omits "force", so `--proxy=... --fillslots=... --force`
+	// is a parse error. A watermark cannot be safely lowered or force-bypassed
+	// from the command line (an already-issued higher version could still
+	// overwrite it), so every online routing change must come from the
+	// currently lock-holding Dashboard. --force stays available only for the
+	// dashboard-side operational commands registered in
+	// parseAdminDashboardMode.
 	allowed := []string{"v", "proxy", "auth"}
 	allowed = append(allowed, adminProxyCommands...)
 	allowed = append(allowed, "locked")

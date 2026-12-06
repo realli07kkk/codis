@@ -52,6 +52,11 @@ backend_auth_password = ""
 # Set bind address for admin(rpc), tcp only.
 admin_addr = "0.0.0.0:18080"
 
+# Set how often the dashboard refreshes redis/proxy stats. Lower it together
+# with codis-ha's --interval for sub-second failover; 250ms-500ms is the
+# practical range. One collection never times out sooner than 1s.
+stats_refresh_period = "1s"
+
 # Set configs for RDB analysis jobs.
 rdb_analysis_workspace = "/tmp/codis-rdb-analysis"
 rdb_analysis_max_upload_size = "1gb"
@@ -86,9 +91,9 @@ data_migration_max_jobs_retained = 50
 # Set arguments for data migration (only accept 'sync' & 'semi-async').
 migration_method = "semi-async"
 migration_parallel_slots = 100
-migration_async_maxbulks = 200
+migration_async_maxbulks = 500
 migration_async_maxbytes = "32mb"
-migration_async_numkeys = 500
+migration_async_numkeys = 2000
 migration_timeout = "30s"
 
 # Set configs for redis sentinel.
@@ -110,6 +115,10 @@ type Config struct {
 	coordinatorAuthSet bool
 
 	AdminAddr string `toml:"admin_addr" json:"admin_addr"`
+
+	// StatsRefreshPeriod is the Dashboard stats refresh cadence. Zero keeps
+	// the 1s default so older config files stay loadable.
+	StatsRefreshPeriod timesize.Duration `toml:"stats_refresh_period" json:"stats_refresh_period"`
 
 	HostAdmin string `toml:"-" json:"-"`
 
@@ -257,6 +266,9 @@ func (c *Config) Validate() error {
 	}
 	if c.AdminAddr == "" {
 		return errors.New("invalid admin_addr")
+	}
+	if c.StatsRefreshPeriod < 0 {
+		return errors.New("invalid stats_refresh_period")
 	}
 	if c.ProductName == "" {
 		return errors.New("invalid product_name")

@@ -513,10 +513,13 @@ func (d *topomPitrDeps) ConfigGet(ctx stdcontext.Context, serverAddr, pattern st
 }
 
 func (d *topomPitrDeps) GroupOfServer(serverAddr string) (gid int, isMaster bool, err error) {
-	ctx, err := d.topom.newContext()
+	// Resolve from the published snapshot, lock-free: a PITR job must not
+	// queue behind a slow topology write.
+	snap, err := d.topom.readTopoSnapshot()
 	if err != nil {
 		return 0, false, err
 	}
+	ctx := snap.newContext()
 	g, index, err := ctx.getGroupByServer(serverAddr)
 	if err != nil {
 		return 0, false, err
@@ -525,10 +528,11 @@ func (d *topomPitrDeps) GroupOfServer(serverAddr string) (gid int, isMaster bool
 }
 
 func (d *topomPitrDeps) GroupServers(gid int) ([]string, error) {
-	ctx, err := d.topom.newContext()
+	snap, err := d.topom.readTopoSnapshot()
 	if err != nil {
 		return nil, err
 	}
+	ctx := snap.newContext()
 	g, err := ctx.getGroup(gid)
 	if err != nil {
 		return nil, err

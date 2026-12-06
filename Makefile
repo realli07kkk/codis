@@ -33,11 +33,22 @@ TARGET_CXX := $($(TARGET_CXX_VAR))
 TARGET_CGO_ENABLED := $(or $($(TARGET_CGO_ENABLED_VAR)),$(CGO_ENABLED),1)
 TARGET_REDIS_MAKE_ARGS := $($(TARGET_REDIS_MAKE_ARGS_VAR))
 GO_BUILD_ENV = GOOS=$(TARGET_OS) GOARCH=$(TARGET_ARCH) CGO_ENABLED=$(TARGET_CGO_ENABLED) $(if $(TARGET_CC),CC="$(TARGET_CC)")
+# Optional PGO profile passed to the two hot-path binaries (codis-proxy,
+# codis-shake). `go build` defaults to -pgo=auto, which already picks up
+# cmd/proxy/default.pgo and cmd/shake/default.pgo when those files exist; set
+# PGO_PROFILE=/path/to/cpu.pprof to pass an explicit Linux profile instead:
+#   make codis-proxy PGO_PROFILE=/tmp/proxy.cpu.pprof
+# A real profile comes from a Linux load test, e.g.
+#   go test -run XXX -bench BenchmarkHotKeyCache -cpuprofile /tmp/proxy.cpu.pprof ./pkg/proxy
+# Generated profiles are build inputs, not sources: do not commit one unless it
+# is intentionally shipped as cmd/<binary>/default.pgo.
+PGO_PROFILE ?=
+PGO_FLAG = $(if $(strip $(PGO_PROFILE)),-pgo=$(strip $(PGO_PROFILE)))
 # PYTHON=python3 is explicit: upstream skips the commands.def generation rule entirely when
 # it cannot find an interpreter, which would silently build against a stale commands.def.
 REDIS_BUILD_ENV = $(if $(TARGET_CC),CC="$(TARGET_CC)") $(if $(TARGET_CXX),CXX="$(TARGET_CXX)") PYTHON=python3 $(TARGET_REDIS_MAKE_ARGS)
 
-.PHONY: build-all host-build-all build-host codis-deps jemalloc-config jemalloc-source-restore validate-target-platform check-target-platforms check-target-platform default-configs build-platforms release-platforms build-platform build-platform-artifact build-no-redis-platform codis-dashboard codis-proxy codis-admin codis-ha codis-fe codis-shake codis-server codis-server-redis8 server-configs check-server-toolchain clean-gotest clean distclean gotest gobench lint demo
+.PHONY: build-all host-build-all build-host codis-deps jemalloc-config jemalloc-source-restore validate-target-platform check-target-platforms check-target-platform default-configs build-platforms release-platforms build-platform build-platform-artifact build-no-redis-platform codis-dashboard codis-proxy codis-admin codis-ha codis-fe codis-shake codis-server codis-server-redis8 server-configs check-server-toolchain check-pgo pgo-info clean-gotest clean distclean gotest gobench lint demo
 
 build-all: host-build-all
 
@@ -132,18 +143,18 @@ default-configs: codis-deps $(JEMALLOC_CONFIG_DEP)
 
 build-platform: build-platform-artifact
 
-build-platform-artifact: codis-deps check-server-toolchain
+build-platform-artifact: codis-deps check-server-toolchain check-pgo
 	@$(MAKE) --no-print-directory check-target-platform TARGET_OS=$(TARGET_OS) TARGET_ARCH=$(TARGET_ARCH)
 	@$(MAKE) --no-print-directory default-configs
 	@echo "building $(TARGET_LABEL) into $(TARGET_DIR)"
 	@rm -rf $(TARGET_DIR)
 	@mkdir -p $(TARGET_DIR)
 	$(GO_BUILD_ENV) go build $(VERSION_LDFLAGS) -o $(TARGET_DIR)/codis-dashboard ./cmd/dashboard
-	$(GO_BUILD_ENV) go build -tags "cgo_jemalloc" $(VERSION_LDFLAGS) -o $(TARGET_DIR)/codis-proxy ./cmd/proxy
+	$(GO_BUILD_ENV) go build $(PGO_FLAG) -tags "cgo_jemalloc" $(VERSION_LDFLAGS) -o $(TARGET_DIR)/codis-proxy ./cmd/proxy
 	$(GO_BUILD_ENV) go build $(VERSION_LDFLAGS) -o $(TARGET_DIR)/codis-admin ./cmd/admin
 	$(GO_BUILD_ENV) go build $(VERSION_LDFLAGS) -o $(TARGET_DIR)/codis-ha ./cmd/ha
 	$(GO_BUILD_ENV) go build $(VERSION_LDFLAGS) -o $(TARGET_DIR)/codis-fe ./cmd/fe
-	$(GO_BUILD_ENV) go build $(VERSION_LDFLAGS) -o $(TARGET_DIR)/codis-shake ./cmd/shake
+	$(GO_BUILD_ENV) go build $(PGO_FLAG) $(VERSION_LDFLAGS) -o $(TARGET_DIR)/codis-shake ./cmd/shake
 	@rm -rf $(TARGET_DIR)/assets; cp -rf cmd/fe/assets $(TARGET_DIR)/
 	@$(MAKE) --no-print-directory --quiet -C $(VALKEY9_DIR) TARGET_OS= TARGET_ARCH= clean
 	$(REDIS_BUILD_ENV) $(MAKE) -j4 -C $(VALKEY9_DIR)/ TARGET_OS= TARGET_ARCH=
@@ -179,7 +190,7 @@ build-platform-artifact: codis-deps check-server-toolchain
 	done
 	@$(MAKE) --no-print-directory jemalloc-source-restore
 
-build-no-redis-platform: codis-deps
+build-no-redis-platform: codis-deps check-pgo
 	@$(MAKE) --no-print-directory check-target-platform TARGET_OS=$(TARGET_OS) TARGET_ARCH=$(TARGET_ARCH)
 	@$(MAKE) --no-print-directory default-configs
 	@echo "building no-redis $(TARGET_LABEL) into $(NO_REDIS_DIR)"
@@ -189,11 +200,11 @@ build-no-redis-platform: codis-deps
 	$(GO_BUILD_ENV) go build $(VERSION_LDFLAGS) -o $(NO_REDIS_DIR)/codis-admin ./cmd/admin
 	$(GO_BUILD_ENV) go build $(VERSION_LDFLAGS) -o $(NO_REDIS_DIR)/codis-ha ./cmd/ha
 	$(GO_BUILD_ENV) go build $(VERSION_LDFLAGS) -o $(NO_REDIS_DIR)/codis-fe ./cmd/fe
-	$(GO_BUILD_ENV) go build $(VERSION_LDFLAGS) -o $(NO_REDIS_DIR)/codis-shake ./cmd/shake
+	$(GO_BUILD_ENV) go build $(PGO_FLAG) $(VERSION_LDFLAGS) -o $(NO_REDIS_DIR)/codis-shake ./cmd/shake
 	@if [ "$(PROXY_JEMALLOC)" = "1" ]; then \
-			$(GO_BUILD_ENV) go build -tags "cgo_jemalloc" $(VERSION_LDFLAGS) -o $(NO_REDIS_DIR)/codis-proxy ./cmd/proxy; \
+			$(GO_BUILD_ENV) go build $(PGO_FLAG) -tags "cgo_jemalloc" $(VERSION_LDFLAGS) -o $(NO_REDIS_DIR)/codis-proxy ./cmd/proxy; \
 		else \
-			$(GO_BUILD_ENV) go build $(VERSION_LDFLAGS) -o $(NO_REDIS_DIR)/codis-proxy ./cmd/proxy; \
+			$(GO_BUILD_ENV) go build $(PGO_FLAG) $(VERSION_LDFLAGS) -o $(NO_REDIS_DIR)/codis-proxy ./cmd/proxy; \
 		fi
 	@rm -rf $(NO_REDIS_DIR)/assets; cp -rf cmd/fe/assets $(NO_REDIS_DIR)/
 	@cp -f config/dashboard.toml config/proxy.toml config/valkey.conf config/sentinel.conf $(NO_REDIS_DIR)/
@@ -203,8 +214,8 @@ codis-dashboard: codis-deps
 	go build $(VERSION_LDFLAGS) -o bin/codis-dashboard ./cmd/dashboard
 	@./bin/codis-dashboard --default-config > config/dashboard.toml
 
-codis-proxy: codis-deps $(JEMALLOC_CONFIG_DEP)
-	go build -tags "cgo_jemalloc" $(VERSION_LDFLAGS) -o bin/codis-proxy ./cmd/proxy
+codis-proxy: codis-deps check-pgo $(JEMALLOC_CONFIG_DEP)
+	go build $(PGO_FLAG) -tags "cgo_jemalloc" $(VERSION_LDFLAGS) -o bin/codis-proxy ./cmd/proxy
 	@./bin/codis-proxy --default-config > config/proxy.toml
 	@$(MAKE) --no-print-directory jemalloc-source-restore
 
@@ -220,8 +231,24 @@ codis-fe: codis-deps
 
 # codis-shake embeds the RedisShake v4.8.0 kernel (pkg/shake) and runs one data
 # migration task per process on behalf of codis-dashboard.
-codis-shake: codis-deps
-	go build $(VERSION_LDFLAGS) -o bin/codis-shake ./cmd/shake
+codis-shake: codis-deps check-pgo
+	go build $(PGO_FLAG) $(VERSION_LDFLAGS) -o bin/codis-shake ./cmd/shake
+
+# check-pgo validates an explicit PGO_PROFILE. Without PGO_PROFILE the build
+# keeps `go build`'s default -pgo=auto, which uses cmd/<binary>/default.pgo when
+# present; nothing is required and no profile is fabricated here.
+check-pgo:
+	@if [ -n "$(strip $(PGO_PROFILE))" ] && [ ! -f "$(strip $(PGO_PROFILE))" ]; then \
+		echo "ERROR: PGO_PROFILE=$(strip $(PGO_PROFILE)) does not exist"; \
+		echo "Supply a real CPU profile, e.g. from a Linux load test: go test -run XXX -bench BenchmarkHotKeyCache -cpuprofile cpu.pprof ./pkg/proxy"; \
+		exit 1; \
+	fi
+
+pgo-info:
+	@echo "PGO_PROFILE=$(if $(strip $(PGO_PROFILE)),$(strip $(PGO_PROFILE)),<unset>)"
+	@echo "PGO_FLAG=$(if $(strip $(PGO_PROFILE)),-pgo=$(strip $(PGO_PROFILE)),<empty, go build uses -pgo=auto>)"
+	@if [ -f cmd/proxy/default.pgo ]; then echo "cmd/proxy/default.pgo: present"; else echo "cmd/proxy/default.pgo: absent (PGO inactive unless PGO_PROFILE is set)"; fi
+	@if [ -f cmd/shake/default.pgo ]; then echo "cmd/shake/default.pgo: present"; else echo "cmd/shake/default.pgo: absent (PGO inactive unless PGO_PROFILE is set)"; fi
 
 check-server-toolchain:
 	@which g++ >/dev/null 2>&1 || { echo "ERROR: g++ required to build codis-server (fast_float C++17 dependency)."; echo "Install: dnf install -y gcc-c++ (EL/Rocky) or apt install -y g++"; exit 1; }

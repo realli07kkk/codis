@@ -5,82 +5,70 @@ package rpc
 
 import (
 	"context"
+	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
-func TestIdleConnCleanerLifecycle(t *testing.T) {
-	var ticks int32
-	c := newIdleConnCleaner(func() {
-		atomic.AddInt32(&ticks, 1)
-	}, 5*time.Millisecond)
-
-	c.Start()
-	c.Start() // starting twice must not run two copies of the loop
-	if !c.running() {
-		t.Fatal("cleaner should be running after Start")
+func TestTransportTuning(t *testing.T) {
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("client.Transport = %T, want *http.Transport", client.Transport)
 	}
-
-	deadline := time.Now().Add(5 * time.Second)
-	for atomic.LoadInt32(&ticks) < 2 {
-		if time.Now().After(deadline) {
-			t.Fatal("cleaner loop did not tick")
-		}
-		time.Sleep(time.Millisecond)
+	if tr.MaxIdleConns != 512 {
+		t.Fatalf("MaxIdleConns = %d", tr.MaxIdleConns)
 	}
-
-	c.Close()
-	if c.running() {
-		t.Fatal("cleaner should be stopped after Close")
+	if tr.MaxIdleConnsPerHost != 64 {
+		t.Fatalf("MaxIdleConnsPerHost = %d", tr.MaxIdleConnsPerHost)
 	}
-	// Close also drops the idle connections once, so take the count after it.
-	stopped := atomic.LoadInt32(&ticks)
-	time.Sleep(50 * time.Millisecond)
-	if got := atomic.LoadInt32(&ticks); got != stopped {
-		t.Fatalf("cleaner loop still ticking after Close: %d -> %d", stopped, got)
+	if tr.IdleConnTimeout != 90*time.Second {
+		t.Fatalf("IdleConnTimeout = %v", tr.IdleConnTimeout)
 	}
-
-	c.Close() // Close is idempotent
-	c.Start()
-	if !c.running() {
-		t.Fatal("cleaner should restart after Close")
+	if tr.ReadBufferSize != 64<<10 || tr.WriteBufferSize != 64<<10 {
+		t.Fatalf("buffers = %d/%d", tr.ReadBufferSize, tr.WriteBufferSize)
 	}
-	c.Close()
 }
 
-func TestDefaultClientIdleCleanerStops(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+// TestDefaultClientIdleConnectionsClose verifies CloseDefaultClient still drops
+// idle connections for shutdown cleanup even though the periodic cleaner is
+// gone: a request after CloseDefaultClient must dial a fresh TCP connection.
+func TestDefaultClientIdleConnectionsClose(t *testing.T) {
+	var newConns int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{}`)
 	}))
+	srv.Config.ConnState = func(c net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			atomic.AddInt32(&newConns, 1)
+		}
+	}
+	srv.Start()
 	defer srv.Close()
 
 	if err := ApiGetJson(srv.URL, nil); err != nil {
 		t.Fatal(err)
 	}
-	if !defaultIdleCleaner.running() {
-		t.Fatal("idle cleaner should be started by the first request")
-	}
-	if err := CloseDefaultClient(); err != nil {
-		t.Fatal(err)
-	}
-	if defaultIdleCleaner.running() {
-		t.Fatal("idle cleaner should be stopped by CloseDefaultClient")
-	}
-
-	// A later request starts the cleaner again, so stopping it is not a
-	// one-way switch for the shared client.
 	if err := ApiGetJson(srv.URL, nil); err != nil {
 		t.Fatal(err)
 	}
-	if !defaultIdleCleaner.running() {
-		t.Fatal("idle cleaner should restart on the next request")
+	if got := atomic.LoadInt32(&newConns); got != 1 {
+		t.Fatalf("idle connection was not reused before close: new conns = %d", got)
 	}
+
 	if err := CloseDefaultClient(); err != nil {
 		t.Fatal(err)
+	}
+	if err := ApiGetJson(srv.URL, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := atomic.LoadInt32(&newConns); got != 2 {
+		t.Fatalf("CloseDefaultClient did not drop the idle connection: new conns = %d", got)
 	}
 }
 
@@ -110,5 +98,90 @@ func TestApiPostJsonWithContextCanceled(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("request was not canceled")
+	}
+}
+
+// TestApiPutJsonWithTimeoutReusesClient verifies the per-call deadline is
+// applied on top of the shared client instead of allocating a new one.
+func TestApiPutJsonWithTimeoutReusesClient(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+			_, _ = io.WriteString(w, `{}`)
+		case <-r.Context().Done():
+		}
+	}))
+	defer func() {
+		close(release)
+		srv.Close()
+	}()
+
+	start := time.Now()
+	err := ApiPutJsonWithTimeout(srv.URL, map[string]string{"k": "v"}, nil, 30*time.Millisecond)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected timeout error")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("per-call timeout was ignored: elapsed = %v", elapsed)
+	}
+}
+
+func TestApiMarshalJsonCompactEquivalent(t *testing.T) {
+	type payload struct {
+		Name   string            `json:"name"`
+		Nested []int             `json:"nested"`
+		Labels map[string]string `json:"labels,omitempty"`
+	}
+	cases := []any{
+		payload{Name: "codis", Nested: []int{1, 2, 3}, Labels: map[string]string{"a": "b"}},
+		map[string]any{"revision": 7, "limit": 25, "enabled": true},
+		[]string{"group-1", "group-2", "group-3"},
+		NewRemoteError(io.EOF),
+		nil,
+	}
+	for i, v := range cases {
+		old, err := json.MarshalIndent(v, "", "    ")
+		if err != nil {
+			t.Fatalf("case %d: MarshalIndent: %v", i, err)
+		}
+		got, err := apiMarshalJson(v)
+		if err != nil {
+			t.Fatalf("case %d: apiMarshalJson: %v", i, err)
+		}
+
+		var want, have any
+		if err := json.Unmarshal(old, &want); err != nil {
+			t.Fatalf("case %d: decode old: %v", i, err)
+		}
+		if err := json.Unmarshal(got, &have); err != nil {
+			t.Fatalf("case %d: decode new: %v", i, err)
+		}
+		if !reflect.DeepEqual(want, have) {
+			t.Fatalf("case %d: payloads differ:\n old = %s\n new = %s", i, old, got)
+		}
+		if containsIndent(got) {
+			t.Fatalf("case %d: output is still indented: %s", i, got)
+		}
+	}
+}
+
+func containsIndent(b []byte) bool {
+	for i := 0; i+1 < len(b); i++ {
+		if b[i] == '\n' && (b[i+1] == ' ' || b[i+1] == '\t') {
+			return true
+		}
+	}
+	return false
+}
+
+func TestApiResponseJsonCompact(t *testing.T) {
+	status, body := ApiResponseJson(map[string]string{"name": "codis"})
+	if status != 200 {
+		t.Fatalf("status = %d", status)
+	}
+	if body != `{"name":"codis"}` {
+		t.Fatalf("body = %q", body)
 	}
 }

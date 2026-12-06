@@ -4,7 +4,6 @@
 package unsafe2
 
 import (
-	"runtime"
 	"unsafe"
 
 	"github.com/CodisLabs/codis/pkg/utils/sync2/atomic2"
@@ -16,6 +15,12 @@ func OffheapBytes() int64 {
 	return allocOffheapBytes.Int64()
 }
 
+// cgoSlice is an off-heap buffer.
+//
+// It deliberately installs no runtime finalizer: a finalizer costs one runtime
+// registration per allocation and still delays the release by a GC cycle. The
+// owner must call FreeSlice (or, for a buffered connection, Conn.Close /
+// ReleaseReader / ReleaseWriter) exactly once. See pkg/proxy/redis/conn.go.
 type cgoSlice struct {
 	ptr unsafe.Pointer
 	buf []byte
@@ -32,12 +37,10 @@ func newCGoSlice(n int, force bool) Slice {
 		allocOffheapBytes.Sub(int64(n))
 		return nil
 	}
-	s := &cgoSlice{
+	return &cgoSlice{
 		ptr: p,
 		buf: unsafe.Slice((*byte)(p), n),
 	}
-	runtime.SetFinalizer(s, (*cgoSlice).reclaim)
-	return s
 }
 
 func (s *cgoSlice) Type() string {
@@ -56,7 +59,6 @@ func (s *cgoSlice) reclaim() {
 	allocOffheapBytes.Sub(int64(len(s.buf)))
 	s.ptr = nil
 	s.buf = nil
-	runtime.SetFinalizer(s, nil)
 }
 
 func (s *cgoSlice) Slice2(beg, end int) Slice {

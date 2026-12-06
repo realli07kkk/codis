@@ -282,6 +282,17 @@ type DataMigrationCreateRequest struct {
 	TargetRedisMaxQPS  int    `json:"target_redis_max_qps"`
 	PipelineCountLimit int    `json:"pipeline_count_limit"`
 	EmptyDBBeforeSync  bool   `json:"empty_db_before_sync"`
+
+	// Scan-mode / writer tuning (K2, K5). Zero keeps the reader/writer
+	// defaults, so an absent field stays backward compatible.
+	ScanCount        int `json:"scan_count"`
+	ScanDumpParallel int `json:"scan_dump_parallel"`
+	ScanQueueSize    int `json:"scan_queue_size"`
+	WriterParallel   int `json:"writer_parallel"`
+
+	// StreamRDB forces the K6 in-memory RDB streaming parser on or off. nil
+	// (absent) keeps the mode-derived default.
+	StreamRDB *bool `json:"stream_rdb"`
 }
 
 func (r *DataMigrationCreateRequest) normalizeMode() string {
@@ -345,42 +356,46 @@ func (m *DataMigrationManager) Topology() (*DataMigrationTopology, error) {
 	return snap.topology(), nil
 }
 
+// codisTopologySnapshot derives the Group Master / slot ownership view from the
+// published snapshot, lock-free: the data-integration console must not queue
+// behind a topology write.
 func (s *Topom) codisTopologySnapshot() (*codisTopologySnapshot, error) {
-	ctx, err := s.newContext()
+	snap, err := s.readTopoSnapshot()
 	if err != nil {
 		return nil, err
 	}
-	snap := &codisTopologySnapshot{byGroup: make(map[int][]int)}
+	ctx := snap.newContext()
+	snap2 := &codisTopologySnapshot{byGroup: make(map[int][]int)}
 	for _, slot := range ctx.slots {
 		if slot.Action.State != models.ActionNothing {
-			snap.actions++
+			snap2.actions++
 		}
 		if slot.GroupId == 0 {
-			snap.unassigned++
+			snap2.unassigned++
 			continue
 		}
-		snap.byGroup[slot.GroupId] = append(snap.byGroup[slot.GroupId], slot.Id)
+		snap2.byGroup[slot.GroupId] = append(snap2.byGroup[slot.GroupId], slot.Id)
 	}
-	gids := make([]int, 0, len(snap.byGroup))
-	for gid := range snap.byGroup {
+	gids := make([]int, 0, len(snap2.byGroup))
+	for gid := range snap2.byGroup {
 		gids = append(gids, gid)
 	}
 	sort.Ints(gids)
 	for _, gid := range gids {
-		slots := snap.byGroup[gid]
+		slots := snap2.byGroup[gid]
 		sort.Ints(slots)
 		master := ctx.getGroupMaster(gid)
 		if master == "" {
-			snap.missingMaster = append(snap.missingMaster, gid)
+			snap2.missingMaster = append(snap2.missingMaster, gid)
 		}
-		snap.groups = append(snap.groups, DataMigrationTopologyGroup{
+		snap2.groups = append(snap2.groups, DataMigrationTopologyGroup{
 			GroupID:   gid,
 			Master:    master,
 			SlotCount: len(slots),
 			Slots:     dataMigrationSlotRanges(slots),
 		})
 	}
-	return snap, nil
+	return snap2, nil
 }
 
 func (s *codisTopologySnapshot) topology() *DataMigrationTopology {
@@ -508,6 +523,12 @@ func (m *DataMigrationManager) buildSpec(req *DataMigrationCreateRequest) (*migr
 			PipelineCountLimit: req.PipelineCountLimit,
 			EmptyDBBeforeSync:  req.EmptyDBBeforeSync,
 			LogLevel:           "info",
+			// Zero keeps the reader/writer defaults in ShakeOptions.
+			ScanCount:        req.ScanCount,
+			ScanDumpParallel: req.ScanDumpParallel,
+			ScanQueueSize:    req.ScanQueueSize,
+			WriterParallel:   req.WriterParallel,
+			StreamRDB:        req.StreamRDB,
 		},
 		ParentPID: os.Getpid(),
 	}

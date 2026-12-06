@@ -14,6 +14,8 @@ import (
 )
 
 func (s *Topom) AddSentinel(addr string) error {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ctx, err := s.newContext()
@@ -44,6 +46,8 @@ func (s *Topom) AddSentinel(addr string) error {
 }
 
 func (s *Topom) DelSentinel(addr string, force bool) error {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ctx, err := s.newContext()
@@ -85,12 +89,15 @@ func (s *Topom) DelSentinel(addr string, force bool) error {
 }
 
 func (s *Topom) SwitchMasters(masters map[int]string) error {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return ErrClosedTopom
 	}
 	s.ha.masters = masters
+	s.publishStatsView()
 
 	if len(masters) != 0 {
 		cache := &redis.InfoCache{
@@ -112,6 +119,7 @@ func (s *Topom) rewatchSentinels(servers []string) {
 	}
 	if len(servers) == 0 {
 		s.ha.masters = nil
+		s.publishStatsView()
 	} else {
 		s.ha.monitor = redis.NewSentinel(s.config.ProductName, s.config.ProductAuth)
 		s.ha.monitor.LogFunc = log.Warnf
@@ -169,6 +177,8 @@ func (s *Topom) rewatchSentinels(servers []string) {
 }
 
 func (s *Topom) ResyncSentinels() error {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ctx, err := s.newContext()

@@ -21,6 +21,48 @@ type Client interface {
 	Close() error
 }
 
+// PrefixReader is an optional, read-only capability: a coordinator may
+// implement it to return every direct child under a directory in one scan.
+//
+// ReadPrefix returns the direct child key -> value map under prefix in a single
+// scan. Keys are full child paths (prefix + "/" + name), matching what List
+// reports. A nil value means the child key itself does not exist while deeper
+// nested keys under it do (for example only group/group-0001/legacy exists and
+// group/group-0001 does not): callers must not silently treat such a directory
+// as empty. Implementations that do not need this capability simply omit
+// ReadPrefix, and callers fall back to List + Read.
+type PrefixReader interface {
+	ReadPrefix(prefix string) (map[string][]byte, error)
+}
+
+// BatchReader is an optional, read-only capability: a coordinator may
+// implement it to read a set of exact keys in one batched transaction
+// (etcd Txn(OpGet...)).
+//
+// ReadBatch returns the requested key -> value map. Every key that still
+// exists is present in the map, even when its stored value is empty (a nil
+// value then means "exists with no bytes"). A key that does not exist is
+// simply absent, which is how a caller reproduces the old Read(path, must)
+// semantics: presence = the key exists, absence + must = ErrNotExist. Keys are
+// read in deterministic order and a failure aborts every remaining batch.
+type BatchReader interface {
+	ReadBatch(paths []string) (map[string][]byte, error)
+}
+
+// BatchWriter is an optional write capability: a coordinator may implement it
+// to write a key/value set in batched transactions (etcd Txn(OpPut...)).
+//
+// The batches are NOT one cross-batch transaction, exactly like the per-key
+// Put loop they replace. When batch k fails or its result is unknown (timeout,
+// disconnect), every remaining batch is skipped and an explicit error is
+// returned; the caller must then keep its local cache untouched and mark every
+// key of the operation dirty (or re-read it through a linearizable prefix read)
+// so the cache converges to what etcd actually committed. A retry is safe
+// because OpPut overwrites.
+type BatchWriter interface {
+	UpdateBatch(kvs map[string][]byte) error
+}
+
 // LockClient is implemented by coordinators that support the revision-conditioned
 // operations required by the persistent topom lock (contract §2).
 type LockClient interface {

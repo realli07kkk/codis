@@ -29,6 +29,9 @@ func newBareTopom() *Topom {
 	s.exit.C = make(chan struct{})
 	s.closeDone = make(chan struct{})
 	s.online = true
+	// online is mirrored in an atomic flag for the lock-free IsOnline; a bare
+	// topom built without Start must set both.
+	s.onlineFlag.Store(true)
 	return s
 }
 

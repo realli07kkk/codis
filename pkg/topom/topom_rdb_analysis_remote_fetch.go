@@ -9,7 +9,6 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -25,16 +24,38 @@ const (
 	rdbAnalysisRemoteFetchDefaultFilename = "dump.rdb"
 )
 
+// rdbAnalysisRemoteFetchFile is an open, validated remote RDB stream. It is
+// consumed directly by the parse job; nothing is written to disk.
 type rdbAnalysisRemoteFetchFile struct {
 	source string
-	path   string
 	size   int64
+	body   io.ReadCloser
+}
+
+// rdbAnalysisRemoteFetchBody keeps the fetch concurrency slot until the parse
+// job (or an error path) closes the response body.
+type rdbAnalysisRemoteFetchBody struct {
+	io.ReadCloser
+	release func()
+}
+
+func (b *rdbAnalysisRemoteFetchBody) Close() error {
+	err := b.ReadCloser.Close()
+	if b.release != nil {
+		release := b.release
+		b.release = nil
+		release()
+	}
+	return err
 }
 
 type rdbAnalysisRemoteFetchTarget struct {
 	serverAddr string
 }
 
+// verifyRDBAnalysisRemoteFetchServer resolves the server against the published
+// topology snapshot, lock-free: an RDB analysis request must not queue behind a
+// slow topology write.
 func (s *Topom) verifyRDBAnalysisRemoteFetchServer(addr string) (rdbAnalysisRemoteFetchTarget, error) {
 	addr = strings.TrimSpace(addr)
 	if addr == "" {
@@ -44,13 +65,11 @@ func (s *Topom) verifyRDBAnalysisRemoteFetchServer(addr string) (rdbAnalysisRemo
 		return rdbAnalysisRemoteFetchTarget{}, errors.Errorf("invalid rdb analysis remote fetch server_addr = %s", addr)
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	ctx, err := s.newContext()
+	snap, err := s.readTopoSnapshot()
 	if err != nil {
 		return rdbAnalysisRemoteFetchTarget{}, err
 	}
+	ctx := snap.newContext()
 	if _, _, err := ctx.getGroupByServer(addr); err != nil {
 		return rdbAnalysisRemoteFetchTarget{}, errors.Errorf("rdb analysis remote fetch server %s is not in current product", addr)
 	}
@@ -99,7 +118,14 @@ func (m *RDBAnalysisManager) fetchRemoteRDB(ctx stdcontext.Context, target rdbAn
 		log.Warnf("rdb analysis remote fetch server-[%s] reject err=%s", serverAddr, err)
 		return nil, err
 	}
-	defer m.releaseRemoteFetch()
+	// The concurrency slot is normally transferred to the returned body and
+	// released when the parse job closes it; every error path releases here.
+	slotHandedOff := false
+	defer func() {
+		if !slotHandedOff {
+			m.releaseRemoteFetch()
+		}
+	}()
 	log.Warnf("rdb analysis remote fetch server-[%s] start", serverAddr)
 
 	u := &url.URL{
@@ -121,7 +147,12 @@ func (m *RDBAnalysisManager) fetchRemoteRDB(ctx stdcontext.Context, target rdbAn
 		log.Warnf("rdb analysis remote fetch server-[%s] http failed in %v err=%s", serverAddr, time.Since(start), err)
 		return nil, err
 	}
-	defer rsp.Body.Close()
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			_ = rsp.Body.Close()
+		}
+	}()
 
 	if rsp.StatusCode != http.StatusOK {
 		err := errors.Errorf("redis rdb export returned %d %s", rsp.StatusCode, http.StatusText(rsp.StatusCode))
@@ -136,54 +167,36 @@ func (m *RDBAnalysisManager) fetchRemoteRDB(ctx stdcontext.Context, target rdbAn
 		return nil, err
 	}
 
-	if err := os.MkdirAll(filepath.Join(m.workspace, "remote"), 0755); err != nil {
-		err = errors.Trace(err)
-		log.Warnf("rdb analysis remote fetch server-[%s] mkdir failed in %v err=%s", serverAddr, time.Since(start), err)
-		return nil, err
-	}
-	tmp, err := os.CreateTemp(filepath.Join(m.workspace, "remote"), "rdb-remote-*.rdb")
-	if err != nil {
-		err = errors.Trace(err)
-		log.Warnf("rdb analysis remote fetch server-[%s] create temp failed in %v err=%s", serverAddr, time.Since(start), err)
-		return nil, err
-	}
-	path := tmp.Name()
-	defer tmp.Close()
-
-	limited := &io.LimitedReader{R: rsp.Body, N: m.maxUpload + 1}
-	n, err := io.Copy(tmp, limited)
-	if err != nil {
-		os.Remove(path)
-		err = errors.Trace(err)
-		log.Warnf("rdb analysis remote fetch server-[%s] copy failed bytes=%d content_length=%d in %v err=%s",
-			serverAddr, n, rsp.ContentLength, time.Since(start), err)
-		return nil, err
-	}
-	if n > m.maxUpload {
-		os.Remove(path)
-		err := errors.Errorf("rdb remote fetch exceeds max size %s", bytesize.Int64(m.maxUpload).HumanString())
-		log.Warnf("rdb analysis remote fetch server-[%s] copy exceeded max bytes=%d max_size=%d content_length=%d in %v err=%s",
-			serverAddr, n, m.maxUpload, rsp.ContentLength, time.Since(start), err)
-		return nil, err
-	}
 	source := "remote-http:" + serverAddr + "/" + rdbAnalysisRemoteFetchFilename(rsp.Header.Get("Content-Disposition"))
-	log.Warnf("rdb analysis remote fetch server-[%s] downloaded bytes=%d content_length=%d source=%s in %v",
-		serverAddr, n, rsp.ContentLength, source, time.Since(start))
+	log.Warnf("rdb analysis remote fetch server-[%s] streaming content_length=%d source=%s in %v",
+		serverAddr, rsp.ContentLength, source, time.Since(start))
+	handedOff = true
+	slotHandedOff = true
 	return &rdbAnalysisRemoteFetchFile{
 		source: source,
-		path:   path,
-		size:   n,
+		size:   rsp.ContentLength,
+		body: &rdbAnalysisRemoteFetchBody{
+			ReadCloser: rsp.Body,
+			release:    m.releaseRemoteFetch,
+		},
 	}, nil
 }
 
 func (m *RDBAnalysisManager) startRemoteFetch(ctx stdcontext.Context, target rdbAnalysisRemoteFetchTarget, options RDBAnalysisOptions) (*RDBAnalysisJob, error) {
-	file, err := m.fetchRemoteRDB(ctx, target)
+	// The body is consumed by the background parse job after this handler
+	// returns, so strip the request cancellation while keeping its values.
+	fetchCtx := stdcontext.WithoutCancel(ctx)
+	file, err := m.fetchRemoteRDB(fetchCtx, target)
 	if err != nil {
 		return nil, err
 	}
-	job, err := m.startJob(file.source, file.path, file.size, true, options)
+	size := file.size
+	if size < 0 {
+		size = 0
+	}
+	job, err := m.startStreamingJob(file.source, file.body, size, m.maxUpload, options)
 	if err != nil {
-		os.Remove(file.path)
+		_ = file.body.Close()
 		log.Warnf("rdb analysis remote fetch server-[%s] create job failed source=%s size=%d err=%s",
 			target.serverAddr, file.source, file.size, err)
 		return nil, err

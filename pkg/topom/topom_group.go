@@ -13,6 +13,8 @@ import (
 )
 
 func (s *Topom) CreateGroup(gid int) error {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ctx, err := s.newContext()
@@ -36,6 +38,8 @@ func (s *Topom) CreateGroup(gid int) error {
 }
 
 func (s *Topom) RemoveGroup(gid int) error {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ctx, err := s.newContext()
@@ -56,6 +60,8 @@ func (s *Topom) RemoveGroup(gid int) error {
 }
 
 func (s *Topom) ResyncGroup(gid int) error {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ctx, err := s.newContext()
@@ -79,6 +85,8 @@ func (s *Topom) ResyncGroup(gid int) error {
 }
 
 func (s *Topom) ResyncGroupAll() error {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ctx, err := s.newContext()
@@ -101,37 +109,65 @@ func (s *Topom) ResyncGroupAll() error {
 	return nil
 }
 
-func (s *Topom) GroupAddServer(gid int, dc, addr string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	ctx, err := s.newContext()
-	if err != nil {
-		return err
-	}
-
+// groupAddServerCheck applies the topology preconditions of GroupAddServer and
+// returns the group the server would join. Callers hold Topom.mu.
+func (s *Topom) groupAddServerCheck(ctx *context, gid int, addr string) (*models.Group, error) {
 	if addr == "" {
-		return errors.Errorf("invalid server address")
+		return nil, errors.Errorf("invalid server address")
 	}
 
 	for _, g := range ctx.group {
 		for _, x := range g.Servers {
 			if x.Addr == addr {
-				return errors.Errorf("server-[%s] already exists", addr)
+				return nil, errors.Errorf("server-[%s] already exists", addr)
 			}
 		}
 	}
 
 	g, err := ctx.getGroup(gid)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if g.Promoting.State != models.ActionNothing {
-		return errors.Errorf("group-[%d] is promoting", g.Id)
+		return nil, errors.Errorf("group-[%d] is promoting", g.Id)
 	}
+	return g, nil
+}
+
+func (s *Topom) GroupAddServer(gid int, dc, addr string) error {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
+
+	// The topology preconditions are cheap and are checked before the admission
+	// round trips, exactly like the historical ordering.
+	s.mu.Lock()
+	ctx, err := s.newContext()
+	if err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	if _, err := s.groupAddServerCheck(ctx, gid, addr); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	s.mu.Unlock()
 
 	// Replicas take the same path: every server must be a Valkey codis-server
-	// before it can join a group.
-	if err := s.checkValkeyCodisServer(s.stats.redisp, addr); err != nil {
+	// before it can join a group. Adding a server always checks it in real time
+	// (D12 first line of defense), and the check runs outside Topom.mu so the
+	// admission RPCs cannot block the Dashboard.
+	if err := s.admitValkeyCodisServer(s.stats.redisp, addr, true); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ctx, err = s.newContext()
+	if err != nil {
+		return err
+	}
+	g, err := s.groupAddServerCheck(ctx, gid, addr)
+	if err != nil {
 		return err
 	}
 
@@ -154,6 +190,8 @@ func (s *Topom) GroupAddServer(gid int, dc, addr string) error {
 }
 
 func (s *Topom) GroupDelServer(gid int, addr string) error {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ctx, err := s.newContext()
@@ -209,6 +247,8 @@ func (s *Topom) GroupDelServer(gid int, addr string) error {
 }
 
 func (s *Topom) GroupPromoteServer(gid int, addr string) error {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ctx, err := s.newContext()
@@ -291,6 +331,7 @@ func (s *Topom) GroupPromoteServer(gid int, addr string) error {
 			}
 			if s.ha.masters != nil {
 				delete(s.ha.masters, gid)
+				s.publishStatsView()
 			}
 		}
 
@@ -396,6 +437,8 @@ func (s *Topom) trySwitchGroupMaster(gid int, master string, cache *redis.InfoCa
 }
 
 func (s *Topom) EnableReplicaGroups(gid int, addr string, value bool) error {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ctx, err := s.newContext()
@@ -426,6 +469,8 @@ func (s *Topom) EnableReplicaGroups(gid int, addr string, value bool) error {
 }
 
 func (s *Topom) EnableReplicaGroupsAll(value bool) error {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ctx, err := s.newContext()
@@ -460,6 +505,8 @@ func (s *Topom) EnableReplicaGroupsAll(value bool) error {
 }
 
 func (s *Topom) SyncCreateAction(addr string) error {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ctx, err := s.newContext()
@@ -486,6 +533,8 @@ func (s *Topom) SyncCreateAction(addr string) error {
 }
 
 func (s *Topom) SyncRemoveAction(addr string) error {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ctx, err := s.newContext()
@@ -512,6 +561,8 @@ func (s *Topom) SyncRemoveAction(addr string) error {
 }
 
 func (s *Topom) SyncActionPrepare() (string, error) {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ctx, err := s.newContext()
@@ -545,6 +596,8 @@ func (s *Topom) SyncActionPrepare() (string, error) {
 }
 
 func (s *Topom) SyncActionComplete(addr string, failed bool) error {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ctx, err := s.newContext()

@@ -87,22 +87,20 @@ func (s *Topom) HotKeyCacheInvalidate(req *proxy.HotKeyCacheBroadcastRequest) (*
 	return result, nil
 }
 
+// hotKeyCacheFanoutTargets resolves the broadcast targets from the published
+// snapshot, lock-free, so a slow topology write cannot delay a hot-key
+// invalidation broadcast.
 func (s *Topom) hotKeyCacheFanoutTargets(sourceProxyToken string) ([]*models.Proxy, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return nil, ErrClosedTopom
-	}
-	ctx, err := s.newContext()
+	snap, err := s.readTopoSnapshot()
 	if err != nil {
 		return nil, err
 	}
-	if ctx.proxy[sourceProxyToken] == nil {
+	if snap.proxy[sourceProxyToken] == nil {
 		return nil, errors.Errorf("proxy-[%s] does not exist", sourceProxyToken)
 	}
 
-	targets := make([]*models.Proxy, 0, len(ctx.proxy))
-	for _, p := range ctx.proxy {
+	targets := make([]*models.Proxy, 0, len(snap.proxy))
+	for _, p := range snap.proxy {
 		if p.Token == sourceProxyToken {
 			continue
 		}

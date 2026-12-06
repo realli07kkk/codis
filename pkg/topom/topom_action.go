@@ -9,7 +9,9 @@ import (
 	"time"
 
 	"github.com/CodisLabs/codis/pkg/models"
+	"github.com/CodisLabs/codis/pkg/utils/errors"
 	"github.com/CodisLabs/codis/pkg/utils/log"
+	"github.com/CodisLabs/codis/pkg/utils/redis"
 	"github.com/CodisLabs/codis/pkg/utils/sync2"
 )
 
@@ -76,30 +78,258 @@ func (s *Topom) ProcessSlotAction() error {
 func (s *Topom) processSlotAction(sid int) error {
 	var db int = 0
 	for s.IsOnline() {
-		if exec, err := s.newSlotActionExecutor(sid); err != nil {
+		// Entering the action builds the per-migration state (mapping, masters,
+		// batch options, admission verdict). That is the only part that touches
+		// Topom.mu, and the admission network I/O runs after it is released.
+		m, err := s.newSlotActionMigration(sid)
+		if err != nil {
 			return err
-		} else if exec == nil {
-			time.Sleep(time.Second)
-		} else {
-			n, nextdb, err := exec(db)
-			if err != nil {
-				return err
+		}
+		if m == nil {
+			if !s.sleepFor(time.Second) {
+				return nil
 			}
-			log.Debugf("slot-[%d] action executor %d", sid, n)
-
-			if n == 0 && nextdb == -1 {
-				return s.SlotActionComplete(sid)
-			}
-			status := fmt.Sprintf("[OK] Slot[%04d]@DB[%d]=%d", sid, db, n)
-			s.action.progress.status.Store(status)
-
-			if us := s.GetSlotActionInterval(); us != 0 {
-				time.Sleep(time.Microsecond * time.Duration(us))
-			}
-			db = nextdb
+			continue
+		}
+		complete, err := m.run(&db)
+		m.close()
+		if err != nil {
+			return err
+		}
+		if complete {
+			return s.SlotActionComplete(sid)
 		}
 	}
 	return nil
+}
+
+// slotActionMigration is one entry into a slot migration. It carries everything
+// a batch needs so the batch loop never takes Topom.mu: the source and target
+// masters, the parsed method and options, and the topology snapshot the
+// migration was entered against.
+type slotActionMigration struct {
+	s    *Topom
+	sid  int
+	from string
+	dest string
+
+	method int
+	option *redis.MigrateSlotAsyncOption
+
+	// topo is the published topology the action was entered against. The batch
+	// loop stops as soon as a topology write publishes a different snapshot, so
+	// the action is re-read (and the admission re-checked) instead of migrating
+	// on a stale mapping.
+	topo *topoSnapshot
+
+	finished bool
+	counted  bool
+	closed   bool
+}
+
+// newSlotActionMigration enters the slot action once. It reads the mapping and
+// captures every batch parameter under Topom.mu, then runs the D12 admission
+// check (a cache hit issues no RPC) after the lock is released. It returns
+// (nil, nil) when the action cannot run right now: the slot action is disabled,
+// or one of the groups is promoting.
+func (s *Topom) newSlotActionMigration(sid int) (*slotActionMigration, error) {
+	var (
+		from, dest string
+		method     int
+		option     *redis.MigrateSlotAsyncOption
+		finished   bool
+	)
+
+	s.mu.Lock()
+	ctx, err := s.newContext()
+	if err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+
+	m, err := ctx.getSlotMapping(sid)
+	if err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+
+	switch m.Action.State {
+
+	case models.ActionMigrating:
+
+		if s.action.disabled.IsTrue() {
+			s.mu.Unlock()
+			return nil, nil
+		}
+		if ctx.isGroupPromoting(m.GroupId) {
+			s.mu.Unlock()
+			return nil, nil
+		}
+		if ctx.isGroupPromoting(m.Action.TargetId) {
+			s.mu.Unlock()
+			return nil, nil
+		}
+
+		from = ctx.getGroupMaster(m.GroupId)
+		dest = ctx.getGroupMaster(m.Action.TargetId)
+
+		method, _ = models.ParseForwardMethod(s.config.MigrationMethod)
+		if method == models.ForwardSemiAsync {
+			option = &redis.MigrateSlotAsyncOption{
+				MaxBulks: s.config.MigrationAsyncMaxBulks,
+				MaxBytes: s.config.MigrationAsyncMaxBytes.AsInt(),
+				NumKeys:  s.config.MigrationAsyncNumKeys,
+				Timeout: min(time.Second*5,
+					s.config.MigrationTimeout.Duration()),
+			}
+		}
+
+	case models.ActionFinished:
+
+		finished = true
+
+	default:
+
+		s.mu.Unlock()
+		return nil, errors.Errorf("slot-[%d] action state is invalid", m.Id)
+
+	}
+	topo := s.topo.Load()
+	s.mu.Unlock()
+
+	// A migrating action that was persisted before a dashboard restart may
+	// never have passed through SlotActionPrepareFilter in this process, so the
+	// same admission check is re-run here before any SLOTSMGRT*/SLOTS* command.
+	// It runs outside Topom.mu; a node whose run_id changed since the last
+	// verdict (or that the stats collector reports unreachable) is re-checked.
+	if !finished {
+		if err := s.checkSlotActionServers(sid, from, dest, false); err != nil {
+			return nil, err
+		}
+	}
+
+	mig := &slotActionMigration{
+		s: s, sid: sid, from: from, dest: dest,
+		method: method, option: option, topo: topo, finished: finished,
+	}
+	if !finished {
+		s.action.executor.Incr()
+		mig.counted = true
+	}
+	return mig, nil
+}
+
+// close releases the executor accounting of this entry. It is idempotent so
+// both the single-batch executor and the batch loop can defer it.
+func (m *slotActionMigration) close() {
+	if m.closed {
+		return
+	}
+	m.closed = true
+	if m.counted {
+		m.s.action.executor.Decr()
+	}
+}
+
+// cancelled reports whether the migration must stop this entry. It only reads
+// atomics: the user's cancel switch, and the topology version, which changes on
+// every committed topology write.
+func (m *slotActionMigration) cancelled() bool {
+	if m.s.action.disabled.IsTrue() {
+		return true
+	}
+	return m.s.topo.Load() != m.topo
+}
+
+// run executes migration batches until the slot is drained, the action is
+// cancelled, or a topology write invalidates the captured version. It holds the
+// reused source connection for the whole loop and takes no Topom.mu.
+func (m *slotActionMigration) run(db *int) (bool, error) {
+	if m.finished {
+		return true, nil
+	}
+
+	var c *redis.Client
+	if m.from != "" {
+		var err error
+		c, err = m.s.action.redisp.GetClient(m.from)
+		if err != nil {
+			serverAdmission.invalidate(m.from)
+			return false, err
+		}
+		defer m.s.action.redisp.PutClient(c)
+	}
+
+	for m.s.IsOnline() {
+		if m.cancelled() {
+			return false, nil
+		}
+
+		n, nextdb, err := m.exec(c, *db)
+		if err != nil {
+			serverAdmission.invalidate(m.from)
+			return false, err
+		}
+		log.Debugf("slot-[%d] action executor %d", m.sid, n)
+
+		if n == 0 && nextdb == -1 {
+			return true, nil
+		}
+		status := fmt.Sprintf("[OK] Slot[%04d]@DB[%d]=%d", m.sid, *db, n)
+		m.s.action.progress.status.Store(status)
+
+		if us := m.s.GetSlotActionInterval(); us != 0 {
+			time.Sleep(time.Microsecond * time.Duration(us))
+		}
+		*db = nextdb
+	}
+	return false, nil
+}
+
+// exec runs one migration batch, exactly like the historical executor body: it
+// selects the database, issues the synchronous or semi-async migration command,
+// and walks the keyspace to the next non-empty database once the current one is
+// drained.
+func (m *slotActionMigration) exec(c *redis.Client, db int) (int, int, error) {
+	if m.from == "" {
+		return 0, -1, nil
+	}
+	if err := c.Select(db); err != nil {
+		return 0, -1, err
+	}
+	var do func() (int, error)
+
+	switch m.method {
+	case models.ForwardSync:
+		do = func() (int, error) {
+			return c.MigrateSlot(m.sid, m.dest)
+		}
+	case models.ForwardSemiAsync:
+		do = func() (int, error) {
+			return c.MigrateSlotAsync(m.sid, m.dest, m.option)
+		}
+	default:
+		log.Panicf("unknown forward method %d", int(m.method))
+	}
+
+	n, err := do()
+	if err != nil {
+		return 0, -1, err
+	} else if n != 0 {
+		return n, db, nil
+	}
+
+	nextdb := -1
+	keyspace, err := c.InfoKeySpace()
+	if err != nil {
+		return 0, -1, err
+	}
+	for i := range keyspace {
+		if (nextdb == -1 || i < nextdb) && db < i {
+			nextdb = i
+		}
+	}
+	return 0, nextdb, nil
 }
 
 func (s *Topom) ProcessSyncAction() error {

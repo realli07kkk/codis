@@ -28,7 +28,7 @@ func newHAFlagSet(cfg *haConfig) *flag.FlagSet {
 	fs.Var(&cfg.Version, "version", "print version")
 	fs.Var(&cfg.Log, "log", "set path/name of daily rotated log file")
 	fs.Var(&cfg.LogLevel, "log-level", "set the log-level")
-	fs.Var(&cfg.Interval, "interval", "set health check interval in seconds")
+	fs.Var(&cfg.Interval, "interval", "set health check interval: seconds (5) or a duration (250ms)")
 	fs.Var(&cfg.Dashboard, "dashboard", "dashboard address")
 	fs.Var(&cfg.NoMaintains, "no-maintains", "disable automatic maintenance")
 	return fs
