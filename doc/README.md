@@ -54,6 +54,7 @@ Codis 是基于代理的高性能 Redis 集群方案。本目录是项目的全�
 
 ## 真机验证
 
+- [validation/deployment_contract_zh.md](validation/deployment_contract_zh.md)：Linux 真机验证部署契约（开机前选型、单机与三机角色和端口、建群顺序、验收与回收），后续部署按此执行。
 - [validation/README.md](validation/README.md)：真机验证进度索引（各能力在 Linux 真机上的验证状态、环境记录与遗留项；每个能力的详细验证记录在 `validation/` 下单独开文档）。真机验证脚本索引见 [scripts/validation/README.md](../scripts/validation/README.md)。
 - [validation/functional_regression_zh.md](validation/functional_regression_zh.md)：真机整体功能回归手册：模块↔脚本总表、一键套件、验证记录（长期维护）。
 - [validation/realmachine_checklist_zh.md](validation/realmachine_checklist_zh.md)：2026-12-04 轮次真机脚本验证清单与执行顺序（已于 ENV-03 执行完毕，结果见 6.7 节；不含性能测试），保留为可重复执行的参考。

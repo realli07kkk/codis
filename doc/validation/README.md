@@ -2,6 +2,8 @@
 
 本目录记录 Codis 各能力在**真机**上的验证进度。本文只是索引：状态在这里汇总，每个能力的环境、步骤、结果与证据单独开文档放在本目录，不写进这里。
 
+新建或复用真机前，按[真机验证部署契约](deployment_contract_zh.md)选择单机或三机，核对主机角色、端口和部署验收项。
+
 ## 口径
 
 - **真机**指 Linux 真实部署环境（云 ECS 或等价的物理机/虚拟机），不是 macOS 本机。macOS 上的单测、`make gotest`、`scripts/redis8_local_validation.py` e2e、Playwright headless 都只算本地回归，不计入真机验证。

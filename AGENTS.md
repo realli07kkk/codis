@@ -29,6 +29,8 @@ Recent history uses concise imperative or scoped summaries such as `utils: close
 
 Avoid editing generated build output in `bin/` or vendored code unless the task specifically requires it. Preserve user changes in the working tree. Prefer small, compatible fixes over broad rewrites; this project values stable Redis/proxy behavior and backward compatibility.
 
+Before provisioning or reusing Linux hosts for real-machine validation, select the single-host or three-host topology in [the deployment contract](doc/validation/deployment_contract_zh.md). Follow its role, port, and readiness tables. Record any topology override explicitly authorized by the user before provisioning.
+
 ## Project Knowledge Base
 
 Documentation is layered so you load only what the task needs: **this file → `doc/README.md` (the index, one line per document) → the specific document → the code anchors that document names.** Start every non-trivial task by reading `doc/README.md` and choosing documents by their one-line descriptions. Do not locate documentation by fuzzy-searching the repository for topic keywords; grep code only after reading the relevant document, and search for the file paths or identifiers it names. When you add or move a document, update `doc/README.md` (or the sub-index it lives under) in the same change so the chain stays intact.
