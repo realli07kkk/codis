@@ -11,6 +11,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -118,30 +119,20 @@ func (s *testServer) stop() {
 	})
 }
 
-// waitReady polls the endpoint until it accepts connections, at most 10s.
+// waitReady polls the endpoint until it reports readiness, at most 10s.
 func (s *testServer) waitReady(t *testing.T, tlsCfg *tls.Config) {
 	t.Helper()
-	u, err := url.Parse(s.endpoint)
-	if err != nil {
-		t.Fatalf("parse endpoint: %v", err)
-	}
+	// 端口监听早于选主和 RPC 就绪，不能以 TCP 握手代替就绪检查。
+	client := &http.Client{Timeout: time.Second, Transport: &http.Transport{TLSClientConfig: tlsCfg}}
+	defer client.CloseIdleConnections()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		ready := false
-		if tlsCfg != nil {
-			dialer := &tls.Dialer{Config: tlsCfg.Clone(), NetDialer: &net.Dialer{Timeout: time.Second}}
-			if conn, err := dialer.DialContext(context.Background(), "tcp", u.Host); err == nil {
-				_ = conn.Close()
-				ready = true
+		resp, err := client.Get(s.endpoint + "/readyz")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return
 			}
-		} else {
-			if conn, err := net.DialTimeout("tcp", u.Host, time.Second); err == nil {
-				_ = conn.Close()
-				ready = true
-			}
-		}
-		if ready {
-			return
 		}
 		time.Sleep(100 * time.Millisecond)
 	}

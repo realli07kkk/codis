@@ -34,3 +34,11 @@ func (e *unknownOutcome) Error() string { return e.err.Error() }
 func (e *unknownOutcome) Unwrap() error { return e.err }
 
 func (e *unknownOutcome) Rejected() bool { return false }
+
+// UnknownWrite 保留提交和回读的原始错误。回读被拒绝不能证明原提交失败。
+func UnknownWrite(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &unknownOutcome{err: err}
+}

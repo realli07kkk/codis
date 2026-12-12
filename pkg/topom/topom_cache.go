@@ -4,6 +4,10 @@
 package topom
 
 import (
+	"bytes"
+	stderrors "errors"
+	"fmt"
+
 	"github.com/CodisLabs/codis/pkg/models"
 	"github.com/CodisLabs/codis/pkg/utils/errors"
 	"github.com/CodisLabs/codis/pkg/utils/log"
@@ -73,37 +77,37 @@ func (s *Topom) refillCache() (bool, error) {
 	}
 	if slots, err := s.refillCacheSlots(s.cache.slots); err != nil {
 		log.ErrorErrorf(err, "store: load slots failed")
-		return changed, errors.Errorf("store: load slots failed")
+		return changed, errors.Errorf("store: load slots failed: %w", err)
 	} else {
 		s.cache.slots = slots
 	}
 	if group, err := s.refillCacheGroup(s.cache.group); err != nil {
 		log.ErrorErrorf(err, "store: load group failed")
-		return changed, errors.Errorf("store: load group failed")
+		return changed, errors.Errorf("store: load group failed: %w", err)
 	} else {
 		s.cache.group = group
 	}
 	if proxy, err := s.refillCacheProxy(s.cache.proxy); err != nil {
 		log.ErrorErrorf(err, "store: load proxy failed")
-		return changed, errors.Errorf("store: load proxy failed")
+		return changed, errors.Errorf("store: load proxy failed: %w", err)
 	} else {
 		s.cache.proxy = proxy
 	}
 	if sentinel, err := s.refillCacheSentinel(s.cache.sentinel); err != nil {
 		log.ErrorErrorf(err, "store: load sentinel failed")
-		return changed, errors.Errorf("store: load sentinel failed")
+		return changed, errors.Errorf("store: load sentinel failed: %w", err)
 	} else {
 		s.cache.sentinel = sentinel
 	}
 	if acl, err := s.refillCacheACL(s.cache.acl); err != nil {
 		log.ErrorErrorf(err, "store: load acl failed")
-		return changed, errors.Errorf("store: load acl failed")
+		return changed, errors.Errorf("store: load acl failed: %w", err)
 	} else {
 		s.cache.acl = acl
 	}
 	if config, err := s.refillCacheProxyQPSLimit(s.cache.proxyQPSLimit); err != nil {
 		log.ErrorErrorf(err, "store: load proxy qps limit failed")
-		return changed, errors.Errorf("store: load proxy qps limit failed")
+		return changed, errors.Errorf("store: load proxy qps limit failed: %w", err)
 	} else {
 		s.cache.proxyQPSLimit = config
 	}
@@ -214,7 +218,7 @@ func (s *Topom) storeUpdateSlotMapping(m *models.SlotMapping) error {
 	log.Warnf("update slot-[%d]:\n%s", m.Id, m.Encode())
 	if err := s.store.UpdateSlotMapping(m); err != nil {
 		log.ErrorErrorf(err, "store: update slot-[%d] failed", m.Id)
-		return errors.Errorf("store: update slot-[%d] failed", m.Id)
+		return &storeMutationError{fmt.Sprintf("store: update slot-[%d] failed", m.Id), err}
 	}
 	s.cacheSlotMapping(m)
 	s.publishTopoSnapshot()
@@ -243,6 +247,15 @@ func (s *Topom) markSlotsDirty(slots []*models.SlotMapping) {
 	}
 }
 
+// 兼容 CLI 的既有错误文本，同时允许调用方区分失败批次和底层错误。
+type storeMutationError struct {
+	message string
+	cause   error
+}
+
+func (e *storeMutationError) Error() string { return e.message }
+func (e *storeMutationError) Unwrap() error { return e.cause }
+
 // storeUpdateSlotMappings writes the collected slot mappings in one batched
 // call and only then reconciles the local cache: after every batch succeeds the
 // new values are written through, so the next context does not re-read them;
@@ -260,7 +273,7 @@ func (s *Topom) storeUpdateSlotMappings(slots []*models.SlotMapping) error {
 	if err := s.store.UpdateSlotMappings(slots); err != nil {
 		s.markSlotsDirty(slots)
 		log.ErrorErrorf(err, "store: update slots failed")
-		return errors.Errorf("store: update slots failed")
+		return &storeMutationError{"store: update slots failed", err}
 	}
 	for _, m := range slots {
 		if m.Id < 0 || m.Id >= len(s.cache.slots) {
@@ -316,7 +329,7 @@ func (s *Topom) storeCreateGroup(g *models.Group) error {
 	log.Warnf("create group-[%d]:\n%s", g.Id, g.Encode())
 	if err := s.store.UpdateGroup(g); err != nil {
 		log.ErrorErrorf(err, "store: create group-[%d] failed", g.Id)
-		return errors.Errorf("store: create group-[%d] failed", g.Id)
+		return &storeMutationError{fmt.Sprintf("store: create group-[%d] failed", g.Id), err}
 	}
 	s.cacheGroup(g)
 	s.publishTopoSnapshot()
@@ -327,7 +340,7 @@ func (s *Topom) storeUpdateGroup(g *models.Group) error {
 	log.Warnf("update group-[%d]:\n%s", g.Id, g.Encode())
 	if err := s.store.UpdateGroup(g); err != nil {
 		log.ErrorErrorf(err, "store: update group-[%d] failed", g.Id)
-		return errors.Errorf("store: update group-[%d] failed", g.Id)
+		return &storeMutationError{fmt.Sprintf("store: update group-[%d] failed", g.Id), err}
 	}
 	s.cacheGroup(g)
 	s.publishTopoSnapshot()
@@ -338,7 +351,7 @@ func (s *Topom) storeRemoveGroup(g *models.Group) error {
 	log.Warnf("remove group-[%d]:\n%s", g.Id, g.Encode())
 	if err := s.store.DeleteGroup(g.Id); err != nil {
 		log.ErrorErrorf(err, "store: remove group-[%d] failed", g.Id)
-		return errors.Errorf("store: remove group-[%d] failed", g.Id)
+		return &storeMutationError{fmt.Sprintf("store: remove group-[%d] failed", g.Id), err}
 	}
 	s.forgetGroup(g.Id)
 	s.publishTopoSnapshot()
@@ -349,7 +362,7 @@ func (s *Topom) storeCreateProxy(p *models.Proxy) error {
 	log.Warnf("create proxy-[%s]:\n%s", p.Token, p.Encode())
 	if err := s.store.UpdateProxy(p); err != nil {
 		log.ErrorErrorf(err, "store: create proxy-[%s] failed", p.Token)
-		return errors.Errorf("store: create proxy-[%s] failed", p.Token)
+		return &storeMutationError{fmt.Sprintf("store: create proxy-[%s] failed", p.Token), err}
 	}
 	s.cacheProxy(p)
 	s.publishTopoSnapshot()
@@ -360,7 +373,7 @@ func (s *Topom) storeUpdateProxy(p *models.Proxy) error {
 	log.Warnf("update proxy-[%s]:\n%s", p.Token, p.Encode())
 	if err := s.store.UpdateProxy(p); err != nil {
 		log.ErrorErrorf(err, "store: update proxy-[%s] failed", p.Token)
-		return errors.Errorf("store: update proxy-[%s] failed", p.Token)
+		return &storeMutationError{fmt.Sprintf("store: update proxy-[%s] failed", p.Token), err}
 	}
 	s.cacheProxy(p)
 	s.publishTopoSnapshot()
@@ -371,7 +384,7 @@ func (s *Topom) storeRemoveProxy(p *models.Proxy) error {
 	log.Warnf("remove proxy-[%s]:\n%s", p.Token, p.Encode())
 	if err := s.store.DeleteProxy(p.Token); err != nil {
 		log.ErrorErrorf(err, "store: remove proxy-[%s] failed", p.Token)
-		return errors.Errorf("store: remove proxy-[%s] failed", p.Token)
+		return &storeMutationError{fmt.Sprintf("store: remove proxy-[%s] failed", p.Token), err}
 	}
 	s.forgetProxy(p.Token)
 	s.publishTopoSnapshot()
@@ -382,7 +395,7 @@ func (s *Topom) storeUpdateSentinel(p *models.Sentinel) error {
 	log.Warnf("update sentinel:\n%s", p.Encode())
 	if err := s.store.UpdateSentinel(p); err != nil {
 		log.ErrorErrorf(err, "store: update sentinel failed")
-		return errors.Errorf("store: update sentinel failed")
+		return &storeMutationError{"store: update sentinel failed", err}
 	}
 	s.cache.sentinel = p
 	s.publishTopoSnapshot()
@@ -392,8 +405,10 @@ func (s *Topom) storeUpdateSentinel(p *models.Sentinel) error {
 func (s *Topom) storeUpdateACL(acl *models.ACL) error {
 	log.Warnf("update acl revision-[%d]", acl.Revision)
 	if err := s.store.UpdateACL(acl); err != nil {
-		log.ErrorErrorf(err, "store: update acl failed")
-		return errors.Errorf("store: update acl failed")
+		s.dirtyACLCache()
+		if e := s.confirmTarget(s.store.ACLPath(), acl.Encode(), err); e != nil {
+			return e
+		}
 	}
 	// Write the new ACL through: the commit succeeded, and both GetACL and the
 	// following proxy fan-out must see it without waiting for a refill.
@@ -405,10 +420,25 @@ func (s *Topom) storeUpdateACL(acl *models.ACL) error {
 func (s *Topom) storeUpdateProxyQPSLimit(config *models.ProxyQPSLimit) error {
 	log.Warnf("update proxy qps limit revision-[%d], limit-[%d]", config.Revision, config.Limit)
 	if err := s.store.UpdateProxyQPSLimit(config); err != nil {
-		log.ErrorErrorf(err, "store: update proxy qps limit failed")
-		return errors.Errorf("store: update proxy qps limit failed")
+		s.dirtyProxyQPSLimitCache()
+		if e := s.confirmTarget(s.store.ProxyQPSLimitPath(), config.Encode(), err); e != nil {
+			return e
+		}
 	}
 	s.cache.proxyQPSLimit = config
 	s.publishTopoSnapshot()
 	return nil
+}
+
+// 只确认当前目标，绝不重放写入。读失败或内容不同，下一次操作必须先回源。
+func (s *Topom) confirmTarget(key string, want []byte, writeErr error) error {
+	if models.IsRejected(writeErr) {
+		return errors.Errorf("store: update %s rejected: %w", key, writeErr)
+	}
+	data, readErr := s.store.Client().Read(key, false)
+	if readErr == nil && bytes.Equal(data, want) {
+		log.Warnf("store: confirmed current target after unknown write for %s", key)
+		return nil
+	}
+	return models.UnknownWrite(errors.Errorf("store: update %s result unknown: %w", key, stderrors.Join(writeErr, readErr)))
 }

@@ -121,7 +121,7 @@ func main() {
 	// coordinator_addr is only the last fallback for the endpoints.
 	client, err := cfg.CoordinatorArg.NewClient(config.CoordinatorAddr)
 	if err != nil {
-		log.PanicErrorf(err, "create etcd client failed")
+		log.PanicErrorf(err, "create etcd client failed for config\n%s", config)
 	}
 	defer client.Close()
 
@@ -164,6 +164,8 @@ func main() {
 	for i := 0; !s.IsClosed() && !s.IsOnline(); i++ {
 		if err := s.Start(true); err != nil {
 			switch {
+			case stderrors.Is(err, topom.ErrInitialization):
+				log.PanicErrorf(err, "dashboard failed to initialize topology")
 			case models.IsRejected(err):
 				// Permission/authentication failures cannot be fixed by a
 				// retry: report the reason and stop before listening.

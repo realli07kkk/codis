@@ -31,6 +31,8 @@ type context struct {
 		m map[string]net.IP
 	}
 	method int
+	// 只在本次已确认主角色的分发中解锁。磁盘上的旧 finished 不证明已升主。
+	confirmedMasterGroup int
 }
 
 func (ctx *context) getSlotMapping(sid int) (*models.SlotMapping, error) {
@@ -268,7 +270,7 @@ func (ctx *context) isGroupLocked(gid int) bool {
 		case models.ActionPrepared:
 			return true
 		case models.ActionFinished:
-			return false
+			return ctx.confirmedMasterGroup != gid
 		default:
 			log.Panicf("invalid state of group-[%d] = %s", g.Id, g.Encode())
 		}

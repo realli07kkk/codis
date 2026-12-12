@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	coordarg "github.com/CodisLabs/codis/cmd/internal/coordinator"
 	"github.com/CodisLabs/codis/pkg/models"
@@ -28,6 +29,14 @@ func (t *cmdAdmin) Main(cfg *adminConfig) {
 	t.coordinator = cfg.CoordinatorArg
 
 	switch cfg.Command {
+	case "etcd-preflight":
+		report, err := t.preflightEtcd(os.Getenv("CODIS_ETCDCTL_USER"))
+		if err != nil {
+			log.PanicErrorf(err, "etcd preflight failed")
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(report); err != nil {
+			log.PanicErrorf(err, "encode etcd preflight")
+		}
 	case "show-lock":
 		t.handleShowLock(cfg)
 	case "remove-lock":
@@ -194,10 +203,17 @@ func (t *cmdAdmin) dumpConfigV3() {
 	fmt.Println(string(b))
 }
 
-// readConfigV3 reads the whole product topology for --config-dump. Each read
-// goes through Store, which uses the coordinated prefix scan (one round trip
-// per directory) instead of one read per group, proxy or slot.
+// 在 etcd 上，所有目录都来自同一只读事务。
 func (t *cmdAdmin) readConfigV3(store *models.Store) (*ConfigV3, error) {
+	if reader, ok := store.Client().(interface {
+		TopologySnapshot(string) (models.Client, error)
+	}); ok {
+		snap, err := reader.TopologySnapshot(t.product)
+		if err != nil {
+			return nil, &stepError{format: "read topology snapshot failed", err: err}
+		}
+		store = models.NewStore(snap, t.product)
+	}
 	group, err := store.ListGroup()
 	if err != nil {
 		return nil, &stepError{format: "list group failed", err: err}
@@ -342,6 +358,9 @@ func (t *cmdAdmin) loadJsonConfigV3(file string) *ConfigV3 {
 
 	var proxy = make(map[string]*models.Proxy)
 	for _, p := range config.Proxy {
+		if p == nil || p.Token == "" || strings.Contains(p.Token, "/") {
+			log.Panicf("invalid proxy token")
+		}
 		if proxy[p.Token] != nil {
 			log.Panicf("proxy-%s already exists", p.Token)
 		}
@@ -351,6 +370,9 @@ func (t *cmdAdmin) loadJsonConfigV3(file string) *ConfigV3 {
 	var group = make(map[int]*models.Group)
 	var maddr = make(map[string]bool)
 	for _, g := range config.Group {
+		if g == nil {
+			log.Panicf("null group")
+		}
 		if g.Id <= 0 || g.Id > models.MaxGroupId {
 			log.Panicf("invalid group id = %d", g.Id)
 		}
@@ -361,6 +383,9 @@ func (t *cmdAdmin) loadJsonConfigV3(file string) *ConfigV3 {
 			log.Panicf("gorup-%04d is promoting", g.Id)
 		}
 		for _, x := range g.Servers {
+			if x == nil || x.Addr == "" {
+				log.Panicf("invalid server in group-%04d", g.Id)
+			}
 			addr := x.Addr
 			if maddr[addr] {
 				log.Panicf("server %s already exists", addr)
@@ -372,16 +397,19 @@ func (t *cmdAdmin) loadJsonConfigV3(file string) *ConfigV3 {
 
 	var slots = make(map[int]*models.SlotMapping)
 	for _, s := range config.Slots {
+		if s == nil {
+			log.Panicf("null slot")
+		}
 		if s.Id < 0 || s.Id >= models.MaxSlotNum {
 			log.Panicf("invalid slot id = %d", s.Id)
 		}
 		if slots[s.Id] != nil {
 			log.Panicf("slot-%04d already exists", s.Id)
 		}
-		if s.Action.State != models.ActionNothing {
+		if s.Action.State != models.ActionNothing || (s.GroupId == 0 && (s.Action.Index != 0 || s.Action.TargetId != 0)) {
 			log.Panicf("slot-%04d action is not empty", s.Id)
 		}
-		if g := group[s.GroupId]; g == nil || len(g.Servers) == 0 {
+		if g := group[s.GroupId]; s.GroupId != 0 && (g == nil || len(g.Servers) == 0) {
 			log.Panicf("slot-%04d with group-%04d doesn't exist or empty", s.Id, s.GroupId)
 		}
 		slots[s.Id] = s
@@ -410,20 +438,44 @@ func (t *cmdAdmin) handleConfigRestore(cfg *adminConfig) {
 	}
 }
 
-// restoreConfigV3 writes a dumped topology into an empty product: it keeps the
-// historical emptiness check and then writes slots, groups and proxies.
-func (t *cmdAdmin) restoreConfigV3(store *models.Store, config *ConfigV3) error {
-	proxy, err := store.ListProxy()
-	if err != nil {
-		return &stepError{format: "list proxy failed", err: err}
+func (t *cmdAdmin) restoreConfigV3(store *models.Store, config *ConfigV3) (err error) {
+	client := store.Client()
+	if writer, ok := client.(interface {
+		RestoreTopology(string, map[string][]byte) error
+	}); ok {
+		kvs := make(map[string][]byte, len(config.Group)+len(config.Proxy)+len(config.Slots))
+		for _, g := range config.Group {
+			kvs[store.GroupPath(g.Id)] = g.Encode()
+		}
+		for _, p := range config.Proxy {
+			kvs[store.ProxyPath(p.Token)] = p.Encode()
+		}
+		for _, m := range config.Slots {
+			kvs[store.SlotPath(m.Id)] = m.Encode()
+		}
+		return writer.RestoreTopology(t.product, kvs)
 	}
-	group, err := store.ListGroup()
-	if err != nil {
-		return &stepError{format: "list group failed", err: err}
+	// 内存客户端和旧的逐键适配器仍沿用原有写入方式。
+	_, lockable := client.(models.LockClient)
+	if lockable {
+		held, e := store.AcquireLock(&models.Topom{ProductName: t.product})
+		if e != nil {
+			return e
+		}
+		defer func() {
+			if e := store.ReleaseLock(held); e != nil {
+				err = stderrors.Join(err, e)
+			}
+		}()
 	}
-
-	if len(group) != 0 || len(proxy) != 0 {
-		return &stepError{format: "product %s is not empty", args: []any{t.product}}
+	keys, err := client.List(models.ProductDir(t.product), false)
+	if err != nil {
+		return &stepError{format: "list product failed", err: err}
+	}
+	for _, key := range keys {
+		if !lockable || key != store.LockPath() {
+			return &stepError{format: "product %s is not empty", args: []any{t.product}}
+		}
 	}
 	return writeConfigV3(store, config)
 }

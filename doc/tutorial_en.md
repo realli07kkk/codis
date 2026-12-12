@@ -181,9 +181,9 @@ cert_file = "tls/client.pem"
 key_file = "tls/client-key.pem"
 ```
 
-Role credentials: the Dashboard reads and writes this product's persistent metadata; a registering Proxy writes its own online key; a dynamically discovering FE enumerates `/codis3` across products and reads the Dashboard addresses, so it only needs the read access that discovery requires (use a static FE when products must be strictly isolated); Admin is authorized per query or change.
+Grant the Dashboard read and write access to the product's persistent metadata, including the lock and recovery markers. A registering Proxy needs **READWRITE** on its exact `/codis3/{product}/online-proxies/{token}` key for conditional creation and verification. The `all` mode also reads the product's `online-proxies/` prefix. Automatic startup via `--etcd` also reads the product's `topom` key. Dynamic FE needs read access under `/codis3/` across products. Use static FE for strict product isolation. Grant Admin permissions per operation.
 
-Connecting runs a bounded preflight: all endpoints share one deadline (`dial_timeout`) and any reachable endpoint passes. TLS handshake, certificate validation or authentication failures return the reason (redacted) rather than a bare timeout. Entries that depend on etcd prove their role permissions with the first real operation: the Dashboard with the actual lock acquisition, the FE with the first discovery, Admin with its first read. The four commands are:
+HTTP and HTTPS clients check endpoint status in parallel within `dial_timeout`. Conflicting cluster IDs fail startup. Unreachable endpoints stay out of the pool until a later check confirms their cluster ID. The first role operation verifies the required permissions. Registration-only proxies connect in the background.
 
 ```bash
 codis-dashboard --config=dashboard.toml --etcd-config=etcd.toml
@@ -202,7 +202,7 @@ The Dashboard always uses etcd: `coordinator_name` defaults to and only accepts 
 ./bin/codis-dashboard --config=config/dashboard.toml
 ```
 
-On startup the Dashboard acquires the product's persistent lock `/codis3/{product}/topom` (no lease attached, value carries a per-process random `owner_id`); admin writes and background topology work start only after that. On a conflict it logs the holder's `admin_addr`/`owner_id`/`create_revision` and retries every 2 seconds (about 16 attempts); a permission or authentication refusal exits immediately; an unknown result retries and reads the lock back instead of interpreting an unreadable state as a free lock. A normal stop releases the lock with the revision this process acquired; an abnormal exit leaves the lock for the operator to remove (see "Codis Admin" and the [FAQ](FAQ_en.md)). The Dashboard no longer offers `--remove-lock`.
+On startup the Dashboard acquires the product's persistent lock `/codis3/{product}/topom` (no lease attached, value carries a per-process random `owner_id`); admin writes and background topology work start after the topology has loaded. Initialization failure triggers a conditional lock release and exits the process. On a conflict it logs the holder's `admin_addr`/`owner_id`/`create_revision` and retries every 2 seconds (about 16 attempts); a permission or authentication refusal exits immediately; an unknown result retries and reads the lock back instead of interpreting an unreadable state as a free lock. A normal stop releases the lock with the revision this process acquired; an abnormal exit leaves the lock for the operator to remove (see "Codis Admin" and the [FAQ](FAQ_en.md)). The Dashboard no longer offers `--remove-lock`.
 
 Set matching `product_name` and `product_auth` on the Dashboard and Proxy. Configure client passwords through `session_auth` or [Codis ACL](codis_acl_zh.md), and backend service credentials through `backend_auth_username` and `backend_auth_password`.
 
@@ -233,7 +233,7 @@ Your own configuration must also include `codis-enabled yes`. See the [Valkey 9.
 ./bin/codis-fe --dashboard-list=codis.json --listen=127.0.0.1:9090
 ```
 
-The first dynamic refresh doubles as the connection preflight: a permission/authentication refusal exits immediately with the reason, while connectivity errors are retried 3 times 2 seconds apart before exiting. Afterwards a failed refresh keeps the last successful snapshot.
+Dynamic discovery stops immediately on permission errors. It makes up to three attempts at the first read, two seconds apart. The first successful snapshot becomes the initial routing table. Subsequent refreshes request changed key names and check existing dashboard keys for deletion. Read errors preserve previously published addresses.
 
 ### Codis Admin
 
@@ -242,7 +242,9 @@ Normal topology operations go through the Dashboard API and keep their previous 
 - `--show-lock --product=NAME` prints the product lock as JSON (at least `product`, `admin_addr`, `owner_id`, `create_revision`, plus `mod_revision` and `lease`); it prints `null` and exits successfully when there is no lock.
 - `--remove-lock --product=NAME --expected-revision=N --confirm` deletes only that revision in a transaction. A missing revision, a non-positive revision or a missing `--confirm` fails; an absent lock, a revision mismatch, an unknown result or a refused request all exit non-zero with distinct messages, and a replacement lock found on read-back is always kept.
 - `--dashboard-list` lists the Dashboard address of every product under `/codis3` (redirect it into a static FE list); `--config-dump` dumps this product's metadata and only emits the Codis 3.x format (the old `-1`, which read a Codis 1.x/ZK tree, was removed).
-- `--config-restore=FILE --product=NAME --confirm` submits the file into the product namespace; without `--confirm` it only prints it for debugging.
+- `--etcd-preflight --product=NAME` checks every endpoint and returns the cluster ID, server versions and product key count. Require zero keys before provisioning a new product.
+- `--config-dump` reads groups, slots and proxies in one transaction. It excludes business data, ACL, QPS, Sentinel and online leases.
+- `--config-restore=FILE --product=NAME --confirm` restores into an empty product, including unassigned slots without actions. Omit `--confirm` for validation and preview. Stop older components first. An interrupted multi-batch restore keeps a `restore` marker and blocks new Dashboard startup and dumps. Resume with the original file and product. Older binaries ignore the marker.
 - `--config-convert FILE` is a pure file conversion and connects to nothing.
 
 An abnormal exit leaves the persistent lock behind. Isolate the old process and its auto-restart first, read the lock, then remove it with the revision you observed:
@@ -281,7 +283,7 @@ With `etcd_register_online = true`, a proxy that is added (so its token is known
 - registration failures retry in the background with a bounded backoff and never hold up going online;
 - shutdown order: stop and wait for this instance's registration loop → revoke this instance's lease with a bounded call → close the client. A failed revoke (or a crash) is cleaned up by the server-side TTL; keys are never deleted by token.
 
-In `all` mode each refresh cycle does one consistent range read of the online prefix and reuses the existing self-completion, deduplication, sorting and pseudo-slot assignment, skipping corrupt records. The first failed read serves only the proxy itself, later failures keep the last successful snapshot, and a successful empty list serves only itself. After the server-side key disappears, the peer is dropped no later than the next successful refresh, so the stale window is bounded by the lease TTL (30 seconds) plus one refresh period.
+In `all` mode each refresh cycle does one consistent range read of the online prefix and reuses the existing self-completion, deduplication, sorting and pseudo-slot assignment, skipping corrupt records. The first failed read serves only the proxy itself, later failures keep the last successful snapshot, and a successful empty list serves only itself. Each active proxy checks its key roughly every ten seconds and conditionally restores a missing key using its existing lease. Stop registration before retiring the instance. After the key expires, the next successful refresh removes the peer.
 
 ### CLUSTER NODES
 

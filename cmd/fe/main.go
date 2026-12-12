@@ -171,13 +171,12 @@ func main() {
 			log.Warnf("option --etcd-config = %s", cfg.Etcd.ConfigFile)
 		}
 
-		c, err := cfg.Etcd.NewClient("")
+		connection, err := cfg.Etcd.Build("")
 		if err != nil {
-			log.PanicErrorf(err, "create etcd client failed")
+			log.PanicErrorf(err, "invalid etcd settings")
 		}
-		defer c.Close()
-
-		loader = &DynamicLoader{client: c}
+		dynamic := &DynamicLoader{connect: func() (models.Client, error) { return etcdclient.New(connection) }}
+		loader = dynamic
 
 		// The first refresh is the connection preflight: it proves the
 		// configured account can enumerate /codis3 and read the topom of every
@@ -185,6 +184,7 @@ func main() {
 		if err := refreshDashboards(loader); err != nil {
 			log.PanicErrorf(err, "discover dashboards from etcd failed")
 		}
+		defer dynamic.client.Close()
 	}
 
 	router := NewReverseProxy(loader)
@@ -292,98 +292,114 @@ func (l *StaticLoader) Reload() (map[string]string, error) {
 // published in its topom. The last known address of a product is kept when its
 // topom cannot be read, so a transient failure never shrinks the list.
 type DynamicLoader struct {
-	client models.Client
+	connect func() (models.Client, error)
+	client  models.Client
 
-	mu   sync.Mutex
-	last map[string]string
+	mu        sync.Mutex
+	last      map[string]string
+	revision  int64
+	refreshed time.Time
 }
 
-// Reload discovers every dashboard in 1 + ceil(M / maxTxnOps) coordinator
-// round trips for M products: one List("/codis3") for the product names (the
-// backend fetches key names only and de-duplicates the children client-side)
-// and one batched ReadBatch for all <product>/topom values. No slot key is
-// ever read, and the per-product serial Read of the old implementation is
-// gone.
-//
-// A client that does not implement models.BatchReader keeps the old
-// per-product read path. The same path also runs for one round when the batch
-// read fails, so a single unreadable topom keeps its last address instead of
-// freezing discovery until the next refresh.
-func (l *DynamicLoader) Reload() (map[string]string, error) {
+// etcd 只返回变更过的 Dashboard 名称。已发布的地址每轮都复查，
+// 以发现锁被删除的情况。普通客户端仍可使用 List。
+func (l *DynamicLoader) products() ([]string, int64, error) {
+	if c, ok := l.client.(interface {
+		ChangedDashboards(int64) ([]string, int64, error)
+	}); ok {
+		names, rev, err := c.ChangedDashboards(l.revision)
+		if err != nil {
+			return nil, 0, err
+		}
+		for name := range l.last {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		return slices.Compact(names), rev, nil
+	}
 	list, err := l.client.List(models.CodisDir, false)
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, 0, errors.Trace(err)
 	}
+	names := make([]string, len(list))
+	for i, p := range list {
+		names[i] = filepath.Base(p)
+	}
+	return names, 0, nil
+}
+
+func (l *DynamicLoader) Reload() (map[string]string, error) {
 	l.mu.Lock()
-	last := l.last
-	l.mu.Unlock()
-
-	products := make([]string, 0, len(list))
-	for _, path := range list {
-		products = append(products, filepath.Base(path))
-	}
-
-	var m = make(map[string]string, len(products))
-	keepLast := func(product string) {
-		if addr, ok := last[product]; ok {
-			m[product] = addr
+	defer l.mu.Unlock()
+	start := time.Now()
+	if l.client == nil {
+		c, err := l.connect()
+		if err != nil {
+			return nil, err
 		}
+		l.client = c
 	}
+	products, rev, err := l.products()
+	if err != nil {
+		return nil, err
+	}
+	m := make(map[string]string, len(products))
+	var values map[string][]byte
 	if br, ok := l.client.(models.BatchReader); ok {
-		paths := make([]string, 0, len(products))
-		for _, product := range products {
-			paths = append(paths, models.LockPath(product))
+		paths := make([]string, len(products))
+		for i, p := range products {
+			paths[i] = models.LockPath(p)
 		}
-		values, err := br.ReadBatch(paths)
+		values, err = br.ReadBatch(paths)
 		if err != nil {
-			log.WarnErrorf(err, "read topom batch failed, falling back to one read per product")
-		} else {
-			for _, product := range products {
-				// Absent = the topom key does not exist, and a nil value = it
-				// exists with no bytes. Both used to come back as nil from the
-				// per-product Read and were skipped.
-				if b, ok := values[models.LockPath(product)]; ok && b != nil {
-					l.decodeTopom(product, b, m, keepLast)
-				}
+			// 启动时没有可沿用的快照。交给上层按错误类型做有限重试。
+			if l.last == nil {
+				return nil, err
 			}
-			l.setLast(m)
-			return m, nil
+			log.WarnErrorf(err, "read topom batch failed, falling back to one read per product")
+			values = nil
 		}
 	}
+	complete := true
 	for _, product := range products {
-		b, err := l.client.Read(models.LockPath(product), false)
-		if err != nil {
-			log.WarnErrorf(err, "read topom of product %s failed, keeping its last dashboard", product)
-			keepLast(product)
+		path := models.LockPath(product)
+		b, found := values[path]
+		var readErr error
+		if values == nil {
+			b, readErr = l.client.Read(path, false)
+			found = b != nil
+		}
+		if readErr == nil && !found {
 			continue
 		}
-		if b == nil {
+		var t models.Topom
+		if readErr == nil {
+			readErr = json.Unmarshal(b, &t)
+		}
+		if readErr == nil && t.AdminAddr == "" {
+			readErr = fmt.Errorf("empty dashboard address")
+		}
+		if readErr != nil {
+			if l.last == nil {
+				return nil, fmt.Errorf("read topom of product %s: %w", product, readErr)
+			}
+			complete = false
+			log.WarnErrorf(readErr, "read topom of product %s failed, keeping last dashboard", product)
+			if addr, ok := l.last[product]; ok {
+				m[product] = addr
+			}
 			continue
 		}
-		l.decodeTopom(product, b, m, keepLast)
+		m[product] = t.AdminAddr
 	}
-
-	l.setLast(m)
-	return m, nil
-}
-
-// decodeTopom decodes one product's topom into m. A product whose topom cannot
-// be decoded keeps its last dashboard address.
-func (l *DynamicLoader) decodeTopom(product string, b []byte, m map[string]string, keepLast func(string)) {
-	var t = &models.Topom{}
-	if err := json.Unmarshal(b, t); err != nil {
-		log.WarnErrorf(err, "decode json of product %s failed, keeping its last dashboard", product)
-		keepLast(product)
-		return
+	// 部分失败不能前移游标，否则刚出现、尚无旧地址的产品会被漏掉。
+	if complete {
+		l.revision = rev
+		l.refreshed = time.Now()
 	}
-	m[product] = t.AdminAddr
-}
-
-// setLast remembers m as the addresses a later failed read falls back to.
-func (l *DynamicLoader) setLast(m map[string]string) {
-	l.mu.Lock()
+	log.Debugf("dashboard discovery revision=%d routes=%d duration=%s last_complete_age=%s", l.revision, len(m), time.Since(start), time.Since(l.refreshed))
 	l.last = m
-	l.mu.Unlock()
+	return m, nil
 }
 
 // firstRefreshAttempts and firstRefreshInterval bound the startup refresh of
@@ -407,7 +423,7 @@ func refreshDashboards(loader ConfigLoader) error {
 			return nil
 		}
 		if isRejected(err) {
-			return fmt.Errorf("etcd refused the dashboard discovery: %v", err)
+			return fmt.Errorf("etcd refused the dashboard discovery: %w", err)
 		}
 		if attempt >= firstRefreshAttempts {
 			return err
@@ -459,13 +475,17 @@ type ReverseProxy struct {
 	closeOnce sync.Once
 }
 
-// NewReverseProxy publishes an empty routing table and starts the background
-// refresher. Until the first pass completes GetProxy returns nil (the catch-all
-// answers 403); a Loader failure keeps the last published table.
+// 动态源复用启动预检得到的快照，避免监听后出现短暂空表。
 func NewReverseProxy(loader ConfigLoader) *ReverseProxy {
 	r := &ReverseProxy{loader: loader, done: make(chan struct{})}
-	r.table.Store(&routeSnapshot{routes: make(map[string]*httputil.ReverseProxy)})
-	go r.loop()
+	var first map[string]string
+	if l, ok := loader.(*DynamicLoader); ok {
+		l.mu.Lock()
+		first = l.last
+		l.mu.Unlock()
+	}
+	r.publish(first)
+	go r.loop(first == nil)
 	return r
 }
 
@@ -476,9 +496,10 @@ func (r *ReverseProxy) Close() error {
 	return nil
 }
 
-// loop refreshes once immediately and then once per refreshInterval.
-func (r *ReverseProxy) loop() {
-	r.refresh()
+func (r *ReverseProxy) loop(initial bool) {
+	if initial {
+		r.refresh()
+	}
 	t := time.NewTicker(refreshInterval)
 	defer t.Stop()
 	for {
@@ -503,6 +524,10 @@ func (r *ReverseProxy) refresh() {
 		log.WarnErrorf(err, "reload reverse proxy failed, keeping the last dashboard list")
 		return
 	}
+	r.publish(m)
+}
+
+func (r *ReverseProxy) publish(m map[string]string) {
 	routes := make(map[string]*httputil.ReverseProxy, len(m))
 	names := make([]string, 0, len(m))
 	for name, host := range m {

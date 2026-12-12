@@ -299,3 +299,42 @@ func TestFEDiscoveryWithModelstest(t *testing.T) {
 		t.Fatalf("alpha = %q after beta was deleted, want %q", routes["alpha"], products["alpha"])
 	}
 }
+
+func TestFEDiscoveryRequiresCompleteStartup(t *testing.T) {
+	c := newFeCountingProductClient(128, "alpha")
+	c.batchErr = errors.New("batch refused")
+	l := &DynamicLoader{client: c}
+	if _, e := l.Reload(); e == nil || l.last != nil {
+		t.Fatal("accepted a failed first read")
+	}
+	c.batchErr = nil
+	if e := refreshDashboards(l); e != nil {
+		t.Fatal(e)
+	}
+	proxy := NewReverseProxy(l)
+	defer proxy.Close()
+	if proxy.GetProxy("alpha") == nil {
+		t.Fatal("initial dashboard is missing")
+	}
+	single := &DynamicLoader{client: &feEtcdStub{products: []string{"a"}, failing: map[string]bool{"a": true}}}
+	if e := refreshDashboards(single); e == nil {
+		t.Fatal("accepted a rejected individual read")
+	}
+}
+
+func TestFEConnectionAndFirstReadShareRetryBudget(t *testing.T) {
+	saved := firstRefreshInterval
+	firstRefreshInterval = 0
+	defer func() { firstRefreshInterval = saved }()
+	calls := 0
+	l := &DynamicLoader{connect: func() (models.Client, error) {
+		calls++
+		if calls == 1 {
+			return nil, errors.New("temporary outage")
+		}
+		return newFeCountingProductClient(128, "test"), nil
+	}}
+	if err := refreshDashboards(l); err != nil || calls != 2 || l.last["test"] == "" {
+		t.Fatalf("first read failed: attempts=%d err=%v", calls, err)
+	}
+}

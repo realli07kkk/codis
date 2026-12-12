@@ -26,12 +26,21 @@ const aclRedisSyncTimeout = time.Second * 5
 // is a cap on concurrent connections, not on commands.
 const aclPublishConcurrency = 16
 
+// 记录最近一次发布尝试的各阶段，不能从已落盘的 revision 推断外部动作成功。
+type ACLApplyStatus struct {
+	Revision int64  `json:"revision"`
+	Backend  string `json:"backend"`
+	Store    string `json:"store"`
+	Proxy    string `json:"proxy"`
+}
+
 type ACLView struct {
-	UpdatedAt  string         `json:"updated_at,omitempty"`
-	Revision   int64          `json:"revision"`
-	Enabled    bool           `json:"enabled"`
-	SyncStatus string         `json:"sync_status"`
-	Users      []*ACLUserView `json:"users"`
+	LastApply  *ACLApplyStatus `json:"last_apply,omitempty"`
+	UpdatedAt  string          `json:"updated_at,omitempty"`
+	Revision   int64           `json:"revision"`
+	Enabled    bool            `json:"enabled"`
+	SyncStatus string          `json:"sync_status"`
+	Users      []*ACLUserView  `json:"users"`
 }
 
 type ACLUserView struct {
@@ -72,7 +81,7 @@ func (s *Topom) GetACL() (*ACLView, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newACLView(snap.acl, snap.aclSyncStatus()), nil
+	return newACLView(snap.acl, snap.aclSyncStatus(), snap.aclApply), nil
 }
 
 func (s *Topom) UpdateACL(req *ACLUpdateRequest) (*ACLView, error) {
@@ -87,19 +96,7 @@ func (s *Topom) UpdateACL(req *ACLUpdateRequest) (*ACLView, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := s.syncACLToRedis(ctx, acl); err != nil {
-		return nil, err
-	}
-	if err := s.storeUpdateACL(acl); err != nil {
-		return nil, err
-	}
-	s.dirtyACLCache()
-	failed, err := s.syncACLToProxies(ctx, acl)
-	s.setACLSyncResult(acl.Revision, failed)
-	if err != nil {
-		return nil, err
-	}
-	return newACLView(acl, s.aclSyncStatus(acl)), nil
+	return s.applyACL(ctx, acl, true)
 }
 
 func (s *Topom) SyncACL() (*ACLView, error) {
@@ -110,15 +107,42 @@ func (s *Topom) SyncACL() (*ACLView, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := s.syncACLToRedis(ctx, ctx.acl); err != nil {
+	return s.applyACL(ctx, ctx.acl, false)
+}
+
+func (s *Topom) applyACL(ctx *context, acl *models.ACL, persist bool) (*ACLView, error) {
+	result := ACLApplyStatus{Revision: acl.Revision, Backend: "failed", Store: "not_attempted", Proxy: "not_attempted"}
+	if !persist {
+		result.Store = "loaded"
+	}
+	defer func() {
+		s.aclSync.lastApply = result
+		s.publishTopoSnapshot()
+	}()
+	if err := s.syncACLToRedis(ctx, acl); err != nil {
 		return nil, err
 	}
-	failed, err := s.syncACLToProxies(ctx, ctx.acl)
-	s.setACLSyncResult(ctx.acl.Revision, failed)
+	result.Backend = "ok"
+	if persist {
+		if err := s.storeUpdateACL(acl); err != nil {
+			result.Store = "unknown"
+			if models.IsRejected(err) {
+				result.Store = "rejected"
+			}
+			return nil, err
+		}
+		result.Store = "confirmed"
+		s.dirtyACLCache()
+	}
+	failed, err := s.syncACLToProxies(ctx, acl)
+	s.aclSync.revision = acl.Revision
+	s.aclSync.failed = append(s.aclSync.failed[:0], failed...)
 	if err != nil {
+		result.Proxy = "failed"
 		return nil, err
 	}
-	return newACLView(ctx.acl, s.aclSyncStatus(ctx.acl)), nil
+	result.Proxy = "ok"
+	return newACLView(acl, s.aclSyncStatus(acl), result), nil
 }
 
 func shouldSyncACLRuntime(acl *models.ACL) bool {
@@ -273,8 +297,11 @@ func hasACLRule(rules []string, rule string) bool {
 	return false
 }
 
-func newACLView(acl *models.ACL, status string) *ACLView {
+func newACLView(acl *models.ACL, status string, last ACLApplyStatus) *ACLView {
 	view := &ACLView{SyncStatus: status}
+	if last.Backend != "" {
+		view.LastApply = &last
+	}
 	if acl == nil {
 		view.SyncStatus = "not_configured"
 		return view
@@ -312,13 +339,6 @@ func (s *Topom) aclSyncStatus(acl *models.ACL) string {
 		return "proxy_sync_failed:" + strings.Join(s.aclSync.failed, ",")
 	}
 	return "ready"
-}
-
-func (s *Topom) setACLSyncResult(revision int64, failed []string) {
-	s.aclSync.revision = revision
-	s.aclSync.failed = append(s.aclSync.failed[:0], failed...)
-	// Republish so the lock-free GetACL renders the new sync_status.
-	s.publishTopoSnapshot()
 }
 
 func (s *Topom) syncACLToRedis(ctx *context, acl *models.ACL) error {

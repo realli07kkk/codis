@@ -7,6 +7,7 @@ import (
 	"container/list"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -122,6 +123,8 @@ func TestRedisStats(x *testing.T) {
 }
 
 type fakeServer struct {
+	promoted   atomic.Bool
+	acceptDone chan struct{}
 	net.Listener
 	list.List
 	Addr    string
@@ -136,8 +139,9 @@ func newFakeServer(t *testing.T) *fakeServer {
 func newFakeServerWithHandler(t *testing.T, handler func([]string) *redis.Resp) *fakeServer {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	assert.MustNoError(t, err)
-	f := &fakeServer{Listener: l, Addr: l.Addr().String(), handler: handler, t: t}
+	f := &fakeServer{Listener: l, Addr: l.Addr().String(), handler: handler, t: t, acceptDone: make(chan struct{})}
 	go func() {
+		defer close(f.acceptDone)
 		for {
 			c, err := l.Accept()
 			if err != nil {
@@ -151,10 +155,13 @@ func newFakeServerWithHandler(t *testing.T, handler func([]string) *redis.Resp) 
 }
 
 func (s *fakeServer) Close() error {
+	// 先停止接收连接，避免测试清理和 PushBack 并发。
+	err := s.Listener.Close()
+	<-s.acceptDone
 	for e := s.List.Front(); e != nil; e = e.Next() {
 		e.Value.(net.Conn).Close()
 	}
-	return s.Listener.Close()
+	return err
 }
 
 func (s *fakeServer) Serve(c net.Conn) {
@@ -162,6 +169,7 @@ func (s *fakeServer) Serve(c net.Conn) {
 	dec := redis.NewDecoder(c)
 	enc := redis.NewEncoder(c)
 	var multi int
+	var promote bool
 	for {
 		r, err := dec.Decode()
 		if err != nil {
@@ -171,6 +179,13 @@ func (s *fakeServer) Serve(c net.Conn) {
 		args := make([]string, len(r.Array))
 		for i, a := range r.Array {
 			args[i] = string(a.Value)
+		}
+		if strings.EqualFold(strings.Join(args, " "), "SLAVEOF NO ONE") {
+			promote = true
+		}
+		if strings.EqualFold(args[0], "EXEC") && promote {
+			s.promoted.Store(true)
+			promote = false
 		}
 		var resp *redis.Resp
 		if s.handler != nil {
@@ -192,6 +207,12 @@ func (s *fakeServer) defaultResponse(r *redis.Resp, multi *int) (*redis.Resp, bo
 	switch cmd {
 	case "HELLO":
 		return redis.NewError([]byte("ERR unknown command 'HELLO'")), true
+	case "ROLE":
+		role := "slave"
+		if s.promoted.Load() {
+			role = "master"
+		}
+		return redis.NewArray([]*redis.Resp{redis.NewBulkBytes([]byte(role))}), true
 	case "PING":
 		return redis.NewString([]byte("PONG")), true
 	case "SLOTSINFO":
@@ -210,11 +231,11 @@ func (s *fakeServer) defaultResponse(r *redis.Resp, multi *int) (*redis.Resp, bo
 	case "MULTI":
 		assert.Must(s.t, *multi == 0)
 		(*multi)++
-		return nil, false
+		return redis.NewString([]byte("OK")), true
 	case "SLAVEOF", "CLIENT":
 		assert.Must(s.t, *multi != 0)
 		(*multi)++
-		return nil, false
+		return redis.NewString([]byte("QUEUED")), true
 	case "EXEC":
 		assert.Must(s.t, *multi != 0)
 		resp := redis.NewArray([]*redis.Resp{})
@@ -226,7 +247,7 @@ func (s *fakeServer) defaultResponse(r *redis.Resp, multi *int) (*redis.Resp, bo
 	case "CONFIG":
 		if *multi != 0 {
 			(*multi)++
-			return nil, false
+			return redis.NewString([]byte("QUEUED")), true
 		}
 		assert.Must(s.t, len(r.Array) >= 2)
 		var sub = strings.ToUpper(string(r.Array[1].Value))

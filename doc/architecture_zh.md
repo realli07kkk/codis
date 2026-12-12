@@ -66,7 +66,7 @@ flowchart LR
 
 ### Codis Dashboard / Topom
 
-- `topom.New` 载入 store 与 cache，`Topom.Start` 启动周期任务：刷新 Redis/proxy stats、处理 slot action、观察 sentinel；启动时通过 `Store.AcquireLock` 用事务（锁键版本为 0）抢占不带 lease 的 `/codis3/{product}/topom` 持久锁，同一集群同时只能有一个 active dashboard；锁值含每进程随机的 `owner_id`，正常停止按本次 `create_revision` 释放，异常退出留下的锁由运维用 Admin 查/解锁流程处理。
+- `topom.New` 载入 store 与 cache，`Topom.Start` 启动周期任务：刷新 Redis/proxy stats、处理 slot action、观察 sentinel；启动时通过 `Store.AcquireLock` 用事务（锁键与恢复标记均不存在）抢占不带 lease 的 `/codis3/{product}/topom` 持久锁，同一集群同时只能有一个 active dashboard；锁值含每进程随机的 `owner_id`，正常停止按本次 `create_revision` 释放，异常退出留下的锁由运维用 Admin 查/解锁流程处理。
 - 下发：`ReinitProxy` 向 proxy 填充 slot、启动 proxy 并设置 sentinel；局部 slot 变更由 `resyncSlotMappings` 并发调用所有 proxy 的 `FillSlots`。
 - 迁移：`SlotCreateAction*` 在 slot mapping 上写 action，`ProcessSlotAction` 与 `newSlotActionExecutor` 把状态从 pending 推进到 preparing/prepared/migrating/finished，实际搬迁调用 Redis 侧 `SLOTSMGRT*`。
 - `newApiServer` 注册拓扑、ACL、QPS limit、热 key 缓存失效、RDB Analysis、PITR 和数据迁移路由。stats 和 slots 分别有带 `xauth` 的 API 和直接读取路由，具体路由见 [topom_api.go](../pkg/topom/topom_api.go)。RDB Analysis 和 PITR job 保存在进程内。数据迁移尽力将脱敏快照写入本地 `jobs.json`，重启时把已落盘的非终态任务标记为 `failed`。
@@ -100,6 +100,9 @@ flowchart LR
 | 路径 | 模型 | 写入方 / 语义 |
 |---|---|---|
 | `/codis3/{product}/topom` | `models.Topom` | dashboard 启动时用事务抢占的持久拓扑锁；不附 lease，值含 `owner_id`，按 `create_revision` 释放 |
+| `/codis3/{product}/restore` | 输入摘要和成功条数 | Admin 首批检查空前缀，后续按标记版本续做，最后一批原子删除标记 |
+| `/codis3/{product}/pending-slots` | 槽号数组 | 直接分配或下线前保存，按权威映射补发到全部 Proxy 后删除 |
+| `/codis3/{product}/create-some` | 源组、目标组、数量及原始槽号 | 固定按数量建迁移任务的失败重试范围 |
 | `/codis3/{product}/slots/slot-XXXX` | `models.SlotMapping` | dashboard；`Action` 记录迁移状态与 target group |
 | `/codis3/{product}/group/group-XXXX` | `models.Group` / `GroupServer` | dashboard；master 为 group 内第一台 |
 | `/codis3/{product}/proxy/proxy-{token}`、`/codis3/{product}/sentinel` | `models.Proxy` / `models.Sentinel` | dashboard 注册、状态维护与 sentinel 配置同步 |

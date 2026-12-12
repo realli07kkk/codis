@@ -1128,19 +1128,60 @@ def etcdctl(etcd_binary, endpoints, *args, user=None, timeout=20, check=False):
     if binary is None:
         return None
     command = [str(binary), "--endpoints=" + _endpoints_text(endpoints)]
-    if user:
-        command.extend(["--user", str(user)])
     command.extend(str(item) for item in args)
     env = {"ETCDCTL_API": "3"}
+    if user:
+        name, _, password = str(user).partition(":")
+        if not name or not password:
+            raise ValidationError("etcdctl requires both username and password")
+        env.update(ETCDCTL_USER=name, ETCDCTL_PASSWORD=password)
     return run(command, timeout=timeout, check=check, env=env, truncate=False)
 
 
 def etcdctl_keys(etcd_binary, endpoints, prefix, user=None):
-    """Return the key names stored under ``prefix`` ([] when etcdctl is absent)."""
+    """只有成功查询空前缀时才返回空列表。"""
+    if not endpoints or not _endpoints_text(endpoints) or not prefix:
+        raise ValidationError("etcdctl requires endpoints and a non-empty prefix")
     result = etcdctl(etcd_binary, endpoints, "get", "--prefix", "--keys-only", prefix, user=user)
-    if result is None or result["returncode"] != 0:
-        return []
+    if result is None:
+        raise ValidationError("etcdctl not found")
+    if result.get("timed_out") or result.get("returncode") != 0:
+        raise ValidationError("etcdctl prefix read failed; check connectivity, TLS and permissions")
     return [line.strip() for line in result["stdout"].splitlines() if line.strip()]
+
+
+def etcd_preflight(admin, endpoints, config, product=None, user=None):
+    """复用 Codis 的 TOML 和 TLS 实现，避免脚本另行解析证书或保存口令。"""
+    command = [admin, "--etcd-preflight"]
+    if endpoints is not None:
+        command.append("--etcd=" + str(endpoints))
+    if config:
+        command.extend(["--etcd-config", str(config)])
+    if product is not None:
+        if not product:
+            raise ValidationError("empty product")
+        command.append("--product=" + product)
+    env = {"CODIS_ETCDCTL_USER": user} if user else None
+    result = run(command, env=env, check=False, timeout=30, truncate=False)
+    if result.get("timed_out") or result.get("returncode") != 0:
+        # 不记录原始命令或未经校验的连接参数。
+        reason = result.get("stderr", "").split("[error]:", 1)
+        detail = reason[1].splitlines()[0].strip() if len(reason) > 1 else "check codis-admin, endpoints, TLS and permissions"
+        raise ValidationError("etcd preflight failed: " + detail)
+    try:
+        report = json.loads(result["stdout"])
+        urls = report["endpoints"]
+        versions = report["versions"]
+        if (not isinstance(urls, list) or not urls or not report["cluster_id"]
+                or len(versions) != len(urls) or not all(re.fullmatch(r"3\.7\.\d+", v) for v in versions)):
+            raise ValidationError("expected a single etcd 3.7.x cluster with all endpoints available")
+        if product is not None and (type(report["namespace_keys"]) is not int or report["namespace_keys"] < 0):
+            raise ValidationError("invalid etcd namespace count")
+        if type(report["file_endpoints"]) is not bool:
+            raise ValidationError("invalid etcd file endpoints")
+    except (KeyError, TypeError, ValueError) as err:
+        raise ValidationError("invalid etcd preflight response") from err
+    return report
 
 
 def etcd_health(etcd_binary, endpoints, user=None):

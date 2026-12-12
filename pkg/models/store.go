@@ -31,6 +31,14 @@ func LockPath(product string) string {
 	return filepath.Join(CodisDir, product, "topom")
 }
 
+func PendingSlotsPath(product string) string {
+	return filepath.Join(ProductDir(product), "pending-slots")
+}
+
+func SlotSelectionPath(product string) string {
+	return filepath.Join(ProductDir(product), "create-some")
+}
+
 func SlotPath(product string, sid int) string {
 	return filepath.Join(CodisDir, product, "slots", fmt.Sprintf("slot-%04d", sid))
 }
@@ -195,12 +203,15 @@ func (s *Store) readLock(c LockClient, path string) (*lockRecord, error) {
 	if err != nil {
 		return nil, err
 	}
-	if data == nil {
+	if createRevision == 0 && data == nil {
 		return nil, nil
+	}
+	if len(data) == 0 {
+		return nil, errors.Errorf("corrupt lock %s: empty value at create_revision %d", path, createRevision)
 	}
 	t := &Topom{}
 	if err := jsonDecode(t, data); err != nil {
-		return nil, err
+		return nil, errors.Errorf("corrupt lock %s at create_revision %d: %w", path, createRevision, err)
 	}
 	return &lockRecord{
 		topom: t, createRevision: createRevision, modRevision: modRevision, lease: lease,

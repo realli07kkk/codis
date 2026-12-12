@@ -10,7 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
-	"net/url"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -120,15 +120,17 @@ func (s *integrationServer) stop() {
 
 func (s *integrationServer) waitReady(t *testing.T) {
 	t.Helper()
-	u, err := url.Parse(s.endpoint)
-	if err != nil {
-		t.Fatalf("parse endpoint: %v", err)
-	}
+	// 端口监听早于选主和 RPC 就绪，不能以 TCP 握手代替就绪检查。
+	client := &http.Client{Timeout: time.Second}
+	defer client.CloseIdleConnections()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		if conn, err := net.DialTimeout("tcp", u.Host, time.Second); err == nil {
-			_ = conn.Close()
-			return
+		resp, err := client.Get(s.endpoint + "/readyz")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return
+			}
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
@@ -550,5 +552,31 @@ func TestIntegrationCrashExpiresKey(t *testing.T) {
 	}
 	if afterRenewal > crashTTL+2*time.Second {
 		t.Fatalf("key disappeared %s after the last renewal, want about one ttl (%s)", afterRenewal, crashTTL)
+	}
+}
+
+func TestRegistrationRepairsMissingRecord(t *testing.T) {
+	srv := startIntegrationServer(t)
+	c := integrationClient(t, srv.endpoint)
+	const p, tok, addr = "repair", "one", "127.0.0.1:11080"
+	r := integrationRegistry(t, srv.endpoint, p, tok, addr)
+	defer r.Close()
+	cancel := publish(t, r, c, p, tok, addr)
+	defer cancel()
+	key := models.OnlineProxyPath(p, tok)
+	id, found, err := c.LeaseOfKey(key)
+	if err != nil || !found || id == 0 {
+		t.Fatalf("missing lease %d: %v", id, err)
+	}
+	if err := c.Delete(key); err != nil {
+		t.Fatal(err)
+	}
+	waitOnlineRecord(t, c, p, tok, addr, 3*integrationTTL)
+	got, found, err := c.LeaseOfKey(key)
+	if err != nil || !found || got != id {
+		t.Fatalf("repaired lease=%d want %d: %v", got, id, err)
+	}
+	if stats := r.OnlineStats(); !stats.Registered || stats.Repairs != 1 || stats.RPC == nil {
+		t.Fatalf("registration stats: %+v", stats)
 	}
 }

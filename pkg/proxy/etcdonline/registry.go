@@ -106,6 +106,8 @@ type Registry struct {
 	client    LeaseClient
 	newClient func() (LeaseClient, error)
 	leaseID   int64
+	stats     models.OnlineStats
+	expires   time.Time
 	cancel    context.CancelFunc
 	done      chan struct{}
 	closed    bool
@@ -178,6 +180,7 @@ func (r *Registry) Register(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
+			r.retrying()
 			delay := r.retry.next()
 			log.Warnf("online registration %s unavailable: %v; retrying in %s", r.key, err, delay)
 			if !waitCtx(ctx, delay) {
@@ -188,8 +191,13 @@ func (r *Registry) Register(ctx context.Context) {
 		leaseID, ok := r.ensureOwnership(ctx)
 		if ok {
 			r.retry.reset()
+			r.confirm(false)
 			r.keepAlive(ctx, leaseID)
 		}
+		if ctx.Err() != nil {
+			return
+		}
+		r.retrying()
 		delay := r.retry.next()
 		if !ok {
 			log.Warnf("online registration %s: not registered yet; retrying in %s", r.key, delay)
@@ -255,22 +263,92 @@ func (r *Registry) keepAlive(ctx context.Context, leaseID int64) {
 	if client == nil {
 		return
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer func() { r.mu.Lock(); r.stats.Registered = false; r.mu.Unlock() }()
 	ch, err := client.KeepAlive(ctx, leaseID)
 	if err != nil {
 		log.WarnErrorf(err, "online registration %s: keepalive of lease %d failed", r.key, leaseID)
 		return
 	}
+	verify := time.NewTicker(max(r.ttl/3, 100*time.Millisecond))
+	defer verify.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case _, ok := <-ch:
+		case <-verify.C:
+			// 租约存在不保证键仍存在。回读失败时继续续约，不能据此撤销。
+			id, exists, e := client.LeaseOfKey(r.key)
+			if ctx.Err() != nil {
+				return
+			}
+			if e != nil {
+				log.WarnErrorf(e, "check online registration %s", r.key)
+				continue
+			}
+			if exists {
+				if id != leaseID {
+					return
+				}
+				r.confirm(false)
+				continue
+			}
+			r.mu.Lock()
+			r.stats.Registered = false
+			r.mu.Unlock()
+			created, e := client.PutWithLeaseIfAbsent(r.key, r.value, leaseID)
+			if e != nil {
+				log.WarnErrorf(e, "repair online registration %s", r.key)
+				continue
+			}
+			if created {
+				r.confirm(true)
+			}
+		case ack, ok := <-ch:
 			if !ok {
 				log.Warnf("online registration %s: keepalive stream of lease %d closed; re-confirming ownership", r.key, leaseID)
 				return
 			}
+			if ack != nil && ack.TTL > 0 {
+				r.mu.Lock()
+				now := time.Now()
+				r.stats.LastKeepAliveUnix = now.Unix()
+				r.expires = now.Add(time.Duration(ack.TTL) * time.Second)
+				r.mu.Unlock()
+			}
 		}
 	}
+}
+
+func (r *Registry) retrying() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stats.Retries++
+}
+
+func (r *Registry) confirm(repaired bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stats.Registered = true
+	r.stats.LastConfirmedUnix = time.Now().Unix()
+	if repaired {
+		r.stats.Repairs++
+	}
+}
+
+func (r *Registry) OnlineStats() *models.OnlineStats {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	result := r.stats
+	if left := time.Until(r.expires); left > 0 {
+		result.EstimatedTTL = int64((left + time.Second - 1) / time.Second)
+	}
+	result.Registered = result.Registered && !r.closed && (r.expires.IsZero() || result.EstimatedTTL > 0)
+	if c, ok := r.client.(models.CoordinatorReporter); ok {
+		result.RPC = c.CoordinatorStats()
+	}
+	return &result
 }
 
 // ensureOwnership makes sure the key is bound to a lease this process owns.
@@ -495,6 +573,8 @@ func (r *Registry) setLease(leaseID int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.leaseID = leaseID
+	r.expires = time.Time{}
+	r.stats.LastKeepAliveUnix = 0
 }
 
 // clearLease forgets leaseID without revoking it.

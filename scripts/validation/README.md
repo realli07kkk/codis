@@ -70,6 +70,10 @@ scripts/validation/
 
 ## 快速开始
 
+建群前需要重新构建 `bin/codis-admin`。脚本通过 `--etcd-preflight` 复用组件的 TOML、认证和 mTLS 解析，对每个端点检查可达性、cluster ID 和 3.7.x 版本。首次建群需成功查到空的 product 前缀。`--no-namespace-check` 仅跳过键数检查，并在 `cluster.json` 记录。缺失工具、权限错误、超时、配置冲突和已有数据都将阻止启动业务服务。
+
+仅传 `--etcd-endpoints` 时为全部组件生成统一地址文件。仅传 `--etcd-config` 时使用文件中的外部地址。若两者同时给出，文件中的非空地址必须与命令行一致。文件仅含认证或证书时，配合 `--etcd-endpoints` 使用，此时 Proxy 用 `--etcd` 上线，需要读本 product 的 `topom`。优先在连接文件中配置账号，临时预检身份可由环境变量 `CODIS_ETCDCTL_USER` 提供。避免在命令行中传入密码。
+
 前置：Python ≥ 3.10、git、Go 工具链与 make（`make build-all`）、`gcc`、`tclsh`（Redis Tcl gate）、`govulncheck` 在 `PATH`（本机实测在 `~/go/bin`，用 `PATH=$HOME/go/bin:$PATH`）；etcd 3.7.x 可通过 `--etcd-bin` / `ETCD_BIN` / `PATH` / `.runtime/tools/etcd-v3.7.x-linux-<arch>/etcd` 自动发现。浏览器用例另需 Node.js 20+（Playwright 1.65.1 的 `engines` 要求）与 Chromium。
 
 ### 一键套件（推荐）

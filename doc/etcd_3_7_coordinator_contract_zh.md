@@ -60,6 +60,8 @@ done
 | 对象 | 首次建群与后续写入 |
 | --- | --- |
 | `topom` | Dashboard 首次启动即竞争 product 锁。成功后发布 Dashboard 地址，供 FE、Admin、Proxy 发现。 |
+| `restore` | Admin 恢复期间的 SHA-256 摘要与已提交记录数，完成后删除。 |
+| `pending-slots`、`create-some` | 前者保存待核对和下发的槽号，后者保存按数量创建迁移任务的选槽结果。 |
 | `slots/slot-XXXX`、`group/group-XXXX` | 空 product 有 1024 个逻辑 slot，初始均未分配，允许对应键缺失。创建 group、加入 Redis 实例并分配 slot 后，持久化组成员顺序和 slot 到 group 的映射。 |
 | `proxy/proxy-{token}`、`sentinel` | Dashboard 在纳管 proxy 或配置 Sentinel 时写入相应记录。纳管记录独立于在线状态，proxy 模型不再生成 `jodis_path`。 |
 | `acl`、`proxy_qps_limit` | 首次建群允许键缺失。配置后持久化 ACL 用户、密码哈希、规则、DB 绑定或 QPS 上限，保留各自的启用或限额语义、业务 revision 与更新时间。业务 revision 独立于 etcd MVCC revision。 |
@@ -80,7 +82,7 @@ done
 
 锁键为 `/codis3/{product}/topom`，不附 lease。值保留现有 Topom JSON 和 `admin_addr`，新增 `owner_id`。每次启动生成随机 UUID，本进程重试沿用同一个 ID。同 product、同监听地址重启仍须产生不同 ID，原 Topom token 保留其原有用途。[Topom 模型](../pkg/models/topom.go) · [启动、后台任务与关闭](../pkg/topom/topom.go)
 
-1. **获得所有权。** 用同一事务比较锁键版本为 0 并写入 Topom。成功时记下该键的 `create_revision`。若应答不确定，线性一致地读取锁；值为本实例时取回 revision 并继续，值为其他实例时报冲突。键缺失时只允许用原 owner ID 重试条件创建。未确认持锁期间不得开放管理写入或启动后台拓扑动作。**启动失败**：建连或鉴权失败（抢锁事务尚未发出）时，Dashboard 报出脱敏原因并非零退出，由进程管理器退避重启，不在此阶段重试；抢锁事务发出后若结果未知，仍须按本条用原 `owner_id` 线性一致回读，确认持锁后才能上线。
+1. **获得所有权。** 用同一事务检查锁键与 `restore` 标记均不存在，再写入 Topom。成功时记下该键的 `create_revision`。若应答不确定，线性一致地读取锁；值为本实例时取回 revision 并继续，值为其他实例时报冲突。键缺失时只允许用原 owner ID 重试条件创建。未确认持锁期间不得开放管理写入或启动后台拓扑动作。**启动失败**：建连或鉴权失败（抢锁事务尚未发出）时，Dashboard 报出脱敏原因并非零退出，由进程管理器退避重启，不在此阶段重试；抢锁事务发出后若结果未知，仍须按本条用原 `owner_id` 线性一致回读，确认持锁后才能上线。
 2. **正常释放。** 停止接收新的管理写入，等待进行中的管理动作和后台任务退出，再用事务比较锁键 `CreateRevision == 本次取得的 revision` 并删除。比较失败表示所有权已变更。取得锁后若初始化失败，同样按本次 revision 清理再失败退出。锁记录在一次持有期间不可被原地更新。
 3. **异常恢复。** 进程异常退出时保留持久锁。运维先隔离原进程和自动拉起机制，再检查锁并显式提交观察到的 revision。Dashboard 的启动参数 `--remove-lock` 移除。Admin 新增和修改的命令如下，示例中的 revision 是操作者上一步实际读到的值。
 
@@ -90,6 +92,15 @@ codis-admin --etcd-config=etcd.toml --product=demo --remove-lock --expected-revi
 ```
 
 查询输出 JSON，至少含 `product`、`admin_addr`、`owner_id` 和 `create_revision`。无锁时输出 `null` 并成功退出。删除须提供正整数 revision 和确认参数；只可按输入 revision 在事务中删该锁。首次调用遇到缺失或不匹配应以非零退出并报告原因；删除应答丢失后若回读发现锁已消失，可报告“目标锁已不存在”，不能声称本请求一定完成了删除。回读发现替代锁时一律保留。此流程依赖运维先隔离存活的旧实例，Redis 和 Proxy 不校验 etcd 锁。[Admin 现有入口](../cmd/admin/admin.go)
+
+### 写入与故障恢复
+
+- Dashboard 的持久化写入在事务里比较锁的 `create_revision`。仍需先隔离失效进程，后端管理指令和已经发出的网络请求不会因锁改变而撤销。每个任期重新加载缓存。等待期允许认证停机和探活，管理写入要等初始化完成。`--reload` 回源失败会返回错误并保留最近一次完整快照。
+- 升主保持 `prepared` 锁定，读取候选的 `ROLE`，需要时执行 `SLAVEOF NO ONE` 并复查。只有本次已确认主角色的分发才解锁。旧 `finished` 记录也必须对同一候选续做确认。
+- 有纳管 Proxy 时，直接分配或下线槽先保存受影响的槽号。批次会比较标记版本。部分提交和下发失败保留标记。写入超时后，回读前先推进标记版本，阻止迟到的事务提交。后台任务、重启后的任务或手动 Reload 会按当前权威映射和新分发序号补发，所有 Proxy 都确认才清除。事务之间仍可能部分提交。按数量创建迁移任务失败后，用相同起止组和数量续做，已开始或完成的槽计入原请求。成功清除记录后再次调用会创建新任务。
+- ACL 和 QPS 使用独立的业务 revision 和目标键的 MVCC 条件。写应答丢失后重新读取并比对目标值，无法确认时返回错误并使写缓存失效。ACL 视图的 `last_apply` 记录本进程最近一次尝试的后端、存储和 Proxy 阶段。ACL 写后端早于写目标，失败后需核对实际状态和存储目标，再决定重新提交或同步。
+- Admin 导出在一个只读事务内检查恢复标记并读取组、Proxy 和槽位。恢复首批要求整个 product 前缀为空，后续批次校验进度版本与无锁条件。中断后由同一文件和 product 续做，校验已提交记录，最终批与释放标记原子提交。升级期间停掉旧实例，旧程序无法识别恢复标记。
+- Dashboard stats 的 `coordinator` 提供锁任期、快照时间、待同步槽数和一元 RPC 计数。Proxy stats 的 `etcd_registration` 提供最近确认时间、续约时间、估算剩余 TTL、重试及补建次数。FE 调试日志记录返回键数、键名字节数、刷新时长和最近一次完整发现距今时长。增量枚举减少返回字节，etcd 仍可能扫描整个前缀。
 
 ## 3. etcd 连接配置与组件入口
 
@@ -105,7 +116,7 @@ codis-admin --etcd-config=etcd.toml --product=demo --remove-lock --expected-revi
 
 **优先级。** 地址按显式 `--etcd` → 连接文件 `endpoints` → Dashboard 的 `coordinator_addr` → `http://127.0.0.1:2379` 依次取值，其余连接字段取连接文件或表中默认值。显式空地址、无效文件、旧后端字段在建立连接前报错，禁止静默回退。Dashboard 的默认 `coordinator_name="etcd"`。旧 `coordinator_auth` 和旧后端选择值报错，凭据统一用连接文件。发布的示例分别给出本机 HTTP 和生产 HTTPS/mTLS 两种配置。
 
-**连接预检。** 组件建立 etcd 连接时执行有界预检：对全部 endpoint 采用统一的预检截止时间（`dial_timeout`），任一可用 endpoint 即通过。失败时，已识别的鉴权拒绝、证书校验或 TLS 握手错误直接返回原因并脱敏，不得只表现为超时。启动依赖 etcd 的入口通过首次实际操作验证角色权限。仅开启在线注册的 Proxy 在后台执行预检和重试，业务上线照常进行。
+**连接预检。** 组件建立 etcd 连接时执行有界预检：对全部 endpoint 采用统一的预检截止时间（`dial_timeout`），通过 SDK Status 并行核实 HTTP 和 HTTPS 端点。至少一个可用且已核实的 cluster ID 一致时可启动。未核实地址留待后台复查，匹配后才能加入业务连接池。失败时，已识别的鉴权拒绝、证书校验或 TLS 握手错误直接返回原因并脱敏，不得只表现为超时。启动依赖 etcd 的入口通过首次实际操作验证角色权限。仅开启在线注册的 Proxy 在后台执行预检和重试，业务上线照常进行。
 
 | 程序 | 何时选用 etcd |
 | --- | --- |
@@ -115,7 +126,7 @@ codis-admin --etcd-config=etcd.toml --product=demo --remove-lock --expected-revi
 | Proxy | `--dashboard`、`--etcd`、`--fillslots` 三种自动上线入口互斥，也允许全部省略后由 Dashboard 手动纳管。`--etcd-config` 只提供连接选项；因此 `--dashboard` 与 `--etcd-config` 可以一起用于“由 Dashboard 上线，同时向 etcd 注册”。选择 etcd 自动上线时显式给 `--etcd`。 |
 | HA、codis-server、codis-shake | 保留现有入口。HA 经 Dashboard API 管理，Redis 和 Shake 的数据路径无需初始化 etcd 客户端。 |
 
-下面是生产连接文件的最小 mTLS 示例。各角色按部署权限使用自己的证书。Dashboard 可读写本 product 的持久元数据，注册型 Proxy 写自身在线键，`all` 读取本 product 的在线前缀。FE 动态扫描跨 product 的键名并读取 Dashboard 地址，其账号只授予发现所需的读取权限；需严格隔离不同 product 时可使用静态 FE。Admin 按查询或变更操作分别授权。
+下面是生产连接文件的最小 mTLS 示例。各角色按部署权限使用自己的证书。Dashboard 可读写本 product 的持久元数据，注册型 Proxy 对自身精确在线键需要 READWRITE，`all` 另读本 product 在线前缀，`--etcd` 自动上线还需读本 product 的 `topom`。FE 动态扫描跨 product 的键名并读取 Dashboard 地址，其账号只授予发现所需的读取权限；需严格隔离不同 product 时可使用静态 FE。Admin 按查询或变更操作分别授权。
 
 ```toml
 endpoints = ["https://etcd-a:2379", "https://etcd-b:2379", "https://etcd-c:2379"]
@@ -146,12 +157,12 @@ Proxy TOML 新增 `etcd_register_online`（bool，默认 `false`）。保留 `cl
 | `all` | 配置校验失败，提示启用注册 | 发布自身，轮询同 product 的在线列表并生成响应 |
 
 - **记录与所有权。** 注册键为 `/codis3/{product}/online-proxies/{token}`，JSON 至少含 `token` 和 `addr`（客户端访问的 Proxy 地址）。每个在线实例申请独立 lease，重试同一轮注册时复用该 lease，采用版本为 0 的条件事务将键与 lease 绑定。应答不确定时核对键的 lease ID。相同 token 已由其他 lease 持有时，不覆盖、不认领；等待其正常退出或过期后再竞争。
-- **续约与关闭。** 注册失败在后台有界退避重试，业务上线不等待注册成功；日志记录未注册、冲突和恢复。`KeepAlive` 同时处理调用时的直接错误和启动后的 channel 关闭；channel 关闭是重新确认所有权并注册的触发条件（SDK 以最后一次成功响应携带的 TTL 设定截止时间、每秒扫描，服务端失联后最迟在最后一次响应 + TTL 左右关闭）。关闭顺序：停止并等待本实例注册循环 → 有界撤销本实例 lease → Close；撤销失败记录错误，由服务端 TTL 收敛。不按 token 裸删键，崩溃依靠服务端 lease 到期。
-- **读取与故障。** `all` 每个刷新周期对该 product 在线前缀做一次一致范围读取；跳过坏记录，复用现有自身补全、去重、排序、节点 ID 和伪 slot 分配。首次读失败时只提供自身，此后失败保留最后一次成功快照；成功读到空列表则只返回自身。在 quorum 健康、客户端可达时，服务端删除注册键后，最迟在下一个成功刷新完成时移除该 peer。该内部记录不提供 Jodis 客户端协议，普通 Redis 请求继续读取本地路由。
+- **续约与关闭。** 续约时每隔约 TTL 的三分之一核对在线键。键缺失就用原 lease 条件补建，回读暂时失败时保持续约，发现其他持有者则退让。注册失败在后台有界退避重试，业务上线不等待注册成功；日志记录未注册、冲突和恢复。`KeepAlive` 同时处理调用时的直接错误和启动后的 channel 关闭；channel 关闭是重新确认所有权并注册的触发条件（SDK 以最后一次成功响应携带的 TTL 设定截止时间、每秒扫描，服务端失联后最迟在最后一次响应 + TTL 左右关闭）。关闭顺序：停止并等待本实例注册循环 → 有界撤销本实例 lease → Close；撤销失败记录错误，由服务端 TTL 收敛。不按 token 裸删键，崩溃依靠服务端 lease 到期。
+- **读取与故障。** `all` 每个刷新周期对该 product 在线前缀做一次一致范围读取；跳过坏记录，复用现有自身补全、去重、排序、节点 ID 和伪 slot 分配。首次读失败时只提供自身，此后失败保留最后一次成功快照；成功读到空列表则只返回自身。在 quorum 健康、客户端可达时，实例停止并且服务端删除注册键后，最迟在下一个成功刷新完成时移除该 peer。该内部记录不提供 Jodis 客户端协议，普通 Redis 请求继续读取本地路由。
 
 ## 5. 新建集群与重启
 
-1. **首次部署预检。** 选定合法 product，对带尾斜杠的 product 前缀做一次线性一致前缀查询。空结果允许继续，非空停止本次新建，读失败直接报错。可在部署脚本中用 etcdctl 实现。该检查只供部署人员确认所选命名空间；并发 Dashboard 始终由第 2 节的事务排他。
+1. **首次部署预检。** 选定合法 product，对带尾斜杠的 product 前缀做一次线性一致前缀查询。空结果允许继续，非空停止本次新建，读失败直接报错。建群脚本调用 `codis-admin --etcd-preflight --product=NAME`，核实全部端点可达、同一 cluster ID 和 3.7.x 版本。该检查只供部署人员确认所选命名空间；并发 Dashboard 始终由第 2 节的事务排他。
 2. **启动控制面。** Dashboard 抢锁成功后，FE 和 Admin 能定位其地址。空 product 的 1024 个逻辑 slot 均未分配，可以尚无对应 KV。另启一个相同 product 的 Dashboard 必须争锁失败，不能处理管理动作。
 3. **建群联通。** 建立两个 group，各加入一个 codis-server；通过 Dashboard 分配全部 1024 个 slot，纳管并上线 proxy。用映射到两个不同 group 的键分别执行 SET/GET，核对读回值及实际后端。[现有管理命令](../cmd/admin/args.go) · [快速启动示例](tutorial_zh.md)
 4. **同版本重启。** 正常停止 Dashboard 后沿用相同配置启动。已有拓扑且无锁时恢复 group、slot、proxy；已启用的 Sentinel、ACL（含 DB 绑定）和 QPS 目标值及领域 revision 可读回。异常停机且锁存在时按第 2 节人工恢复。整个流程只操作指定 product。

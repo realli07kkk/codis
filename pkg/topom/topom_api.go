@@ -126,6 +126,17 @@ func newApiServer(t *Topom) http.Handler {
 }
 
 func (s *apiServer) verifyXAuth(req *http.Request) error {
+	if err := s.authenticate(req); err != nil {
+		return err
+	}
+	if req.Method != http.MethodGet && req.Method != http.MethodHead && !s.topom.IsOnline() {
+		return ErrNotOnline
+	}
+	return nil
+}
+
+// 等待锁时仍允许已认证的关闭请求。
+func (s *apiServer) authenticate(req *http.Request) error {
 	if s.topom.IsClosed() {
 		return ErrClosedTopom
 	}
@@ -924,7 +935,7 @@ func (s *apiServer) LogLevel(w http.ResponseWriter, req *http.Request) {
 }
 
 func (s *apiServer) Shutdown(w http.ResponseWriter, req *http.Request) {
-	if err := s.verifyXAuth(req); err != nil {
+	if err := s.authenticate(req); err != nil {
 		s.writeError(w, err)
 		return
 	}

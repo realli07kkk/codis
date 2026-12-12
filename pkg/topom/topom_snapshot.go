@@ -6,6 +6,7 @@ package topom
 import (
 	"net"
 	"strings"
+	"time"
 
 	"github.com/CodisLabs/codis/pkg/models"
 )
@@ -23,11 +24,12 @@ import (
 // The snapshot is derived state. The cache it is copied from stays guarded by
 // Topom.mu; see the lock-ordering comment on the Topom type.
 type topoSnapshot struct {
-	slots    []*models.SlotMapping
-	group    map[int]*models.Group
-	proxy    map[string]*models.Proxy
-	sentinel *models.Sentinel
-	acl      *models.ACL
+	publishedUnix int64
+	slots         []*models.SlotMapping
+	group         map[int]*models.Group
+	proxy         map[string]*models.Proxy
+	sentinel      *models.Sentinel
+	acl           *models.ACL
 
 	proxyQPSLimit *models.ProxyQPSLimit
 
@@ -36,6 +38,7 @@ type topoSnapshot struct {
 
 	// aclSyncRevision/aclSyncFailed mirror Topom.aclSync so GetACL can render
 	// sync_status without taking Topom.mu.
+	aclApply        ACLApplyStatus
 	aclSyncRevision int64
 	aclSyncFailed   []string
 }
@@ -125,6 +128,7 @@ func (s *Topom) publishTopoSnapshot() {
 
 	method, _ := models.ParseForwardMethod(s.config.MigrationMethod)
 	s.topo.Store(&topoSnapshot{
+		publishedUnix:   time.Now().Unix(),
 		slots:           slots,
 		group:           group,
 		proxy:           proxy,
@@ -132,6 +136,7 @@ func (s *Topom) publishTopoSnapshot() {
 		acl:             cloneACL(s.cache.acl),
 		proxyQPSLimit:   cloneProxyQPSLimit(s.cache.proxyQPSLimit),
 		forwardMethod:   method,
+		aclApply:        s.aclSync.lastApply,
 		aclSyncRevision: s.aclSync.revision,
 		aclSyncFailed:   append([]string(nil), s.aclSync.failed...),
 	})
@@ -167,7 +172,7 @@ func (s *Topom) readTopoSnapshot() (*topoSnapshot, error) {
 	if s.closedFlag.Load() {
 		return nil, ErrClosedTopom
 	}
-	if snap := s.topo.Load(); snap != nil {
+	if snap := s.topo.Load(); snap != nil && s.IsOnline() {
 		return snap, nil
 	}
 	s.mu.Lock()

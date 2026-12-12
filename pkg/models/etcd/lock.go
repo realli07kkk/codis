@@ -4,6 +4,8 @@
 package etcd
 
 import (
+	"strings"
+
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/CodisLabs/codis/pkg/models"
@@ -20,11 +22,22 @@ func (c *Client) CreateWithRevision(path string, data []byte) (bool, int64, erro
 	if err := c.checkOpen(); err != nil {
 		return false, 0, err
 	}
-	succeeded, header, err := c.txnCreate(path, data)
+	var conditions []clientv3.Cmp
+	marker := ""
+	if strings.HasPrefix(path, models.CodisDir+"/") && strings.HasSuffix(path, "/topom") {
+		marker = strings.TrimSuffix(path, "/topom") + "/restore"
+		conditions = append(conditions, clientv3.Compare(clientv3.Version(marker), "=", 0))
+	}
+	succeeded, header, err := c.txnCreate(path, data, conditions...)
 	if err != nil {
 		return false, 0, err
 	}
 	if !succeeded {
+		if marker != "" {
+			if _, rev, _, _, e := c.ReadWithRevision(marker); e == nil && rev != 0 {
+				return false, 0, &OpError{Op: "create", Key: path, Kind: KindRejected, Err: errors.Errorf("restore in progress at %s; resume with the original dump", marker)}
+			}
+		}
 		return false, 0, nil
 	}
 	if header == nil {

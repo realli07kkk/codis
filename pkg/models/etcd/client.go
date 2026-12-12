@@ -4,6 +4,7 @@
 package etcd
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	stderrors "errors"
@@ -21,6 +22,7 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
+	"google.golang.org/grpc"
 
 	"github.com/CodisLabs/codis/pkg/models"
 	"github.com/CodisLabs/codis/pkg/utils/errors"
@@ -54,6 +56,8 @@ type Options struct {
 	// Logger overrides the SDK logger. When nil, SDK log entries are bridged
 	// into the Codis logger at warn level instead of being printed to stderr.
 	Logger *zap.Logger
+	// 部署预检要求全部地址可用；业务进程可以先使用已确认的健康节点。
+	RequireAllEndpoints bool
 	// MaxTxnOps caps the operations of one ReadBatch/UpdateBatch transaction.
 	// Zero (or negative) uses defaultMaxTxnOps (128).
 	MaxTxnOps int
@@ -66,6 +70,10 @@ type Client struct {
 	client         *clientv3.Client
 	requestTimeout time.Duration
 	closed         atomic.Bool
+	owner          atomic.Pointer[dashboardOwner]
+	metrics        *rpcMetrics
+	clusterID      uint64
+	versions       []string
 
 	maxTxnOps   int
 	maxTxnBytes int
@@ -96,19 +104,28 @@ func NewWithOptions(cfg *Config, opts Options) (*Client, error) {
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
+	deadline := time.Now().Add(c.DialTimeout)
 	if tlsCfg != nil {
 		if err := preflightTLS(c.Endpoints, tlsCfg, c.DialTimeout); err != nil {
 			return nil, err
 		}
 	}
 
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return nil, context.DeadlineExceeded
+	}
 	logger := opts.Logger
 	if logger == nil {
 		logger = codisZapLogger()
 	}
+	metrics := &rpcMetrics{}
 	client, err := clientv3.New(clientv3.Config{
+		DialOptions: []grpc.DialOption{grpc.WithChainUnaryInterceptor(metrics.observe)},
 		Endpoints:   c.Endpoints,
-		DialTimeout: c.DialTimeout,
+		DialTimeout: remaining,
 		TLS:         tlsCfg,
 		Username:    c.Username,
 		Password:    c.Password.Value(),
@@ -121,12 +138,26 @@ func NewWithOptions(cfg *Config, opts Options) (*Client, error) {
 		}
 		return nil, errors.Errorf("etcd client: initialize failed: %w", err)
 	}
-	return &Client{
+	checked, err := verifiedEndpoints(ctx, c.Endpoints, client, opts.RequireAllEndpoints)
+	if err != nil {
+		_ = client.Close()
+		return nil, err
+	}
+	driver := &Client{
+		clusterID:      checked.clusterID,
+		versions:       checked.versions,
 		client:         client,
+		metrics:        metrics,
 		requestTimeout: c.RequestTimeout,
 		maxTxnOps:      opts.MaxTxnOps,
 		maxTxnBytes:    opts.MaxTxnBytes,
-	}, nil
+	}
+	if len(checked.pending) > 0 {
+		client.SetEndpoints(checked.good...)
+		log.Warnf("etcd: deferring %d unverified endpoints", len(checked.pending))
+		go driver.retryEndpoints(checked.pending, checked.clusterID, c.DialTimeout)
+	}
+	return driver, nil
 }
 
 // tlsProbeReadTimeout bounds the post-handshake read used by preflightTLS.
@@ -342,11 +373,11 @@ func (c *Client) checkOpen() error {
 // txnCreate atomically creates key only if it does not exist. The returned
 // header carries CreateRevision/ModRevision so a later lock API can reuse the
 // same compare-then-put shape. succeeded is false when the key already exists.
-func (c *Client) txnCreate(key string, data []byte) (succeeded bool, header *pb.ResponseHeader, err error) {
+func (c *Client) txnCreate(key string, data []byte, conditions ...clientv3.Cmp) (succeeded bool, header *pb.ResponseHeader, err error) {
 	ctx, cancel := c.newContext()
 	defer cancel()
 	resp, err := c.client.Txn(ctx).
-		If(clientv3.Compare(clientv3.Version(key), "=", 0)).
+		If(append(conditions, clientv3.Compare(clientv3.Version(key), "=", 0))...).
 		Then(clientv3.OpPut(key, string(data))).
 		Commit()
 	if err != nil {
@@ -360,7 +391,11 @@ func (c *Client) Create(path string, data []byte) error {
 	if err := c.checkOpen(); err != nil {
 		return err
 	}
-	succeeded, _, err := c.txnCreate(path, data)
+	owner := c.owner.Load()
+	if err := owner.checkKey(path); err != nil {
+		return err
+	}
+	succeeded, _, err := c.txnCreate(path, data, owner.fence()...)
 	if err != nil {
 		return err
 	}
@@ -374,9 +409,17 @@ func (c *Client) Update(path string, data []byte) error {
 	if err := c.checkOpen(); err != nil {
 		return err
 	}
-	ctx, cancel := c.newContext()
-	defer cancel()
-	if _, err := c.client.Put(ctx, path, string(data)); err != nil {
+	conditions, err := c.updateConditions(path, data)
+	if err != nil {
+		return err
+	}
+	if err := c.writeTxn(conditions, clientv3.OpPut(path, string(data))); err != nil {
+		if Classify(err) == KindUnknown {
+			if got, _, mod, _, e := c.ReadWithRevision(path); e == nil && mod != 0 && bytes.Equal(got, data) {
+				c.metrics.confirmed.Add(1)
+				return nil
+			}
+		}
 		return wrapOp("update", path, err)
 	}
 	return nil
@@ -386,9 +429,25 @@ func (c *Client) Delete(path string) error {
 	if err := c.checkOpen(); err != nil {
 		return err
 	}
-	ctx, cancel := c.newContext()
-	defer cancel()
-	if _, err := c.client.Delete(ctx, path); err != nil {
+	owner := c.owner.Load()
+	if err := owner.checkKey(path); err != nil {
+		return err
+	}
+	conditions := owner.fence()
+	if owner.isSlotMarker(path) {
+		var err error
+		conditions, err = c.markerConditions(owner, path)
+		if err != nil {
+			return err
+		}
+	}
+	if err := c.writeTxn(conditions, clientv3.OpDelete(path)); err != nil {
+		if Classify(err) == KindUnknown {
+			if _, rev, _, _, e := c.ReadWithRevision(path); e == nil && rev == 0 {
+				c.metrics.confirmed.Add(1)
+				return nil
+			}
+		}
 		return wrapOp("delete", path, err)
 	}
 	return nil
@@ -438,6 +497,43 @@ func (c *Client) List(path string, must bool) ([]string, error) {
 		return nil, &OpError{Op: "list", Key: path, Err: ErrNotExist, Kind: KindNotFound}
 	}
 	return results, nil
+}
+
+// ChangedDashboards 只传输游标之后有变化的键名。etcd 可在服务端扫描
+// 整个前缀；删除事件由调用方复查已知的 topom 键来发现。
+func (c *Client) ChangedDashboards(after int64) ([]string, int64, error) {
+	if err := c.checkOpen(); err != nil {
+		return nil, 0, err
+	}
+	ctx, cancel := c.newContext()
+	defer cancel()
+	prefix := models.CodisDir + "/"
+	for {
+		opts := []clientv3.OpOption{clientv3.WithPrefix(), clientv3.WithKeysOnly()}
+		if after > 0 {
+			opts = append(opts, clientv3.WithMinModRev(after+1))
+		}
+		start := time.Now()
+		resp, err := c.client.Get(ctx, prefix, opts...)
+		if err != nil {
+			return nil, 0, wrapOp("discover", prefix, err)
+		}
+		if resp.Header.Revision < after {
+			after = 0
+			continue
+		}
+		var products []string
+		n := 0
+		for _, kv := range resp.Kvs {
+			n += len(kv.Key)
+			product, part, _ := strings.Cut(strings.TrimPrefix(string(kv.Key), prefix), "/")
+			if product != "" && part == "topom" {
+				products = append(products, product)
+			}
+		}
+		log.Debugf("etcd discovery revision=%d keys=%d key_bytes=%d dashboards=%d duration=%s", resp.Header.Revision, len(resp.Kvs), n, len(products), time.Since(start))
+		return products, resp.Header.Revision, nil
+	}
 }
 
 // ReadPrefix implements models.PrefixReader with one prefix scan. Each direct
@@ -553,6 +649,20 @@ func (c *Client) ReadBatch(paths []string) (map[string][]byte, error) {
 	return result, nil
 }
 
+// BatchWriteError 保留已确认、失败和未尝试的键。失败批次是否已提交须按
+// Classify 判断；结果未知时应回源核对，不能直接重放。
+type BatchWriteError struct {
+	Batch, Total                   int
+	Confirmed, Failed, Unattempted []string
+	Err                            error
+}
+
+func (e *BatchWriteError) Error() string {
+	return fmt.Sprintf("etcd client: update-batch: batch %d/%d (%d key(s)) failed, %d later batch(es) not attempted: %v",
+		e.Batch, e.Total, len(e.Failed), e.Total-e.Batch, e.Err)
+}
+func (e *BatchWriteError) Unwrap() error { return e.Err }
+
 // UpdateBatch implements models.BatchWriter with one Txn(OpPut...) per batch.
 //
 // The batches are not one cross-batch transaction: once a batch fails or its
@@ -560,27 +670,51 @@ func (c *Client) ReadBatch(paths []string) (map[string][]byte, error) {
 // attempted and the returned error says so. Keys already committed by earlier
 // batches stay committed, so the caller must not write through to any cache and
 // must mark every key of the operation dirty (or re-read them through a
-// linearizable prefix scan) so the cache converges with etcd. Retrying is safe
-// because OpPut overwrites.
+// linearizable prefix scan) so the cache converges with etcd. Never reselect slots on a partial commit.
 func (c *Client) UpdateBatch(kvs map[string][]byte) error {
 	if err := c.checkOpen(); err != nil {
 		return err
 	}
+	owner := c.owner.Load()
+	for key := range kvs {
+		if err := owner.checkKey(key); err != nil {
+			return err
+		}
+		if owner != nil && (key == models.ACLPath(owner.product) || key == models.ProxyQPSLimitPath(owner.product)) {
+			return &OpError{Op: "update-batch", Key: key, Kind: KindRejected, Err: errors.New("revisioned targets require individual updates")}
+		}
+	}
 	batches, err := planUpdateBatches(kvs, c.txnOpLimit(), c.txnByteLimit())
 	if err != nil {
 		return err
+	}
+	conditions := owner.fence()
+	if owner != nil && len(batches) > 0 && strings.HasPrefix(batches[0][0].key, models.SlotDir(owner.product)+"/") {
+		conditions, err = c.markerConditions(owner, models.PendingSlotsPath(owner.product))
+		if err != nil {
+			return err
+		}
 	}
 	for i, batch := range batches {
 		ops := make([]clientv3.Op, 0, len(batch))
 		for _, put := range batch {
 			ops = append(ops, clientv3.OpPut(put.key, string(put.value)))
 		}
-		ctx, cancel := c.newContext()
-		_, err := c.client.Txn(ctx).Then(ops...).Commit()
-		cancel()
+		err := c.writeTxn(conditions, ops...)
 		if err != nil {
-			return errors.Errorf("etcd client: update-batch: batch %d/%d (%d key(s)) failed, %d later batch(es) not attempted: %w",
-				i+1, len(batches), len(batch), len(batches)-i-1, wrapOp("update-batch", batch[0].key, err))
+			failure := &BatchWriteError{Batch: i + 1, Total: len(batches), Err: wrapOp("update-batch", batch[0].key, err)}
+			for j, part := range batches {
+				keys := &failure.Failed
+				if j < i {
+					keys = &failure.Confirmed
+				} else if j > i {
+					keys = &failure.Unattempted
+				}
+				for _, p := range part {
+					*keys = append(*keys, p.key)
+				}
+			}
+			return failure
 		}
 	}
 	return nil

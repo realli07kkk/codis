@@ -84,8 +84,12 @@ type Topom struct {
 	// timeout rollback to Preparing, Migrating, Finished and the group-only
 	// GroupPromote resync) and guarded by mu. It starts at 0; the first
 	// stamped intent is 1.
-	dispatchSeq int64
-	cache       struct {
+	dispatchSeq        int64
+	lockRevision       atomic.Int64
+	pendingSlotCount   atomic.Int64
+	pendingSlots       []int
+	slotBatchUncertain bool
+	cache              struct {
 		hooks list.List
 		slots []*models.SlotMapping
 		group map[int]*models.Group
@@ -97,8 +101,9 @@ type Topom struct {
 		proxyQPSLimit *models.ProxyQPSLimit
 	}
 	aclSync struct {
-		revision int64
-		failed   []string
+		lastApply ACLApplyStatus
+		revision  int64
+		failed    []string
 	}
 
 	exit struct {
@@ -268,6 +273,9 @@ func (s *Topom) Close() error {
 	if s.ladmin != nil {
 		s.ladmin.Close()
 	}
+	if s.ha.monitor != nil {
+		s.ha.monitor.Cancel()
+	}
 	if s.rdbAnalysis != nil {
 		s.rdbAnalysis.Close()
 	}
@@ -324,8 +332,11 @@ func (s *Topom) releaseLock() error {
 	s.lock = nil
 	s.online = false
 	s.onlineFlag.Store(false)
+	s.lockRevision.Store(0)
 	return s.store.ReleaseLock(owner)
 }
+
+var ErrInitialization = errors.New("topology initialization failed after acquiring lock")
 
 func (s *Topom) Start(routines bool) error {
 	s.mu.Lock()
@@ -345,23 +356,32 @@ func (s *Topom) Start(routines bool) error {
 		// failure below can always clean up with this revision.
 		s.lock = owner
 		s.online = true
-		s.onlineFlag.Store(true)
+		s.lockRevision.Store(owner.CreateRevision)
+		if c, ok := s.store.Client().(models.DashboardWriter); ok {
+			c.BindDashboard(s.config.ProductName, owner.CreateRevision)
+		}
+		// 每个持锁期从空缓存开始。初始化成功前，只允许锁内加载数据。
+		s.dirtyCacheAll()
+		s.topo.Store(nil)
 	}
 
+	// 即使调用方自行调度后台任务，也需要恢复上一任期的待同步槽。
+	err := s.loadPendingSlots()
+	var ctx *context
+	if err == nil && routines {
+		ctx, err = s.newContext()
+	}
+	if err != nil {
+		s.topo.Store(nil)
+		releaseErr := s.releaseLock()
+		return errors.Errorf("%w: %w", ErrInitialization, stderrors.Join(err, releaseErr))
+	}
+	s.onlineFlag.Store(true)
 	if !routines {
 		return nil
 	}
-	ctx, err := s.newContext()
-	if err != nil {
-		if e := s.releaseLock(); e != nil {
-			log.ErrorErrorf(e, "store: release lock of %s failed after start failure", s.config.ProductName)
-		}
-		return err
-	}
-	// Publish the freshly loaded topology so the read-only APIs are lock-free
-	// from the first request on.
-	s.publishTopoSnapshot()
 	s.rewatchSentinels(ctx.sentinel.Servers)
+	s.startPeriodic("reconcile slot assignments", time.Second, s.retryPendingSlots)
 
 	period := s.statsRefreshPeriod()
 	timeout := s.statsCollectTimeout()
@@ -498,6 +518,14 @@ func (s *Topom) newContext() (*context, error) {
 		return nil, ErrClosedTopom
 	}
 	if s.online {
+		if s.slotBatchUncertain {
+			if c, ok := s.store.Client().(interface{ SealSlotBatch() error }); ok {
+				if err := c.SealSlotBatch(); err != nil {
+					return nil, errors.Errorf("seal pending slots before reload: %w", err)
+				}
+			}
+			s.slotBatchUncertain = false
+		}
 		if changed, err := s.refillCache(); err != nil {
 			return nil, err
 		} else {
@@ -536,6 +564,12 @@ func (s *Topom) Stats() (*Stats, error) {
 
 	stats := &Stats{}
 	stats.Closed = s.closedFlag.Load()
+	stats.Coordinator.LockRevision = s.lockRevision.Load()
+	stats.Coordinator.SnapshotUnix = snap.publishedUnix
+	stats.Coordinator.PendingSlots = s.pendingSlotCount.Load()
+	if c, ok := s.store.Client().(models.CoordinatorReporter); ok {
+		stats.Coordinator.RPC = c.CoordinatorStats()
+	}
 
 	stats.Slots = snap.slots
 
@@ -572,6 +606,12 @@ func (s *Topom) Stats() (*Stats, error) {
 }
 
 type Stats struct {
+	Coordinator struct {
+		LockRevision int64                    `json:"lock_create_revision"`
+		SnapshotUnix int64                    `json:"snapshot_unix"`
+		PendingSlots int64                    `json:"pending_slots"`
+		RPC          *models.CoordinatorStats `json:"rpc,omitempty"`
+	} `json:"coordinator"`
 	Closed bool `json:"closed"`
 
 	Slots []*models.SlotMapping `json:"slots"`
@@ -653,22 +693,25 @@ func (s *Topom) Slots() ([]*models.Slot, error) {
 	return snap.toSlotSlice(nil), nil
 }
 
-// Reload re-reads the whole topology from the coordinator and publishes it.
-//
-// The refresh is best effort, exactly like the previous dirty-only version: a
-// store failure is logged here and surfaces on the next context that needs the
-// missing part (the cache keeps the dirty entry), while the read-only APIs keep
-// serving the last complete snapshot instead of a partial one.
+// Reload 失败时保留上一次完整快照，下一次重新全量读取。
 func (s *Topom) Reload() error {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, err := s.newContext(); err != nil {
-		return err
+	if s.closed {
+		return ErrClosedTopom
+	}
+	if !s.online {
+		return ErrNotOnline
 	}
 	s.dirtyCacheAll()
-	_, _ = s.newContext()
-	s.publishTopoSnapshot()
-	return nil
+	ctx, err := s.newContext()
+	if err != nil {
+		s.dirtyCacheAll()
+		return err
+	}
+	return s.syncPendingSlots(ctx)
 }
 
 // serveAdmin owns the topom admin HTTP server and shuts the topom down if it

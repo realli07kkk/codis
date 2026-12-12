@@ -5,6 +5,7 @@ package coordinator
 
 import (
 	"flag"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -415,12 +416,36 @@ func TestNewClientReturnsConfigErrors(t *testing.T) {
 	}
 }
 
-func TestNewClientUsesDefaultEndpoint(t *testing.T) {
-	client, err := Args{}.NewClient("")
+func TestNewClientPreflightsFallback(t *testing.T) {
+	// 默认地址的优先级由 TestBuildUsesDefaultEndpoint 覆盖。连接测试使用隔离端口。
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("NewClient() failed: %v", err)
+		t.Fatal(err)
 	}
-	if err := client.Close(); err != nil {
-		t.Fatalf("Close() failed: %v", err)
+	defer ln.Close()
+	ep := "http://" + ln.Addr().String()
+	args := Args{ConfigFile: writeEtcdConfig(t, `dial_timeout="150ms"`)}
+	if c, err := args.NewClient(ep); err == nil {
+		c.Close()
+		t.Fatal("connected to an endpoint without an etcd server")
+	} else if !strings.Contains(err.Error(), ep) {
+		t.Fatalf("unexpected endpoint error: %v", err)
+	}
+}
+
+func TestPreflightRequiresUnambiguousAddresses(t *testing.T) {
+	const ep = "http://127.0.0.1:22379"
+	f := writeEtcdConfig(t, `endpoints=["http://127.0.0.1:22379"]`)
+	cases := []Args{{}, {ConfigFile: writeEtcdConfig(t, "")}, {ConfigFile: f, EndpointsFlag: "http://127.0.0.1:12379", HasEndpoints: true}}
+	for _, args := range cases {
+		if _, _, err := args.BuildForPreflight(); err == nil {
+			t.Fatal("accepted missing or conflicting endpoints")
+		}
+	}
+	for _, args := range []Args{{ConfigFile: f}, {EndpointsFlag: ep, HasEndpoints: true}, {ConfigFile: f, EndpointsFlag: ep, HasEndpoints: true}} {
+		cfg, fromFile, err := args.BuildForPreflight()
+		if err != nil || len(cfg.Endpoints) != 1 || cfg.Endpoints[0] != ep || fromFile != (args.ConfigFile != "") {
+			t.Fatalf("cfg=%v file=%v err=%v", cfg, fromFile, err)
+		}
 	}
 }

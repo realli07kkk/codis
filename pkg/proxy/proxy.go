@@ -888,8 +888,9 @@ type Overview struct {
 }
 
 type Stats struct {
-	Online bool `json:"online"`
-	Closed bool `json:"closed"`
+	Registration *models.OnlineStats `json:"etcd_registration,omitempty"`
+	Online       bool                `json:"online"`
+	Closed       bool                `json:"closed"`
 
 	Sentinels struct {
 		Servers  []string          `json:"servers,omitempty"`
@@ -992,6 +993,9 @@ func (s *Proxy) Stats(flags StatsFlags) *Stats {
 	stats := &Stats{}
 	stats.Online = s.IsOnline()
 	stats.Closed = s.IsClosed()
+	if reporter, ok := s.registry().(models.OnlineReporter); ok {
+		stats.Registration = reporter.OnlineStats()
+	}
 
 	servers, masters := s.GetSentinels()
 	if servers != nil {

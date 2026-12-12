@@ -278,10 +278,15 @@ def wait_etcd_ready(binary, client_url, timeout=60):
     )
 
 
-def namespace_keys(binary, endpoints, product, user=None):
-    """Return the key names stored under the product namespace (/codis3/<product>/)."""
-    prefix = "{}/{}/".format(vlib.ETCD_PRODUCT_PREFIX, product)
-    return vlib.etcdctl_keys(binary, endpoints, prefix, user=user)
+def check_coordinator(admin, endpoints, config, product, user=None):
+    report = vlib.etcd_preflight(admin, endpoints, config, product, user)
+    if product is not None and report["namespace_keys"]:
+        raise vlib.ValidationError(
+            "product namespace {}/{}/ already holds {} key(s); pick another --product".format(
+                vlib.ETCD_PRODUCT_PREFIX, product, report["namespace_keys"]
+            )
+        )
+    return report
 
 
 # ---------------------------------------------------------------------------
@@ -341,7 +346,7 @@ def build_parser():
     )
     parser.add_argument(
         "--etcd-user",
-        help="user:password for the etcdctl namespace pre-check (never written to cluster.json)",
+        help="legacy preflight credentials; prefer the connection file or CODIS_ETCDCTL_USER",
     )
     parser.add_argument(
         "--no-namespace-check",
@@ -437,7 +442,7 @@ def main(argv=None):
         "error": None,
         "coordinator": {
             "type": "etcd",
-            "mode": "external" if args.etcd_endpoints else "local",
+            "mode": "external" if args.etcd_endpoints is not None or etcd_config_file else "local",
             "endpoints": [],
             "config_file": str(etcd_config_file) if etcd_config_file else None,
             "binary": str(etcd_binary) if etcd_binary else None,
@@ -510,12 +515,7 @@ def main(argv=None):
 
         # 0. etcd --------------------------------------------------------------
         coordinator = cluster["coordinator"]
-        if args.etcd_endpoints:
-            endpoints = vlib._endpoints_text(args.etcd_endpoints).split(",")
-            coordinator["endpoints"] = endpoints
-            client_url = endpoints[0]
-            vlib.log("using external etcd at {}".format(client_url))
-        else:
+        if coordinator["mode"] == "local":
             if etcd_binary is None:
                 raise vlib.ValidationError(
                     "no etcd binary found: install etcd 3.7.x (https://github.com/etcd-io/etcd/releases), "
@@ -554,19 +554,27 @@ def main(argv=None):
             etcd_config_file = local_etcd_config
             coordinator["config_file"] = str(etcd_config_file)
 
-        if not args.no_namespace_check:
-            keys = namespace_keys(etcd_binary, coordinator["endpoints"], args.product, user=args.etcd_user)
-            coordinator["namespace_keys_before"] = len(keys)
-            if etcd_binary is None:
-                cluster["notes"].append("namespace pre-check skipped: etcdctl not available")
-            elif keys:
-                raise vlib.ValidationError(
-                    "product namespace {}/{}/ already holds {} key(s); pick another --product".format(
-                        vlib.ETCD_PRODUCT_PREFIX, args.product, len(keys)
-                    )
-                )
-            else:
-                vlib.log("product namespace {}/{}/ is empty".format(vlib.ETCD_PRODUCT_PREFIX, args.product))
+        report = check_coordinator(
+            bin_dir / "codis-admin", args.etcd_endpoints, etcd_config_file,
+            None if args.no_namespace_check else args.product, args.etcd_user,
+        )
+        coordinator.update(
+            endpoints=report["endpoints"], cluster_id=report["cluster_id"], versions=report["versions"],
+            namespace_keys_before=report["namespace_keys"], namespace_check="skipped" if args.no_namespace_check else "passed",
+        )
+        if args.no_namespace_check:
+            cluster["notes"].append("namespace pre-check explicitly skipped with --no-namespace-check")
+        if not etcd_config_file:
+            # 仅给出外部地址时也为 Dashboard、Proxy 和 FE 生成同一连接文件。
+            vlib.render_etcd_config(local_etcd_config, endpoints=coordinator["endpoints"])
+            etcd_config_file = local_etcd_config
+            coordinator["config_file"] = str(etcd_config_file)
+        connection_args = ["--etcd-config", etcd_config_file]
+        if args.etcd_config and not report["file_endpoints"]:
+            # 仅含认证或证书的文件需要显式地址；Proxy 此时用 --etcd 自动上线。
+            connection_args.append("--etcd=" + ",".join(coordinator["endpoints"]))
+        coordinator["connection_args"] = [str(x) for x in connection_args]
+        vlib.log("verified etcd cluster {} at {}".format(report["cluster_id"], coordinator["endpoints"]))
 
         # 1. codis-server instances -----------------------------------------
         replica_host = "127.0.0.1"
@@ -666,8 +674,7 @@ def main(argv=None):
         if not shake_bin.is_file():
             cluster["notes"].append("bin/codis-shake is missing: data migration disabled on the dashboard")
         dashboard_command = [bin_dir / "codis-dashboard", "-c", dashboard_conf]
-        if etcd_config_file:
-            dashboard_command.extend(["--etcd-config", etcd_config_file])
+        dashboard_command.extend(connection_args)
         dashboard_log = logs_dir / "dashboard.log"
         dashboard_proc = start("codis-dashboard", dashboard_command, dashboard_log)
         dashboard_host, _ = vlib.split_addr(dashboard_addr)
@@ -739,15 +746,15 @@ def main(argv=None):
                 bin_dir / "codis-proxy",
                 "-c",
                 proxy_conf,
-                "--dashboard={}".format(cluster["dashboard"]["addr"]),
                 # A 0.0.0.0 listener otherwise makes the product advertise its
                 # hostname / first interface IP; the dashboard must be able to
                 # reach the admin RPC, so advertise the connectable host.
                 "--host-admin={}".format(admin_addr),
                 "--host-proxy={}".format(proxy_addr),
             ]
-            if etcd_config_file:
-                proxy_command.extend(["--etcd-config", etcd_config_file])
+            if not any(str(item).startswith("--etcd=") for item in connection_args):
+                proxy_command.append("--dashboard={}".format(cluster["dashboard"]["addr"]))
+            proxy_command.extend(connection_args)
             proc = start("codis-proxy-{}".format(index), proxy_command, proxy_log)
             entry = {
                 "index": index,
@@ -793,8 +800,9 @@ def main(argv=None):
                     encoding="utf-8",
                 )
                 fe_command.extend(["--dashboard-list={}".format(fe_list), "--assets-dir={}".format(assets_dir)])
-            elif etcd_config_file:
-                fe_command.extend(["--etcd-config", etcd_config_file, "--assets-dir={}".format(assets_dir)])
+            else:
+                fe_command.extend(connection_args)
+                fe_command.append("--assets-dir={}".format(assets_dir))
             fe_proc = start("codis-fe", fe_command, fe_log)
             fe_url = "http://{}".format(fe_addr)
             vlib.wait_http_ok(fe_url + "/list", timeout=60)

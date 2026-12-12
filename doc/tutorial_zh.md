@@ -238,9 +238,9 @@ cert_file = "tls/client.pem"
 key_file = "tls/client-key.pem"
 ```
 
-角色凭据：Dashboard 可读写本 product 的持久元数据；开启在线注册的 Proxy 写自身在线键；FE 动态发现要跨 product 枚举 `/codis3` 并读取 Dashboard 地址，只需发现所需的读权限（要严格隔离不同 product 时用静态 FE）；Admin 按查询或变更操作分别授权。
+按角色授予 etcd 权限。Dashboard 需要读写本 product 的持久元数据，包括锁和恢复标记。Proxy 开启在线注册时，对自身精确键 `/codis3/{product}/online-proxies/{token}` 授予 **READWRITE**，条件创建和回读都需要读权限。`all` 还需读取本 product 的 `online-proxies/` 前缀。选用 `--etcd` 自动上线还需读取本 product 的 `topom`。动态 FE 需要跨 product 读取 `/codis3/`，严格隔离时用静态 FE。Admin 按操作授权，恢复要求读写目标 product 前缀。
 
-组件建立连接时执行有界连接预检：所有 endpoint 共用同一个截止时间（`dial_timeout`），任一可用即通过；TLS 握手、证书校验或鉴权失败直接返回原因并脱敏。启动依赖 etcd 的入口通过首次实际操作验证角色权限，例如 Dashboard 用真实抢锁、FE 用首次发现、Admin 用首次读取。下面是四条启动命令：
+HTTP 和 HTTPS 都会在 `dial_timeout` 内并行调用各端点的 `Status`。已响应端点的 cluster ID 冲突时启动失败。暂时不可用的端点先隔离，后台确认属于同一集群后再加入。连接成功后由真实的抢锁、发现或查询操作验证角色权限。仅注册的 Proxy 在后台执行连接和重试。
 
 ```bash
 codis-dashboard --config=dashboard.toml --etcd-config=etcd.toml
@@ -259,7 +259,7 @@ Dashboard 始终使用 etcd：`coordinator_name` 默认且只接受 `"etcd"`，`
 ./bin/codis-dashboard --config=config/dashboard.toml
 ```
 
-Dashboard 启动时抢占本 product 的持久锁 `/codis3/{product}/topom`（不附 lease，值含每进程随机的 `owner_id`），锁在，管理写入与后台拓扑动作才开放。冲突时记录持有者的 `admin_addr`/`owner_id`/`create_revision` 并每 2 秒退避重试（约 16 次后放弃）；权限或鉴权被拒绝时立即退出；结果未知时重试回读锁，不会把读不到解释成锁空闲。正常停止时按本次持有的 revision 释放锁，异常退出则保留锁，需要人工恢复（见 2.6 与 [FAQ](FAQ_zh.md)）。Dashboard 不再提供 `--remove-lock`。
+Dashboard 启动时抢占本 product 的持久锁 `/codis3/{product}/topom`（不附 lease，值含每进程随机的 `owner_id`），取得锁并完成拓扑加载后才开放管理写入和后台任务。初始化失败会尝试按本次 revision 释放锁并退出。冲突时记录持有者的 `admin_addr`/`owner_id`/`create_revision` 并每 2 秒退避重试（约 16 次后放弃）；权限或鉴权被拒绝时立即退出；结果未知时重试回读锁，不会把读不到解释成锁空闲。正常停止时按本次持有的 revision 释放锁，异常退出则保留锁，需要人工恢复（见 2.6 与 [FAQ](FAQ_zh.md)）。Dashboard 不再提供 `--remove-lock`。
 
 `product_name` 和 `product_auth` 要在 dashboard 与 proxy 上匹配。客户端单密码使用 proxy 的 `session_auth`。后端 Redis 服务身份由 `backend_auth_username` / `backend_auth_password` 配置，两者都为空时回退到 `product_auth`。多账号认证见 [Codis ACL 管理](codis_acl_zh.md)。
 
@@ -292,7 +292,7 @@ TOML 新增 `etcd_register_online`（默认 `false`）：proxy 被 Dashboard 纳
 ./bin/codis-fe --dashboard-list=codis.json --listen=127.0.0.1:9090
 ```
 
-动态来源的首次刷新同时充当连接预检：权限/鉴权被拒绝立即退出并给出原因；连接类错误重试 3 次、每次间隔 2 秒后退出。启动成功后，刷新失败只保留上一次成功快照。
+首次发现遇到权限拒绝立即退出，临时读取错误最多尝试 3 次，间隔 2 秒。首张路由表直接使用预检结果。后续仅传输游标之后变更过的键名，同时批读上次已发布和新发现的 Dashboard 锁。失败时保留旧地址，成功确认锁被删除后移除地址。
 
 ### 2.6 Codis Admin（命令行工具）
 
@@ -301,7 +301,9 @@ TOML 新增 `etcd_register_online`（默认 `false`）：proxy 被 Dashboard 纳
 - `--show-lock --product=NAME`：输出该 product 拓扑锁的 JSON（至少含 `product`、`admin_addr`、`owner_id`、`create_revision`，另有 `mod_revision` 与 `lease`）；无锁时输出 `null` 并成功退出。
 - `--remove-lock --product=NAME --expected-revision=N --confirm`：只按输入 revision 在事务中删除该锁。缺 revision、revision 非正、缺 `--confirm` 都失败；锁不存在、revision 不匹配、结果未知或请求被拒绝均以非零退出，且文案互相区分；回读发现替代锁时一律保留。
 - `--dashboard-list`：列出 `/codis3` 下各 product 的 Dashboard 地址，可重定向成静态 FE 列表；`--config-dump`：导出本 product 元数据，只输出 Codis 3.x 格式，旧的 `-1`（读 Codis 1.x/ZK 树）已移除。
-- `--config-restore=FILE --product=NAME --confirm`：把配置文件提交到该 product 命名空间；加 `--confirm` 才真正提交，缺省只打印作为调试。
+- `--etcd-preflight --product=NAME` 核实所有端点，打印 cluster ID、各节点版本和命名空间键数。首次建群需确认 `namespace_keys` 为 0。省略 product 只检查端点。
+- `--config-restore=FILE --product=NAME --confirm` 从导出文件恢复组、槽和代理，允许无 action 的未分配槽。省略 `--confirm` 只校验并打印。导出在同一只读事务完成，不含业务数据、ACL、QPS、Sentinel 或在线租约。
+- 恢复前停用目标 product 的旧组件并确认命名空间为空。多批恢复时 `restore` 标记会阻止新版 Dashboard 启动和 Admin 导出。中断后用**相同文件、相同目标**再次执行原命令。不要手删进度键，旧版 Dashboard 不识别此标记。
 - `--config-convert FILE`：纯文件格式转换，不连接后端。
 
 异常退出后的拓扑锁需要人工恢复。先隔离原进程与自动拉起机制（确认它不会再启动），再查锁，最后按观察到的 revision 解锁：
@@ -331,7 +333,7 @@ TOML 新增 `etcd_register_online`（默认 `false`）：proxy 被 Dashboard 纳
 - 注册失败在后台有界退避重试，业务上线不等待注册成功；
 - 关闭顺序为：停止并等待本实例注册循环 → 有界撤销本实例 lease → 关闭客户端；撤销失败由服务端 TTL 收敛，崩溃同样靠 TTL 过期，不按 token 裸删键。
 
-`all` 模式每个刷新周期对在线前缀做一次一致读，跳过坏记录后复用自身的补全、去重、排序与伪 slot 分配；首次读失败只提供自身，此后失败保留最后一次成功快照，成功读到空列表时只返回自身。服务端删除在线键后，最迟在下一个成功刷新周期移除该 peer。因此陈旧窗口的上限是该 lease 的 TTL（30 秒）加上一个刷新周期。
+`all` 模式每个刷新周期对在线前缀做一次一致读，跳过坏记录后复用自身的补全、去重、排序与伪 slot 分配；首次读失败只提供自身，此后失败保留最后一次成功快照，成功读到空列表时只返回自身。进程停止且在线键消失后，在下一个成功刷新周期移除该 peer。运行中的 Proxy 每隔约 10 秒核对自己的键。意外删键后用原 lease 条件补建，其他 lease 持有时退让。需要摘除 Proxy 时先停止该实例的注册，单独删键无法持久摘除。
 
 ### 3.2 CLUSTER NODES
 

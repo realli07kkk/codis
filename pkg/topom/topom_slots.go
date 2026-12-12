@@ -69,21 +69,9 @@ func (s *Topom) SlotCreateActionSome(groupFrom, groupTo int, numSlots int) error
 		return errors.Errorf("group-[%d] is empty", g.Id)
 	}
 
-	var pending []int
-	for _, m := range ctx.slots {
-		if len(pending) >= numSlots {
-			break
-		}
-		if m.Action.State != models.ActionNothing {
-			continue
-		}
-		if m.GroupId != groupFrom {
-			continue
-		}
-		if m.GroupId == g.Id {
-			continue
-		}
-		pending = append(pending, m.Id)
+	pending, err := s.selectActionSlots(ctx, groupFrom, groupTo, numSlots)
+	if err != nil {
+		return err
 	}
 
 	// maxSlotActionIndex() used to be recomputed for every pending slot, which is
@@ -108,7 +96,10 @@ func (s *Topom) SlotCreateActionSome(groupFrom, groupTo int, numSlots int) error
 		m.Action.TargetId = g.Id
 		changed = append(changed, m)
 	}
-	return s.storeUpdateSlotMappings(changed)
+	if err := s.storeUpdateSlotMappings(changed); err != nil {
+		return err
+	}
+	return s.store.Client().Delete(models.SlotSelectionPath(s.config.ProductName))
 }
 
 func (s *Topom) SlotCreateActionRange(beg, end int, gid int, must bool) error {
@@ -490,10 +481,7 @@ func (s *Topom) SlotsAssignGroup(slots []*models.SlotMapping) error {
 	for _, m := range slots {
 		log.Warnf("slot-[%d] will be mapped to group-[%d]", m.Id, m.GroupId)
 	}
-	if err := s.storeUpdateSlotMappings(slots); err != nil {
-		return err
-	}
-	return s.resyncSlotMappings(ctx, slots...)
+	return s.assignAndSync(ctx, slots)
 }
 
 func (s *Topom) SlotsAssignOffline(slots []*models.SlotMapping) error {
@@ -525,10 +513,7 @@ func (s *Topom) SlotsAssignOffline(slots []*models.SlotMapping) error {
 	for _, m := range slots {
 		log.Warnf("slot-[%d] will be mapped to group-[%d] (offline)", m.Id, m.GroupId)
 	}
-	if err := s.storeUpdateSlotMappings(slots); err != nil {
-		return err
-	}
-	return s.resyncSlotMappings(ctx, slots...)
+	return s.assignAndSync(ctx, slots)
 }
 
 func (s *Topom) SlotsRebalance(confirm bool) (map[int]int, error) {

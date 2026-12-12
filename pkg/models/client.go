@@ -57,8 +57,7 @@ type BatchReader interface {
 // disconnect), every remaining batch is skipped and an explicit error is
 // returned; the caller must then keep its local cache untouched and mark every
 // key of the operation dirty (or re-read it through a linearizable prefix read)
-// so the cache converges to what etcd actually committed. A retry is safe
-// because OpPut overwrites.
+// so the cache converges to what etcd actually committed. Reconcile before retrying.
 type BatchWriter interface {
 	UpdateBatch(kvs map[string][]byte) error
 }
@@ -76,3 +75,32 @@ type LockClient interface {
 	// succeeded=false when the key is missing or has another create_revision.
 	DeleteByCreateRevision(path string, createRevision int64) (succeeded bool, err error)
 }
+
+// DashboardWriter 将当前持锁期绑定到此 Dashboard 专用的连接。
+type DashboardWriter interface {
+	BindDashboard(product string, revision int64)
+}
+
+type CoordinatorStats struct {
+	Requests        uint64 `json:"requests"`
+	DurationUS      uint64 `json:"duration_us"`
+	Timeouts        uint64 `json:"timeouts"`
+	Rejected        uint64 `json:"rejected"`
+	UnknownWrites   uint64 `json:"unknown_writes"`
+	ConfirmedWrites uint64 `json:"confirmed_writes"`
+}
+
+type CoordinatorReporter interface{ CoordinatorStats() *CoordinatorStats }
+
+// OnlineStats 是注册协程的最近观测，剩余寿命按最后一次续约应答估算。
+type OnlineStats struct {
+	Registered        bool              `json:"registered"`
+	LastConfirmedUnix int64             `json:"last_confirmed_unix"`
+	LastKeepAliveUnix int64             `json:"last_keepalive_unix"`
+	EstimatedTTL      int64             `json:"estimated_ttl_seconds"`
+	Retries           uint64            `json:"retries"`
+	Repairs           uint64            `json:"repairs"`
+	RPC               *CoordinatorStats `json:"rpc,omitempty"`
+}
+
+type OnlineReporter interface{ OnlineStats() *OnlineStats }

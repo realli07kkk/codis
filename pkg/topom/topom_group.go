@@ -246,6 +246,37 @@ func (s *Topom) GroupDelServer(gid int, addr string) error {
 	return s.storeUpdateGroup(g)
 }
 
+// 先读角色，避免崩溃恢复时再次执行含 CLIENT KILL 的升主事务。
+func (s *Topom) ensureGroupMaster(addr string) error {
+	c, err := redis.NewClientWithAuthIdentity(addr, s.config.BackendAuthIdentity(), time.Second)
+	if err != nil {
+		return errors.Errorf("connect to promotion candidate %s: %w", addr, err)
+	}
+	defer c.Close()
+	role, err := c.Role()
+	if err != nil {
+		return errors.Errorf("read role of %s: %w", addr, err)
+	}
+	switch role {
+	case "MASTER":
+		return nil
+	case "SLAVE", "REPLICA":
+	default:
+		return errors.Errorf("unexpected role %q of %s", role, addr)
+	}
+	if err := c.SetMaster("NO:ONE"); err != nil {
+		return errors.Errorf("promote %s: %w", addr, err)
+	}
+	role, err = c.Role()
+	if err != nil {
+		return errors.Errorf("confirm role of %s: %w", addr, err)
+	}
+	if role != "MASTER" {
+		return errors.Errorf("promotion of %s unconfirmed, role %q", addr, role)
+	}
+	return nil
+}
+
 func (s *Topom) GroupPromoteServer(gid int, addr string) error {
 	s.topoWriteMu.Lock()
 	defer s.topoWriteMu.Unlock()
@@ -278,6 +309,7 @@ func (s *Topom) GroupPromoteServer(gid int, addr string) error {
 		return errors.Errorf("slots-migration is running = %d", n)
 	}
 
+	resumingFinished := g.Promoting.State == models.ActionFinished
 	switch g.Promoting.State {
 
 	case models.ActionNothing:
@@ -338,6 +370,10 @@ func (s *Topom) GroupPromoteServer(gid int, addr string) error {
 		defer s.dirtyGroupCache(g.Id)
 
 		var index = g.Promoting.Index
+		// prepared 仍会锁住所有相关槽。角色确认之前不发布新的主节点顺序。
+		if err := s.ensureGroupMaster(g.Servers[index].Addr); err != nil {
+			return err
+		}
 		var slice = make([]*models.GroupServer, 0, len(g.Servers))
 		slice = append(slice, g.Servers[index])
 		for i, x := range g.Servers {
@@ -359,19 +395,16 @@ func (s *Topom) GroupPromoteServer(gid int, addr string) error {
 			return err
 		}
 
-		var master = slice[0].Addr
-		if c, err := redis.NewClientWithAuthIdentity(master, s.config.BackendAuthIdentity(), time.Second); err != nil {
-			log.WarnErrorf(err, "create redis client to %s failed", master)
-		} else {
-			defer c.Close()
-			if err := c.SetMaster("NO:ONE"); err != nil {
-				log.WarnErrorf(err, "redis %s set master to NO:ONE failed", master)
-			}
-		}
-
 		fallthrough
 
 	case models.ActionFinished:
+		// 兼容旧版本在真正升主前写入的 finished，以及确认后丢应答的重试。
+		if resumingFinished {
+			if err := s.ensureGroupMaster(g.Servers[0].Addr); err != nil {
+				return err
+			}
+		}
+		ctx.confirmedMasterGroup = g.Id
 
 		log.Warnf("group-[%d] resync to finished", g.Id)
 

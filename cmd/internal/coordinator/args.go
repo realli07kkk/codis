@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/CodisLabs/codis/cmd/internal/cli"
@@ -146,6 +147,31 @@ func (a Args) Build(fallbackAddr string) (*etcd.Config, error) {
 		return nil, err
 	}
 	return cfg, nil
+}
+
+// BuildForPreflight 要求部署明确提供地址。返回的布尔值表示文件自身包含地址，
+// 以便注册型 Proxy 继续使用 --dashboard 与该连接文件。
+func (a Args) BuildForPreflight() (*etcd.Config, bool, error) {
+	cfg, err := a.loadConfig()
+	if err != nil {
+		return nil, false, err
+	}
+	hasFileEndpoints := len(cfg.Endpoints) > 0
+	if !hasFileEndpoints && !a.HasEndpoints {
+		return nil, false, errors.New("explicit endpoints required")
+	}
+	eps, err := a.resolveEndpoints(cfg.Endpoints, "")
+	if err != nil {
+		return nil, false, err
+	}
+	if hasFileEndpoints && !slices.Equal(cfg.Endpoints, eps) {
+		return nil, false, errors.New("conflicting endpoints in --etcd and --etcd-config")
+	}
+	cfg.Endpoints = eps
+	if err := cfg.Validate(); err != nil {
+		return nil, false, err
+	}
+	return cfg, hasFileEndpoints, nil
 }
 
 // NewClient builds the configuration and opens the client. Every configuration

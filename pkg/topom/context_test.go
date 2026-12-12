@@ -20,7 +20,7 @@ func TestSlotState(x *testing.T) {
 	const server1 = "server1:port"
 	const server2 = "server2:port"
 
-	check := func() {
+	check := func(confirmed int) {
 		ctx, err := t.newContext()
 		assert.MustNoError(x, err)
 		m, err := ctx.getSlotMapping(sid)
@@ -36,16 +36,20 @@ func TestSlotState(x *testing.T) {
 		assert.MustNoError(x, err)
 		assert.Must(x, ctx.getGroupMaster(gid2) == server2)
 
+		ctx.confirmedMasterGroup = confirmed
 		slot := ctx.toSlot(m, nil)
+		// prepared 始终锁定。finished 只对本次已核实主角色的组解锁。
+		locked1 := g1.Promoting.State == models.ActionPrepared || (g1.Promoting.State == models.ActionFinished && confirmed != gid1)
+		locked2 := g2.Promoting.State == models.ActionPrepared || (g2.Promoting.State == models.ActionFinished && confirmed != gid2)
 
 		switch m.Action.State {
 		case models.ActionPrepared:
 			assert.Must(x, slot.Locked == true)
 		case models.ActionMigrating:
 			switch {
-			case g1.Promoting.State == models.ActionPrepared:
+			case locked1:
 				assert.Must(x, slot.Locked == true)
-			case g2.Promoting.State == models.ActionPrepared:
+			case locked2:
 				assert.Must(x, slot.Locked == true)
 			default:
 				assert.Must(x, slot.Locked == false)
@@ -54,7 +58,7 @@ func TestSlotState(x *testing.T) {
 			}
 		case models.ActionFinished:
 			switch {
-			case g2.Promoting.State == models.ActionPrepared:
+			case locked2:
 				assert.Must(x, slot.Locked == true)
 			default:
 				assert.Must(x, slot.Locked == false)
@@ -63,7 +67,7 @@ func TestSlotState(x *testing.T) {
 			}
 		default:
 			switch {
-			case g1.Promoting.State == models.ActionPrepared:
+			case locked1:
 				assert.Must(x, slot.Locked == true)
 			default:
 				assert.Must(x, slot.Locked == false)
@@ -112,7 +116,9 @@ func TestSlotState(x *testing.T) {
 			contextUpdateGroup(x, t, g1)
 			for _, g2.Promoting.State = range gstates {
 				contextUpdateGroup(x, t, g2)
-				check()
+				check(0)
+				check(gid1)
+				check(gid2)
 			}
 		}
 	}

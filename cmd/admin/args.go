@@ -77,6 +77,7 @@ type adminConfig struct {
 	Locked        cli.Bool
 	ResetStats    cli.Bool
 	ForceGC       cli.Bool
+	EtcdPreflight cli.Bool
 	ShowLock      cli.Bool
 	RemoveLock    cli.Bool
 	ConfigDump    cli.Bool
@@ -189,6 +190,7 @@ func newAdminFlagSet(cfg *adminConfig) *flag.FlagSet {
 	fs.Var(&cfg.Locked, "locked", "lock filled slots")
 	fs.Var(&cfg.ResetStats, "reset-stats", "reset proxy stats")
 	fs.Var(&cfg.ForceGC, "forcegc", "force GC")
+	fs.Var(&cfg.EtcdPreflight, "etcd-preflight", "verify endpoints and optionally count product keys")
 	fs.Var(&cfg.ShowLock, "show-lock", "show the product lock")
 	fs.Var(&cfg.RemoveLock, "remove-lock", "remove the product lock with the expected revision")
 	fs.Var(&cfg.ExpectedRevision, "expected-revision", "create_revision the lock to remove must have")
@@ -553,15 +555,17 @@ func parseAdminDashboardMode(cfg *adminConfig, parsed *cli.Args, positional stri
 }
 
 func parseAdminTailMode(cfg *adminConfig, parsed *cli.Args) error {
-	commands := []string{"show-lock", "remove-lock", "config-dump", "config-convert", "config-restore", "dashboard-list"}
+	commands := []string{"etcd-preflight", "show-lock", "remove-lock", "config-dump", "config-convert", "config-restore", "dashboard-list"}
 	cmd, err := parsed.ExactlyOne(commands...)
 	if err != nil {
-		return fmt.Errorf("exactly one of --show-lock, --remove-lock, --config-dump, --config-convert, --config-restore, --dashboard-list is required")
+		return fmt.Errorf("exactly one of --show-lock, --remove-lock, --config-dump, --config-convert, --config-restore, --dashboard-list, --etcd-preflight is required")
 	}
 	cfg.Command = cmd
 
 	allowed := []string{"v"}
 	switch cmd {
+	case "etcd-preflight":
+		allowed = append(allowed, "etcd-preflight", "product")
 	case "show-lock":
 		allowed = append(allowed, "show-lock", "product")
 		if err := requireOptions(parsed, "product"); err != nil {
