@@ -7,7 +7,6 @@ import (
 	"crypto/x509"
 	"net"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -146,6 +145,10 @@ func NewRedisClient(ctx context.Context, address string, username string, passwo
 	if replica {
 		reply = r.DoWithStringReply("info", "replication")
 		replicaInfo := getReplicaAddr(reply, address)
+		if replicaInfo.BestReplica == address {
+			return r
+		}
+		r.Close()
 		log.Infof("best replica: %s", replicaInfo.BestReplica)
 		r = NewRedisClient(ctx, replicaInfo.BestReplica, username, password, Tls, tlsConfig, false)
 	}
@@ -176,64 +179,52 @@ func getTlsConfig(tlsConfig TlsConfig) *tls.Config {
 	}
 }
 
-type Replica struct {
-	Addr   string
-	Offset string
-}
-
 type RedisReplicaInfo struct {
 	Role        string
 	BestReplica string
 }
 
+// Peer 返回实际连接地址，避免同一分片通过别名同时成为源和目标。
+func (r *Redis) Peer() string { return r.conn.RemoteAddr().String() }
+
+func (r *Redis) SetDeadline(deadline time.Time) error { return r.conn.SetDeadline(deadline) }
+
+// 仅从在线副本中选取复制位置最大的一台。IPv6 地址本身也含有冒号。
 func getReplicaAddr(info, addr string) RedisReplicaInfo {
-	infoReplica := RedisReplicaInfo{}
-	replicas := make([]Replica, 0)
-	slaveInfoRegexp := regexp.MustCompile(`slave\d+:ip=.*`)
+	var result RedisReplicaInfo
+	var best int64 = -1
 	for _, line := range strings.Split(info, "\n") {
-		line = strings.TrimSpace(line)
-		switch {
-		case strings.HasPrefix(line, "role:slave"):
-			infoReplica.Role = "slave"
-			infoReplica.BestReplica = addr
-			return infoReplica
-		case strings.HasPrefix(line, "role:master"):
-			infoReplica.Role = "master"
-		case slaveInfoRegexp.MatchString(line):
-			slaveInfo := strings.Split(line, ":")
-			s1 := slaveInfo[1]
-			slaveInfo = strings.Split(s1, ",")
-			replica := Replica{}
-			var host string
-			var port string
-			var offset string
-			for _, item := range slaveInfo {
-				if strings.HasPrefix(item, "ip=") {
-					host = strings.Split(item, "=")[1]
-				}
-				if strings.HasPrefix(item, "port=") {
-					port = strings.Split(item, "=")[1]
-				}
-				if strings.HasPrefix(item, "offset=") {
-					offset = strings.Split(item, "=")[1]
-				}
+		key, values, ok := strings.Cut(strings.TrimSpace(line), ":")
+		if !ok {
+			continue
+		}
+		if key == "role" {
+			result.Role = values
+			if values == "slave" || values == "replica" {
+				result.BestReplica = addr
+				return result
 			}
-			replica.Addr = host + ":" + port
-			replica.Offset = offset
-			replicas = append(replicas, replica)
+			continue
 		}
-	}
-	if len(replicas) == 0 {
-		log.Panicf("no replica found, should not set `prefer_replica` to true")
-	}
-	best := replicas[0]
-	for _, replica := range replicas {
-		if replica.Offset > best.Offset {
-			best = replica
+		if !strings.HasPrefix(key, "slave") && !strings.HasPrefix(key, "replica") {
+			continue
 		}
+		fields := map[string]string{}
+		for _, item := range strings.Split(values, ",") {
+			k, v, _ := strings.Cut(item, "=")
+			fields[k] = v
+		}
+		offset, err := strconv.ParseInt(fields["offset"], 10, 64)
+		if err != nil || offset <= best || fields["state"] != "online" || fields["ip"] == "" || fields["port"] == "" {
+			continue
+		}
+		result.BestReplica = net.JoinHostPort(fields["ip"], fields["port"])
+		best = offset
 	}
-	infoReplica.BestReplica = best.Addr
-	return infoReplica
+	if result.BestReplica == "" {
+		log.Panicf("no online replica found for %s", addr)
+	}
+	return result
 }
 
 func (r *Redis) DoWithStringReply(args ...interface{}) string {

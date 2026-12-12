@@ -70,7 +70,7 @@ flowchart LR
 - 下发：`ReinitProxy` 向 proxy 填充 slot、启动 proxy 并设置 sentinel；局部 slot 变更由 `resyncSlotMappings` 并发调用所有 proxy 的 `FillSlots`。
 - 迁移：`SlotCreateAction*` 在 slot mapping 上写 action，`ProcessSlotAction` 与 `newSlotActionExecutor` 把状态从 pending 推进到 preparing/prepared/migrating/finished，实际搬迁调用 Redis 侧 `SLOTSMGRT*`。
 - `newApiServer` 注册拓扑、ACL、QPS limit、热 key 缓存失效、RDB Analysis、PITR 和数据迁移路由。stats 和 slots 分别有带 `xauth` 的 API 和直接读取路由，具体路由见 [topom_api.go](../pkg/topom/topom_api.go)。RDB Analysis 和 PITR job 保存在进程内。数据迁移尽力将脱敏快照写入本地 `jobs.json`，重启时把已落盘的非终态任务标记为 `failed`。
-- 数据迁移控制台：`DataMigrationManager` 为每个任务在 `data_migration_workspace/jobs/<id>/` 写 `spec.json`，拉起 `codis-shake --spec <job>/spec.json` 子进程（工作目录为任务目录），轮询 spec 指定的 loopback `status_port` 上的 RedisShake 原生状态 JSON（直接 `GET /`），读取 `shake.log`/`console.log`，用 SIGTERM → 15s → SIGKILL 停止；dashboard 关闭时对非终态任务并行停止，所有 worker 共用一个 5s 宽限（超时 SIGKILL 后再最多等 5s），关闭耗时与任务数无关。worker 每 5 秒检查 `parent_pid`，父进程消失后自行停止，避免孤儿进程。`/api/topom/data-migration/*` 提供 create/list/get/stop/remove/log 与 Codis 拓扑预览。
+- 数据迁移控制台：`DataMigrationManager` 为每个任务在 `data_migration_workspace/products/p-<hex>/jobs/<id>/` 写 `spec.json`，拉起 `codis-shake --spec <job>/spec.json` 子进程（工作目录为任务目录），轮询 spec 指定的 loopback `status_port` 上的 RedisShake 原生状态 JSON（直接 `GET /`），读取 `shake.log`/`console.log`，用 SIGTERM → 15s → SIGKILL 停止；dashboard 关闭时对非终态任务并行停止，所有 worker 共用一个 5s 宽限（超时 SIGKILL 后再最多等 5s），关闭耗时与任务数无关。worker 每 5 秒检查 `parent_pid`，父进程消失后自行停止，避免孤儿进程。`/api/topom/data-migration/*` 提供 create/list/get/stop/remove/log 与 Codis 拓扑预览。
 
 ### Codis Server（内嵌 Valkey 9.2.1）
 
@@ -135,7 +135,7 @@ flowchart LR
 | hot key cache 条目 | 单个 proxy | TTL 收敛，或经 dashboard 广播删除 |
 | QPS token bucket、accepted/rejected、brute-force 计数 | 单个 proxy | 仅通过 proxy stats 上报 revision/limit；重启清空计数与锁定 |
 | RDB analysis job、PITR job 与 per-server lock | dashboard | 进程内，重启丢失；PITR lock 持续到显式 Remove |
-| 数据迁移 job | dashboard 内存和本地 workspace | `jobs/<id>/` 保存 `spec.json`（明文凭据，0600）和日志。dashboard 尽力保存脱敏的 `jobs.json`，重启时将已落盘的非终态任务标记为 `failed` |
+| 数据迁移 job | Dashboard 内存和按产品名 UTF-8 字节十六进制隔离的本地目录 `products/p-<hex>/` | `jobs/<id>/` 保存 `spec.json`（明文凭据，0600）和日志。dashboard 尽力保存脱敏的 `jobs.json`，重启时将已落盘的非终态任务标记为 `failed` |
 
 ## 代码地图
 
@@ -146,7 +146,7 @@ flowchart LR
 | `cmd/proxy/main.go`、`cmd/dashboard/main.go` | `main`：proxy 解析参数与配置并按 `--dashboard`、`--etcd`、`--fillslots` 三种自动上线方式之一启动（全部省略则等待手动纳管）；dashboard 创建 etcd client、`topom.New` 并在启动时抢占持久拓扑锁（冲突退避、拒绝退出、未知回读） |
 | `cmd/admin/main.go`、`cmd/admin/proxy.go`、`cmd/admin/dashboard.go`、`cmd/admin/pitr.go`、`cmd/admin/rdb_analysis_remote_fetch.go` | CLI 参数分发、proxy/dashboard 操作、ACL view 读取与提交（dry-run redaction）、`--pitr-*`、`--rdb-analysis-remote-fetch`、`--show-lock`/`--remove-lock --expected-revision` |
 | `cmd/fe/main.go`、`cmd/fe/assets/{index.html,acl.js,qps-limit.js,rdb-analysis.js,pitr.js,data-migration.js}`、`cmd/ha/main.go`、`cmd/internal/coordinator/args.go` | `StaticLoader`/`DynamicLoader`/`ReverseProxy` 与 FE 各配置区域（动态来源首刷 3×2s、拒绝即退出）；`main`、`HealthyChecker.Maintains` 巡检；`Args`/`Flags`（`--etcd`/`--etcd-config`、旧参数按名称拒绝并提示旧线 SHA、地址优先级解析）与 `DeprecatedCoordinatorSHA` |
-| `cmd/shake/main.go`、`cmd/shake/args.go` | `codis-shake` 二进制：`--spec=FILE`、`--version`；第一次 SIGINT/SIGTERM 取消 context 等待 writer 排空，第二次 SIGINT 强制退出 |
+| `cmd/shake/main.go`、`cmd/shake/args.go` | `codis-shake` 二进制：`--spec=FILE`、`--version`；首次中断时 sync 检查源分片位置并等待目标确认，一次性任务中断返回非零，第二次 SIGINT 强制退出 |
 
 ### pkg/proxy
 
@@ -240,7 +240,7 @@ flowchart LR
 - 异步迁移同样遵守「所有 ACK 成功后才删除源端 key」：connect/write/read、AUTH、SELECT、restore async ACK、timeout、cancel 或 client close 任一失败都保留源端数据；出站连接只接受 ACK 帧，非法帧按失败处理；同一 DB 同时只允许一个 async migration，`SLOTSMGRT-ASYNC-STATUS`/`FENCE`/`CANCEL` 按当前 DB 隔离。
 - 迁移只保证 Valkey 9.2 ↔ Valkey 9.2；不承诺与 Redis 8 的跨大版本 fragment 或持久化 RDB/AOF 兼容。
 - 数据迁移控制台（`pkg/migration` + `pkg/shake` + `codis-shake`）不在 proxy 请求路径中，也不经过 coordinator：Codis 源端/目标端都直连 codis-server，因为 proxy 不允许 `RESTORE`、`SCAN`、`PSYNC`，且 proxy 默认不提供 `CLUSTER NODES`（只有启用 `cluster_nodes_compat` 时才返回伪节点清单）。
-- Codis 端拓扑是创建任务时的静态快照（Group Master + 1024 slot 归属），之后不会被跟随；迁移期间不要做 slot 迁移/重平衡或 failover，拓扑变化会导致迁移到错误分片或任务失败。
+- Codis 端使用创建时的 Group Master 和 slot 归属。Dashboard 轮询和收尾时复查当前 product 的拓扑，变化后任务失败。迁移期间保持拓扑稳定，手工分片由运维监控。
 - 数据迁移任务不支持断点续传：dashboard 重启后运行中的任务被标记 `failed`，需要重新创建；任务记录只保存在 dashboard 本地 workspace，不写 coordinator。
 - 默认 `make`/`make codis-server` 构建内嵌 Valkey 9.2.1 Codis Server，`config/valkey.conf` 显式 `codis-enabled yes`，但仍不启用 Valkey Cluster 协议；`make codis-server-redis8` 是保留的遗留基线目标（独立配方、`config/redis8.conf`/`sentinel8.conf`），A0–A8 已于 ENV-03 登记，删除时点待负责人决策。
 - 本地 macOS validation gate 不产出性能、fork/RDB、复制或网络栈的正式结论；所有 throughput/latency、RDB/fork、replication 和生产 cutover 判断以 Linux 验证为准（见[真机验证索引](validation/README.md)）。

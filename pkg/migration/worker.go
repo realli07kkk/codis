@@ -7,10 +7,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
-	"path/filepath"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -22,6 +21,7 @@ import (
 	"github.com/CodisLabs/codis/pkg/shake/entry"
 	"github.com/CodisLabs/codis/pkg/shake/filter"
 	shakelog "github.com/CodisLabs/codis/pkg/shake/log"
+	"github.com/CodisLabs/codis/pkg/shake/rdb"
 	"github.com/CodisLabs/codis/pkg/shake/reader"
 	"github.com/CodisLabs/codis/pkg/shake/status"
 	"github.com/CodisLabs/codis/pkg/shake/utils"
@@ -69,6 +69,10 @@ type luaTransform interface {
 // instance is shared by all reader goroutines; it holds no mutable state of its
 // own (the counters it updates are atomics).
 type commandPipeline struct {
+	spec         *Spec
+	ownership    []SlotRange
+	convert      bool
+	targetValkey bool
 	w            writer.Writer
 	transform    luaTransform
 	computeSlots bool
@@ -79,6 +83,7 @@ type commandPipeline struct {
 func newCommandPipeline(spec *Spec, w writer.Writer, luaRuntime *filter.Runtime,
 	statusPort int, logCount *status.EntryCount) *commandPipeline {
 	p := &commandPipeline{
+		spec:         spec,
 		w:            w,
 		computeSlots: needsSlots(spec),
 		statusPort:   statusPort,
@@ -110,18 +115,8 @@ func needsSlots(spec *Spec) bool {
 	return len(f.AllowSlot)+len(f.BlockSlot) > 0 || f.Function != ""
 }
 
-func (p *commandPipeline) process(e *entry.Entry) {
-	// A K5 barrier is a control marker, not a command. It must bypass the
-	// command filter, the Lua transform and the read/write counters, and reach
-	// the writer unchanged (where it drains every lane). Sending it through the
-	// filter would silently drop it under block_command:["PING"] / allow_command
-	// / block_command_group:["connection"] / allow_db, and sending it through a
-	// Lua function would rebuild it with Barrier=false and turn it into a real
-	// PING. Both are wrong.
-	if e.Barrier {
-		p.w.Write(e)
-		return
-	}
+// prepare 在入队之前完成所有可能改变路由或语义的检查。
+func (p *commandPipeline) prepare(e *entry.Entry, transaction bool) (bool, error) {
 	e.ParseWithoutSlots()
 	if p.computeSlots {
 		e.ComputeSlots()
@@ -131,24 +126,117 @@ func (p *commandPipeline) process(e *entry.Entry) {
 	}
 	atomic.AddUint64(&p.logCount.ReadCount, 1)
 
-	if !filter.Filter(e) {
-		// Skipped commands are common (every filtered key), so keep the zerolog
-		// call chain off this path: the guard costs one atomic level read, and
-		// %v of e — which calls e.String() and joins the whole argv, the entire
-		// RESTORE payload — is only formatted when debug is really on.
+	ok, err := filter.Apply(e, transaction)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
 		if shakelog.IsDebugEnabled() {
-			shakelog.Debugf("skip command: %v", e)
+			shakelog.Debugf("skip command: %s", e.CmdName)
 		}
+		return false, nil
+	}
+	if p.computeSlots && len(e.Slots) != len(e.Keys) {
+		e.ComputeSlots()
+	}
+	if len(p.ownership) > 0 {
+		for _, key := range e.Keys {
+			if !ownsSlot(p.ownership, CodisSlot(key)) {
+				return false, fmt.Errorf("source shard does not own slot %d for %s", CodisSlot(key), e.CmdName)
+			}
+		}
+	}
+	if e.Group == "unknown" {
+		return false, fmt.Errorf("unrecognized command %s, refusing broadcast", e.CmdName)
+	}
+	switch e.CmdName {
+	case "FLUSHALL", "FLUSHDB", "SWAPDB":
+		f := config.Opt.Filter
+		if p.spec.Source.Kind != EndpointStandalone || p.spec.Target.Kind != EndpointStandalone ||
+			len(f.AllowKeyPrefix)+len(f.BlockKeyPrefix)+len(f.AllowDB)+len(f.BlockDB) != 0 ||
+			!slices.Contains(f.AllowCommand, e.CmdName) {
+			return false, fmt.Errorf("unsafe global command %s blocked, check target before resuming", e.CmdName)
+		}
+	case "RESTORE", "RESTORE-ASKING":
+		if p.convert {
+			if len(e.Argv) < 4 {
+				return false, fmt.Errorf("invalid RESTORE")
+			}
+			e.Argv[3], err = rdb.ConvertDump(e.Argv[3], p.targetValkey)
+			if err != nil {
+				return false, err
+			}
+		}
+	}
+	return true, nil
+}
+
+func (p *commandPipeline) process(e *entry.Entry) {
+	if e.Barrier {
+		p.w.Write(e)
+		return
+	}
+	if len(e.Transaction) > 0 {
+		if err := p.transaction(e); err != nil {
+			shakelog.Panicf("transaction rejected: %v", err)
+		}
+		return
+	}
+	ok, err := p.prepare(e, false)
+	if err != nil {
+		shakelog.Panicf("migration stopped: %v", err)
+	}
+	if !ok {
+		e.Acknowledge()
 		return
 	}
 	if p.transform == nil {
 		p.write(e)
 		return
 	}
-	for _, theEntry := range p.transform.RunFunction(e) {
-		theEntry.Parse()
-		p.write(theEntry)
+	defer e.Acknowledge()
+	for _, out := range p.transform.RunFunction(e) {
+		out.Parse()
+		p.write(out)
 	}
+}
+
+// 汇总所有 key 后交给正常的分片路由一次性检查，禁止写出半个事务。
+func (p *commandPipeline) transaction(e *entry.Entry) error {
+	if p.transform != nil {
+		return fmt.Errorf("Lua transformation of transactions is unsupported")
+	}
+	included := 0
+	for _, sub := range e.Transaction {
+		ok, err := p.prepare(sub, true)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			continue
+		}
+		if sub.DbId != e.DbId || len(sub.Keys) == 0 {
+			return fmt.Errorf("unsupported cross-DB or global transaction command %s", sub.CmdName)
+		}
+		included++
+		e.Keys = append(e.Keys, sub.Keys...)
+		e.Slots = append(e.Slots, sub.Slots...)
+	}
+	if included == 0 {
+		e.Acknowledge()
+		return nil
+	}
+	if included != len(e.Transaction) {
+		return fmt.Errorf("partial transaction rejected by filter")
+	}
+	p.w.Write(e)
+	for _, sub := range e.Transaction {
+		if p.statusPort != 0 {
+			status.AddWriteCount(sub.CmdName)
+		}
+		atomic.AddUint64(&p.logCount.WriteCount, 1)
+	}
+	return nil
 }
 
 func (p *commandPipeline) write(theEntry *entry.Entry) {
@@ -163,9 +251,9 @@ func (p *commandPipeline) write(theEntry *entry.Entry) {
 // pipeline is the upstream cmd/redis-shake/main.go flow (reader -> filter ->
 // lua function -> writer, with status counting, periodic logging and the PING
 // keepalive); only reader / writer construction differs to support the static
-// Codis topology. It returns nil when ctx is cancelled (graceful stop) or a
-// one-shot task drained, and an error when the spec is invalid or a reader /
-// writer cannot be built. Runtime failures inside RedisShake still go through
+// Codis topology. A successful return requires a complete one-shot task or
+// a sync stop acknowledged through the sampled replication offsets.
+// Runtime failures inside RedisShake still go through
 // its log.Panicf -> os.Exit(1) path; the dashboard reports the exit code.
 func Run(ctx context.Context, spec *Spec) error {
 	if err := spec.Validate(); err != nil {
@@ -176,7 +264,7 @@ func Run(ctx context.Context, spec *Spec) error {
 	configureRedisBuffers(advanced.RedisClientBufferSize)
 
 	shakelog.Init(advanced.LogLevel, LogFileName, advanced.Dir,
-		false, 0, 0, 0, false)
+		true, 64, 7, 3, false)
 	utils.ChdirAndAcquireFileLock()
 	defer utils.ReleaseFileLock()
 	utils.SetNcpu()
@@ -191,133 +279,125 @@ func Run(ctx context.Context, spec *Spec) error {
 		go watchParent(ctx, cancel, spec.ParentPID)
 	}
 
-	theReader, err := buildReader(ctx, spec)
+	src, dst, err := preflight(ctx, spec)
 	if err != nil {
-		return fmt.Errorf("build reader failed: %w", err)
+		return err
 	}
-	theWriter, err := buildWriter(ctx, spec)
+	extra, err := extraKeys(ctx, spec, src, dst)
 	if err != nil {
-		return fmt.Errorf("build writer failed: %w", err)
+		return err
 	}
-	if advanced.StatusPort != 0 {
-		status.Init(theReader, theWriter)
-	}
-	if advanced.EmptyDBBeforeSync {
-		e := entry.NewEntry()
-		e.Argv = []string{"FLUSHALL"}
-		theWriter.Write(e)
-		shakelog.Warnf("empty_db_before_sync enabled: FLUSHALL sent to the target before syncing")
+	if extra > 0 {
+		shakelog.Warnf("target has %d extra keys in scope, reconcile or use a clean target before cutover", extra)
 	}
 
-	shakelog.Infof("start syncing...")
-
-	chrs := theReader.StartRead(ctx)
+	// SIGTERM 后，先获取停写位置并等待确认，再终止 AOF 读取。
+	readCtx, stopRead := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopRead()
+	theReader, err := buildReader(readCtx, spec, src)
+	if err != nil {
+		return fmt.Errorf("build reader: %w", err)
+	}
+	theWriter, err := buildWriter(ctx, spec, dst)
+	if err != nil {
+		return fmt.Errorf("build writer: %w", err)
+	}
 	theWriter.StartWrite(ctx)
-
-	readerDone := make(chan bool)
-	var logEntryCount status.EntryCount
-	thePipeline := newCommandPipeline(spec, theWriter, luaRuntime, advanced.StatusPort, &logEntryCount)
-
-	for _, chr := range chrs {
-		go func(ch chan *entry.Entry) {
-			for e := range ch {
-				thePipeline.process(e)
-			}
-			readerDone <- true
-		}(chr)
+	chrs := theReader.StartRead(readCtx)
+	if advanced.StatusPort != 0 {
+		status.InitMigration(theReader, theWriter, spec.OneShot(), extra)
 	}
 
+	var counts status.EntryCount
+	p := newCommandPipeline(spec, theWriter, luaRuntime, advanced.StatusPort, &counts)
+	p.convert = src.valkey != dst.valkey
+	p.targetValkey = dst.valkey
+	pipes := make([]commandPipeline, len(chrs))
+	for i := range pipes {
+		pipes[i] = *p
+		if spec.Source.Kind == EndpointStatic {
+			pipes[i].ownership = spec.Source.Shards[i].Slots
+		}
+	}
+	done := make(chan error, 1)
 	go func() {
-		if advanced.LogInterval <= 0 {
-			shakelog.Infof("log interval is 0, will not log to screen")
-			return
+		if advanced.EmptyDBBeforeSync {
+			if err := stageSnapshot(ctx, pipes, chrs, dst); err != nil {
+				done <- err
+				return
+			}
 		}
-		ticker := time.NewTicker(time.Duration(advanced.LogInterval) * time.Second)
-		defer ticker.Stop()
-		for range ticker.C {
-			logEntryCount.UpdateOPS()
-			shakelog.Infof("%s, %s", logEntryCount.String(), theReader.StatusString())
+		var wg sync.WaitGroup
+		for i, ch := range chrs {
+			wg.Go(func() {
+				for e := range ch {
+					pipes[i].process(e)
+				}
+			})
 		}
+		wg.Wait()
+		done <- nil
 	}()
 
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
-	readerCnt := len(chrs)
-Loop:
+	var stats status.EntryCount
+	var ticks int
+	var stopErr error
+	stopping := ctx.Done()
 	for {
 		select {
-		case done := <-readerDone:
-			if done {
-				readerCnt--
+		case <-stopping:
+			stopping = nil
+			if spec.Mode == ModeSync {
+				stopErr = waitForCutover(spec, src, theReader)
 			}
-			if readerCnt == 0 {
-				break Loop
+			stopRead()
+		case err := <-done:
+			theWriter.Close()
+			if err != nil {
+				return err
 			}
+			if spec.OneShot() && ctx.Err() != nil {
+				return fmt.Errorf("snapshot interrupted: %w", ctx.Err())
+			}
+			if stopErr != nil {
+				return stopErr
+			}
+			if advanced.StatusPort != 0 {
+				final := status.Snapshot()
+				final.Completed = spec.OneShot()
+				if final.Completed {
+					final.Consistent = theWriter.StatusConsistent() && final.ExtraKeys == 0
+				}
+				if err := saveFinalStatus(final); err != nil {
+					return err
+				}
+			}
+			shakelog.Infof("all done")
+			return nil
 		case <-ticker.C:
-			// Keep-alive PING: the writer round-robins it over the lanes
-			// instead of taking the global-command barrier, so one PING per
-			// second neither drains every lane of every target shard nor lets
-			// an idle connection be closed by the target.
 			theWriter.Write(entry.NewKeepAliveEntry())
+			ticks++
+			if advanced.LogInterval > 0 && ticks%advanced.LogInterval == 0 {
+				stats.ReadCount = atomic.LoadUint64(&counts.ReadCount)
+				stats.WriteCount = atomic.LoadUint64(&counts.WriteCount)
+				stats.UpdateOPS()
+				shakelog.Infof("%s, %s", stats.String(), theReader.StatusString())
+			}
 		}
 	}
-
-	theWriter.Close()
-	captureFinalStatus(advanced.Dir, advanced.StatusPort, theReader, theWriter)
-	shakelog.Infof("all done")
-	return nil
 }
 
-// captureFinalStatus asks the loopback status server for one last snapshot and
-// writes it next to the spec. The server lives in this process, so it is still
-// reachable after the pipeline drained; the dashboard reads the file when a
-// one-shot task finished before its first poll. The status ticker refreshes the
-// reader / writer sections only once per second, so a short task would persist
-// nulls there: fill them from the live objects.
-func captureFinalStatus(dir string, port int, r, w status.Statusable) {
-	if port == 0 {
-		return
-	}
-	client := &http.Client{Timeout: 2 * time.Second}
-	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/", port))
+func saveFinalStatus(final *status.Stat) error {
+	data, err := json.Marshal(final)
 	if err != nil {
-		shakelog.Warnf("capture final status from port %d failed: %v", port, err)
-		return
+		return err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		shakelog.Warnf("capture final status from port %d: %s", port, resp.Status)
-		return
+	if err = os.WriteFile(StatusFileName+".tmp", data, 0600); err != nil {
+		return err
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		shakelog.Warnf("capture final status from port %d failed: %v", port, err)
-		return
-	}
-	doc := make(map[string]json.RawMessage)
-	if err := json.Unmarshal(b, &doc); err != nil {
-		shakelog.Warnf("decode final status from port %d failed: %v", port, err)
-		return
-	}
-	if r != nil {
-		if raw, err := json.Marshal(r.Status()); err == nil {
-			doc["reader"] = raw
-		}
-	}
-	if w != nil {
-		if raw, err := json.Marshal(w.Status()); err == nil {
-			doc["writer"] = raw
-		}
-	}
-	b, err = json.Marshal(doc)
-	if err != nil {
-		shakelog.Warnf("encode final status failed: %v", err)
-		return
-	}
-	path := filepath.Join(dir, StatusFileName)
-	if err := os.WriteFile(path, b, 0644); err != nil {
-		shakelog.Warnf("write final status %s failed: %v", path, err)
-	}
+	return os.Rename(StatusFileName+".tmp", StatusFileName)
 }
 
 func endpointSummary(e Endpoint) string {
@@ -329,29 +409,31 @@ func endpointSummary(e Endpoint) string {
 	}
 }
 
-func buildReader(ctx context.Context, spec *Spec) (reader.Reader, error) {
+func buildReader(ctx context.Context, spec *Spec, plan nodes) (reader.Reader, error) {
 	src := spec.Source
+	queueBytes := int64(256<<20) / int64(len(plan.addresses))
 	switch spec.Mode {
 	case ModeScan:
 		opts := scanReaderOptions(spec)
-		switch src.Kind {
-		case EndpointStandalone:
+		opts.PreferAbsoluteTTL = true
+		opts.QueueBytes = queueBytes
+		opts.PreferReplica = false
+		opts.ReadOnly = src.PreferReplica
+		if src.Kind == EndpointStandalone {
+			opts.Address = plan.addresses[0]
 			return reader.NewScanStandaloneReader(ctx, opts), nil
-		case EndpointCluster:
-			return reader.NewScanClusterReader(ctx, opts), nil
-		case EndpointStatic:
-			return NewStaticScanReader(ctx, opts, shardAddresses(src))
 		}
+		return NewStaticScanReader(ctx, opts, plan.addresses)
 	case ModeSync, ModeRDB:
 		opts := syncReaderOptions(spec)
-		switch src.Kind {
-		case EndpointStandalone:
+		opts.QueueBytes = queueBytes
+		opts.PreferReplica = false
+		opts.TrackApplied = spec.Mode == ModeSync
+		if src.Kind == EndpointStandalone {
+			opts.Address = plan.addresses[0]
 			return reader.NewSyncStandaloneReader(ctx, opts), nil
-		case EndpointCluster:
-			return reader.NewSyncClusterReader(ctx, opts), nil
-		case EndpointStatic:
-			return NewStaticSyncReader(ctx, opts, shardAddresses(src))
 		}
+		return NewStaticSyncReader(ctx, opts, plan.addresses)
 	}
 	return nil, fmt.Errorf("unsupported mode %q with source kind %q", spec.Mode, src.Kind)
 }
@@ -412,7 +494,7 @@ func scanReaderOptions(spec *Spec) *reader.ScanReaderOptions {
 	return opts
 }
 
-func buildWriter(ctx context.Context, spec *Spec) (writer.Writer, error) {
+func buildWriter(ctx context.Context, spec *Spec, plan nodes) (writer.Writer, error) {
 	dst := spec.Target
 	// K5: the ordered write parallelism is a writer option only; the console
 	// passes it through Advanced and 0 keeps the writer default.
@@ -439,7 +521,7 @@ func buildWriter(ctx context.Context, spec *Spec) (writer.Writer, error) {
 		opts.WriterParallel = writerParallel
 	}
 	if opts.Cluster {
-		return writer.NewRedisClusterWriter(ctx, opts), nil
+		return writer.NewRedisClusterWriterWithNodes(ctx, opts, plan.addresses, plan.slots), nil
 	}
 	return writer.NewRedisStandaloneWriter(ctx, opts), nil
 }

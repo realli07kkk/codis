@@ -30,6 +30,9 @@ import (
 )
 
 type SyncReaderOptions struct {
+	QueueBytes int64
+	// 由接入支持确认屏障的 worker 启用。
+	TrackApplied  bool
 	Cluster       bool             `mapstructure:"cluster" default:"false"`
 	Address       string           `mapstructure:"address" default:""`
 	Username      string           `mapstructure:"username" default:""`
@@ -77,6 +80,10 @@ type syncStandaloneReaderStat struct {
 	RdbSentHuman     string `json:"rdb_sent_human"`
 
 	// aof info
+	ReplID            string `json:"repl_id,omitempty"`
+	CutoverOffset     *int64 `json:"cutover_offset,omitempty"`
+	RDBApplied        bool   `json:"rdb_applied,omitempty"`
+	AofAppliedOffset  int64  `json:"aof_applied_offset,omitempty"`
 	AofReceivedOffset int64  `json:"aof_received_offset"` // offset of AOF received from master
 	AofSentOffset     int64  `json:"aof_sent_offset"`     // offset of AOF sent to chan
 	AofReceivedBytes  uint64 `json:"aof_received_bytes"`  // bytes of AOF received from master
@@ -106,6 +113,7 @@ func (s syncStandaloneReaderStat) MarshalJSON() ([]byte, error) {
 }
 
 type syncStandaloneReader struct {
+	budget *entry.Budget
 	ctx    context.Context
 	opts   *SyncReaderOptions
 	client *client.Redis
@@ -158,6 +166,7 @@ func (r *syncStandaloneReader) isDisklessSync() bool {
 func NewSyncStandaloneReader(ctx context.Context, opts *SyncReaderOptions) Reader {
 	r := new(syncStandaloneReader)
 	r.opts = opts
+	r.budget = entry.NewBudget(opts.QueueBytes)
 	r.client = client.NewRedisClient(ctx, opts.Address, opts.Username, opts.Password, opts.Tls, opts.TlsConfig, opts.PreferReplica)
 	r.stat.Name = "reader_" + strings.Replace(opts.Address, ":", "_", -1)
 	r.stat.Address = opts.Address
@@ -219,7 +228,7 @@ func (r *syncStandaloneReader) StartReadWithPSync(ctx context.Context) []chan *e
 			// drains every lane before the incremental replay starts. This is
 			// what stops an old snapshot value from overwriting a newer AOF
 			// value on the target.
-			r.sendPhaseBarrier()
+			r.sendPhaseBarrier(startOffset)
 			r.updateStat(func(s *syncStandaloneReaderStat) { s.Status = kSyncAof })
 			r.sendAOF(startOffset)
 		}
@@ -229,23 +238,25 @@ func (r *syncStandaloneReader) StartReadWithPSync(ctx context.Context) []chan *e
 	return []chan *entry.Entry{r.ch}
 }
 
-// sendPhaseBarrier hands the writer a marker (K5) that makes it wait for every
-// full-sync command to be applied before any incremental command is sent. It
-// runs on the reader goroutine, so the marker is ordered between the RDB and
-// AOF entries in the channel like any other entry.
-//
-// The marker carries a PING argv so the worker pipeline's parser and command
-// filters accept it exactly like the keepalive PING the worker already sends.
-// Even if a filter drops it, per-key lane affinity keeps the RESTORE and the
-// later SET of the same key on one lane, so a same-key snapshot write can never
-// overtake an incremental one.
-func (r *syncStandaloneReader) sendPhaseBarrier() {
-	if !r.opts.SyncRdb {
-		// The snapshot was discarded (sync_rdb disabled), so there is no
-		// full-sync write that could be reordered against the incremental one.
-		return
+// 屏障在所有目标分片确认此前的写入后才回调，不能用最快连接的进度代替。
+func (r *syncStandaloneReader) checkpoint(offset int64) {
+	e := entry.NewBarrierEntry(r.DbId)
+	if r.opts.TrackApplied {
+		e.Applied = func() {
+			r.updateStat(func(s *syncStandaloneReaderStat) {
+				s.RDBApplied = true
+				s.AofAppliedOffset = offset
+			})
+		}
 	}
-	r.ch <- entry.NewBarrierEntry(r.DbId)
+	r.ch <- e
+}
+
+func (r *syncStandaloneReader) sendPhaseBarrier(offset int64) {
+	if r.opts.SyncRdb {
+		r.updateStat(func(s *syncStandaloneReaderStat) { s.AofSentOffset = offset })
+		r.checkpoint(offset)
+	}
 }
 
 // StartReadWithSync is only used in Redis version < 2.8
@@ -266,7 +277,7 @@ func (r *syncStandaloneReader) StartReadWithSync(ctx context.Context) []chan *en
 		}
 		if r.opts.SyncAof {
 			// K5 phase boundary, see StartReadWithPSync.
-			r.sendPhaseBarrier()
+			r.sendPhaseBarrier(startOffset)
 			r.updateStat(func(s *syncStandaloneReaderStat) { s.Status = kSyncAof })
 			r.sendAOF(startOffset)
 		}
@@ -358,11 +369,15 @@ func (r *syncStandaloneReader) sendPSync() {
 		}
 	}
 	reply := r.client.ReceiveString()
-	masterOffset, err := strconv.Atoi(strings.Split(reply, " ")[2])
+	parts := strings.Fields(reply)
+	if len(parts) < 3 || !strings.EqualFold(parts[0], "FULLRESYNC") {
+		log.Panicf("invalid PSYNC reply")
+	}
+	masterOffset, err := strconv.ParseInt(parts[2], 10, 64)
 	if err != nil {
 		log.Panicf("%v", err)
 	}
-	r.updateStat(func(s *syncStandaloneReaderStat) { s.AofReceivedOffset = int64(masterOffset) })
+	r.updateStat(func(s *syncStandaloneReaderStat) { s.AofReceivedOffset = masterOffset; s.ReplID = parts[1] })
 }
 
 // sendOptionalReplconf falls back on server-side rejection, but not on a broken
@@ -511,7 +526,7 @@ func (r *syncStandaloneReader) receiveRDB() string {
 	}
 	timeStart = time.Now()
 	log.Debugf("[%s] start receiving RDB. path=[%s]", r.stat.Name, rdbFilePath)
-	rdbFileHandle, err := os.OpenFile(rdbFilePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o666)
+	rdbFileHandle, err := os.OpenFile(rdbFilePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		log.Panicf("%v", err)
 	}
@@ -632,7 +647,13 @@ func (r *syncStandaloneReader) receiveAOF() {
 			}
 			r.updateStat(func(s *syncStandaloneReaderStat) { s.AofReceivedBytes += uint64(n) })
 			aofWriter.Write(buf[:n])
-			r.updateStat(func(s *syncStandaloneReaderStat) { s.AofReceivedOffset += int64(n) })
+			r.updateStat(func(s *syncStandaloneReaderStat) {
+				before := s.AofReceivedOffset - s.AofAppliedOffset
+				s.AofReceivedOffset += int64(n)
+				if s.RDBApplied && before>>30 < (before+int64(n))>>30 {
+					log.Warnf("[%s] AOF received but not yet applied: %d bytes", s.Name, before+int64(n))
+				}
+			})
 		}
 	}
 }
@@ -652,6 +673,7 @@ func (r *syncStandaloneReader) sendRDB(rdbFilePath string) {
 		r.updateStat(func(s *syncStandaloneReaderStat) { s.RdbSentBytes = uint64(offset) })
 	}
 	rdbLoader := rdb.NewLoader(r.stat.Name, updateFunc, rdbFilePath, r.ch)
+	rdbLoader.Budget = r.budget
 	r.DbId = rdbLoader.ParseRDB(r.ctx)
 	log.Debugf("[%s] send RDB finished", r.stat.Name)
 	// delete file
@@ -663,65 +685,86 @@ func (r *syncStandaloneReader) sendAOF(offset int64) {
 	aofReader := rotate.NewAOFReader(r.ctx, r.stat.Name, r.stat.Dir, offset)
 	defer aofReader.Close()
 	protoReader := proto.NewReader(bufio.NewReader(aofReader))
+	last := offset
+	var txn []*entry.Entry
+	var txnBytes int64
 	for {
-		if err := r.ctx.Err(); err != nil {
-			log.Infof("[%s] sendAOF exit", r.stat.Name)
+		if r.ctx.Err() != nil {
 			return
 		}
-
-		iArgv, err := protoReader.ReadReply()
+		raw, err := protoReader.ReadReply()
+		if errors.Is(err, context.Canceled) {
+			return
+		}
 		if err != nil {
-			if errors.Is(err, context.Canceled) {
-				return
+			log.Panicf("[%s] read aof failed: %v", r.stat.Name, err)
+		}
+		// 文件位置包含 bufio 预读，只有完整命令末尾才是可确认的位置。
+		pos := aofReader.Offset() - int64(protoReader.Buffered())
+		argv := client.ArrayString(raw, nil)
+		if len(argv) > 0 && strings.EqualFold(argv[0], "ARS") && len(argv) > 2 {
+			argv = argv[2:]
+		}
+		if len(argv) == 0 {
+			log.Panicf("empty replication command")
+		}
+		switch strings.ToUpper(argv[0]) {
+		case "SELECT":
+			if len(argv) != 2 {
+				log.Panicf("invalid SELECT")
 			}
-			log.Panicf("[%s] read aof file failed. error=[%v]", r.stat.Name, err)
-		}
-
-		argv := client.ArrayString(iArgv, nil)
-		r.updateStat(func(s *syncStandaloneReaderStat) { s.AofSentOffset = aofReader.Offset() })
-		// select
-		if strings.EqualFold(argv[0], "select") {
-			DbId, err := strconv.Atoi(argv[1])
-			if err != nil {
-				log.Panicf("%v", err)
+			id, err := strconv.Atoi(argv[1])
+			if err != nil || id < 0 {
+				log.Panicf("invalid SELECT db")
 			}
-			r.DbId = DbId
+			r.DbId = id
+		case "PING", "REPLCONF", "OPINFO":
+		case "MULTI":
+			if txn != nil {
+				log.Panicf("nested MULTI")
+			}
+			txn = make([]*entry.Entry, 0, 4)
+			txnBytes = 0
+		case "EXEC":
+			if txn == nil {
+				log.Panicf("EXEC without MULTI")
+			}
+			if len(txn) > 0 {
+				r.budget.Send(r.ch, &entry.Entry{DbId: txn[0].DbId, CmdName: "MULTI", Transaction: txn})
+			}
+			txn = nil
+		default:
+			if strings.EqualFold(argv[0], "PUBLISH") && len(argv) > 1 && argv[1] == "__sentinel__:hello" {
+				break
+			}
+			e := &entry.Entry{DbId: r.DbId, Argv: argv}
+			if txn != nil {
+				txnBytes += int64(proto.StringSliceSize(argv))
+				if txnBytes > 64<<20 || len(txn) >= 65536 {
+					log.Panicf("replication transaction exceeds 64 MiB or 65536 commands")
+				}
+				txn = append(txn, e)
+			} else {
+				r.budget.Send(r.ch, e)
+			}
+		}
+		if txn != nil {
 			continue
 		}
-		// ping
-		if strings.EqualFold(argv[0], "ping") {
-			continue
+		r.updateStat(func(s *syncStandaloneReaderStat) { s.AofSentOffset = pos })
+		if r.opts.TrackApplied && (pos-last >= 1<<20 || protoReader.Buffered() == 0 && pos >= r.snapshotStat().AofReceivedOffset) {
+			r.checkpoint(pos)
+			last = pos
 		}
-		// replconf @AWS
-		if strings.EqualFold(argv[0], "replconf") {
-			continue
-		}
-		// opinfo @Aliyun
-		if strings.EqualFold(argv[0], "opinfo") {
-			continue
-		}
-		// ARS @Aliyun
-		if strings.EqualFold(argv[0], "ARS") {
-			argv = argv[2:] // ARS command is not needed
-		}
-		// txn
-		if strings.EqualFold(argv[0], "multi") || strings.EqualFold(argv[0], "exec") {
-			continue
-		}
-		// sentinel
-		if strings.EqualFold(argv[0], "publish") && strings.EqualFold(argv[1], "__sentinel__:hello") {
-			continue
-		}
-
-		e := entry.NewEntry()
-		e.Argv = argv
-		e.DbId = r.DbId
-		r.ch <- e
 	}
 }
 
 // sendReplconfAck sends replconf ack to master to maintain heartbeat between redis-shake and source redis.
 func (r *syncStandaloneReader) sendReplconfAck() {
+	// 等最后一次 ACK 写完再关闭复制连接，唤醒可能阻塞在 Read 上的接收协程。
+	if r.opts.TrackApplied {
+		defer r.client.Close()
+	}
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -731,10 +774,25 @@ func (r *syncStandaloneReader) sendReplconfAck() {
 		case <-ticker.C:
 			// A new replication backlog may start at zero. Diskless sources still
 			// need this ACK before they begin sending the incremental stream.
-			offset := r.snapshotStat().AofReceivedOffset
+			stat := r.snapshotStat()
+			offset := stat.AofReceivedOffset
+			if r.opts.TrackApplied {
+				offset = stat.AofAppliedOffset
+			}
 			r.client.Send("replconf", "ack", strconv.FormatInt(offset, 10))
 		}
 	}
+}
+
+// SetCutoverOffset 保留停止时逐分片采样的目标位置，供终态核对。
+func (r *syncStandaloneReader) SetCutoverOffset(offset int64) {
+	r.updateStat(func(s *syncStandaloneReaderStat) { s.CutoverOffset = &offset })
+}
+
+// Progress 与写入屏障的回调共用一份快照。未完成全量确认时不允许切流。
+func (r *syncStandaloneReader) Progress() (string, int64, bool) {
+	s := r.snapshotStat()
+	return s.ReplID, s.AofAppliedOffset, s.Status == kSyncAof && s.RDBApplied
 }
 
 func (r *syncStandaloneReader) Status() interface{} {
@@ -747,7 +805,11 @@ func (r *syncStandaloneReader) StatusString() string {
 		return fmt.Sprintf("%s, size=[%s/%s]", stat.Status, humanize.IBytes(stat.RdbSentBytes), humanize.IBytes(stat.RdbFileSizeBytes))
 	}
 	if stat.Status == kSyncAof {
-		return fmt.Sprintf("%s, diff=[%v]", stat.Status, -stat.AofSentOffset+stat.AofReceivedOffset)
+		applied := stat.AofSentOffset
+		if r.opts != nil && r.opts.TrackApplied {
+			applied = stat.AofAppliedOffset
+		}
+		return fmt.Sprintf("%s, diff=[%v]", stat.Status, stat.AofReceivedOffset-applied)
 	}
 	if stat.Status == kReceiveRdb {
 		if r.isDisklessSync() {
@@ -760,6 +822,9 @@ func (r *syncStandaloneReader) StatusString() string {
 
 func (r *syncStandaloneReader) StatusConsistent() bool {
 	stat := r.snapshotStat()
+	if r.opts != nil && r.opts.TrackApplied {
+		return stat.Status == kSyncAof && stat.RDBApplied && stat.AofReceivedOffset == stat.AofAppliedOffset && stat.AofReceivedOffset == stat.AofSentOffset
+	}
 	return stat.AofReceivedOffset != 0 &&
 		stat.AofReceivedOffset == stat.AofSentOffset &&
 		len(r.ch) == 0

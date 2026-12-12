@@ -58,6 +58,7 @@ const (
 	rdbTypeHashWithExpiry22 = 22
 	rdbTypeHashWithExpiry23 = 23 // Valkey: RDB_TYPE_PATH_HASH, Redis: RDB_TYPE_HASH_LISTPACK_EX_PRE_GA
 	rdbTypeHashWithExpiry24 = 24 // Redis: RDB_TYPE_HASH_METADATA
+	rdbTypeStreamListpacks4 = 26 // Redis 8.6 Stream，末尾带 IDMP
 	rdbTypeHashWithExpiry25 = 25 // Redis: RDB_TYPE_HASH_LISTPACK_EX
 
 	moduleTypeNameCharSet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
@@ -118,7 +119,7 @@ func ParseObject(rd io.Reader, typeByte byte, key string, isValkey bool) RedisOb
 		o.SetIsValkey(isValkey)
 		o.LoadFromBuffer(rd, key, typeByte)
 		return o
-	case rdbTypeStreamListpacks, rdbTypeStreamListpacks2, rdbTypeStreamListpacks3: // stream
+	case rdbTypeStreamListpacks, rdbTypeStreamListpacks2, rdbTypeStreamListpacks3, rdbTypeStreamListpacks4: // stream
 		o := new(StreamObject)
 		o.LoadFromBuffer(rd, key, typeByte)
 		return o

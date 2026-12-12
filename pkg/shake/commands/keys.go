@@ -52,7 +52,7 @@ func CalcKeys(argv []string) (cmaName string, group string, keys []string, keysI
 	}
 	cmd, ok := redisCommands[cmaName]
 	if !ok {
-		log.Warnf("unknown command. argv=%v", argv)
+		log.Warnf("unknown command: %s", cmaName)
 		return
 	}
 	group = cmd.group

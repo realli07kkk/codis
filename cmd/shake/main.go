@@ -85,7 +85,7 @@ func waitShutdown(cancel context.CancelFunc) {
 			sigTimes++
 			log.Infof("Got signal: %s to exit. Press Ctrl+C again to force exit.", sig)
 			if sigTimes >= 2 {
-				os.Exit(0)
+				os.Exit(1)
 			}
 			cancel()
 			continue

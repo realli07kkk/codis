@@ -441,7 +441,7 @@ func TestScanReaderDumpFlushesPerBatch(t *testing.T) {
 
 	seen := make(map[string]bool, keys)
 	for _, e := range entries {
-		if len(e.Argv) != 5 || !strings.EqualFold(e.Argv[0], "RESTORE") || !strings.EqualFold(e.Argv[4], "replace") {
+		if len(e.Argv) != 6 || !strings.EqualFold(e.Argv[0], "RESTORE") || !strings.EqualFold(e.Argv[4], "ABSTTL") || !strings.EqualFold(e.Argv[5], "replace") {
 			t.Fatalf("unexpected entry argv: %v", e.Argv)
 		}
 		if seen[e.Argv[1]] {

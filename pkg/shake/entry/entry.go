@@ -8,8 +8,12 @@ import (
 )
 
 type Entry struct {
-	DbId int      // required
-	Argv []string // required
+	// 仅由单任务 worker 使用，控制字段不进入 RESP。
+	Snapshot    bool     `json:"-"`
+	Transaction []*Entry `json:"-"`
+	Applied     func()   `json:"-"`
+	DbId        int      // required
+	Argv        []string // required
 
 	CmdName    string
 	Group      string

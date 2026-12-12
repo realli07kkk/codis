@@ -111,7 +111,7 @@ func buildTestRDB(t *testing.T, keys, valueSize int) []byte {
 	b.WriteByte(0xC0) // RDB_ENC_INT8
 	b.WriteByte(42)
 
-	b.WriteByte(0xFF) // EOF (the loader stops here; the checksum is ignored)
+	b.WriteByte(0xFF) // EOF，随后八个零表示关闭校验
 	b.Write(make([]byte, 8))
 	return b.Bytes()
 }

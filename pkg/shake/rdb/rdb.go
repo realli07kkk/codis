@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/binary"
 	"io"
 	"os"
 	"strconv"
@@ -43,6 +42,7 @@ const (
 )
 
 type Loader struct {
+	Budget         *entry.Budget
 	replStreamDbId int // https://github.com/tair-opensource/RedisShake/pull/430#issuecomment-1099014464
 
 	nowDBId  int
@@ -53,8 +53,8 @@ type Loader struct {
 	filPath string
 	fp      *os.File
 
-	ch         chan *entry.Entry
-	dumpBuffer bytes.Buffer
+	ch      chan *entry.Entry
+	version uint16
 
 	name       string
 	updateFunc func(int64)
@@ -84,7 +84,9 @@ func (ld *Loader) ParseRDB(ctx context.Context) int {
 			log.Panicf("close file failed. file_path=[%s], error=[%s]", ld.filPath, err)
 		}
 	}()
-	rd := bufio.NewReader(ld.fp)
+	buffer := bufio.NewReader(ld.fp)
+	digest := utils.NewDigest()
+	rd := io.TeeReader(buffer, digest)
 	// magic + version
 	buf := make([]byte, 9)
 	_, err = io.ReadFull(rd, buf)
@@ -106,15 +108,22 @@ func (ld *Loader) ParseRDB(ctx context.Context) int {
 	if err != nil {
 		log.Panicf("%v", err)
 	}
+	ld.version = uint16(version)
 	log.Debugf("[%s] RDB version: %d", ld.name, version)
 
 	// read entries
 	ld.parseRDBEntry(ctx, rd)
+	// CRC 包括文件头和 EOF，自身不参与计算。全零表示源端禁用了校验。
+	if ctx.Err() == nil && version >= 5 {
+		if checksum := structure.ReadUint64(buffer); checksum != 0 && checksum != digest.Sum64() {
+			log.Panicf("[%s] RDB checksum mismatch", ld.name)
+		}
+	}
 
 	return ld.replStreamDbId
 }
 
-func (ld *Loader) parseRDBEntry(ctx context.Context, rd *bufio.Reader) {
+func (ld *Loader) parseRDBEntry(ctx context.Context, rd io.Reader) {
 	// for stat
 	updateProcessSize := func() {
 		if ld.updateFunc == nil {
@@ -146,7 +155,7 @@ func (ld *Loader) parseRDBEntry(ctx context.Context, rd *bufio.Reader) {
 			log.Debugf("function: %s", function)
 			e := entry.NewEntry()
 			e.Argv = []string{"function", "load", "replace", function}
-			ld.ch <- e
+			ld.Budget.Send(ld.ch, e)
 		case kFlagModuleAux:
 			moduleId := structure.ReadLength(rd) // module id
 			moduleName := types.ModuleTypeNameByID(moduleId)
@@ -186,7 +195,7 @@ func (ld *Loader) parseRDBEntry(ctx context.Context, rd *bufio.Reader) {
 			} else if key == "lua" {
 				e := entry.NewEntry()
 				e.Argv = []string{"script", "load", value}
-				ld.ch <- e
+				ld.Budget.Send(ld.ch, e)
 				log.Debugf("[%s] LUA script: [%s]", ld.name, value)
 			} else {
 				log.Debugf("[%s] RDB AUX: key=[%s], value=[%s]", ld.name, key, value)
@@ -196,68 +205,52 @@ func (ld *Loader) parseRDBEntry(ctx context.Context, rd *bufio.Reader) {
 			expireSize := structure.ReadLength(rd)
 			log.Debugf("[%s] RDB resize db: db_size=[%d], expire_size=[%d]", ld.name, dbSize, expireSize)
 		case kFlagExpireMs:
-			ld.expireMs = int64(structure.ReadUint64(rd)) - time.Now().UnixMilli()
-			if ld.expireMs < 0 {
-				ld.expireMs = 1
-			}
+			ld.expireMs = max(1, int64(structure.ReadUint64(rd)))
 		case kFlagExpire:
-			ld.expireMs = int64(structure.ReadUint32(rd))*1000 - time.Now().UnixMilli()
-			if ld.expireMs < 0 {
-				ld.expireMs = 1
-			}
+			ld.expireMs = max(1, int64(structure.ReadUint32(rd))*1000)
 		case kFlagSelect:
 			ld.nowDBId = int(structure.ReadLength(rd))
 		case kEOF:
 			return
 		default:
 			key := structure.ReadString(rd)
-			// Use RESTORE command to properly handle duplicate key behavior (panic/skip/rewrite).
-			// Capture raw value bytes using io.TeeReader
 			var value bytes.Buffer
-			teeReader := io.TeeReader(rd, &value)
-			o := types.ParseObject(teeReader, typeByte, key, ld.isValkey)
-
-			// Rewrite() reads from teeReader in a goroutine. Drain the channel
-			// fully before checking value.Len(), otherwise value is still being
-			// populated and the size check reads 0 — letting oversized values
-			// slip through into RESTORE and blow up the target querybuf.
-			cmdC := o.Rewrite()
-			var cmds [][]string
-			for cmd := range cmdC {
-				cmds = append(cmds, cmd)
-			}
+			types.Consume(io.TeeReader(rd, &value), typeByte, key, ld.isValkey)
 
 			// dump size = typeByte(1) + value + version(2) + crc(8)
 			dumpSize := uint64(1 + value.Len() + 2 + 8)
 			if dumpSize > config.Opt.Advanced.TargetRedisProtoMaxBulkLen {
 				log.Warnf("key=[%s] dump size=[%d] exceeds target_redis_proto_max_bulk_len, falling back to individual commands. "+
 					"rdb_restore_command_behavior setting may not work correctly for this key.", key, dumpSize)
-				for _, cmd := range cmds {
+				if config.Opt.Advanced.RDBRestoreCommandBehavior != "rewrite" {
+					log.Panicf("oversized object cannot preserve restore policy")
+				}
+				for cmd := range types.ParseObject(bytes.NewReader(value.Bytes()), typeByte, key, ld.isValkey).Rewrite() {
 					e := entry.NewEntry()
 					e.DbId = ld.nowDBId
 					e.Argv = cmd
-					ld.ch <- e
+					ld.Budget.Send(ld.ch, e)
 				}
 				if ld.expireMs != 0 {
 					e := entry.NewEntry()
 					e.DbId = ld.nowDBId
-					e.Argv = []string{"PEXPIRE", key, strconv.FormatInt(ld.expireMs, 10)}
-					ld.ch <- e
+					e.Argv = []string{"PEXPIREAT", key, strconv.FormatInt(ld.expireMs, 10)}
+					ld.Budget.Send(ld.ch, e)
 				}
 			} else {
-				pttl := 0
+				v := makeDump(typeByte, value.Bytes(), ld.version)
+				argv := []string{"RESTORE", key, strconv.FormatInt(ld.expireMs, 10), v}
 				if ld.expireMs > 0 {
-					pttl = int(ld.expireMs)
+					argv = append(argv, "ABSTTL")
 				}
-				v := ld.createValueDump(typeByte, value.Bytes())
-				argv := []string{"RESTORE", key, strconv.Itoa(pttl), v}
 				if config.Opt.Advanced.RDBRestoreCommandBehavior == "rewrite" {
 					argv = append(argv, "replace")
 				}
 				e := entry.NewEntry()
 				e.DbId = ld.nowDBId
+				e.Snapshot = true
 				e.Argv = argv
-				ld.ch <- e
+				ld.Budget.Send(ld.ch, e)
 			}
 
 			ld.expireMs = 0
@@ -272,15 +265,4 @@ func (ld *Loader) parseRDBEntry(ctx context.Context, rd *bufio.Reader) {
 		default:
 		}
 	}
-}
-
-func (ld *Loader) createValueDump(typeByte byte, val []byte) string {
-	ld.dumpBuffer.Reset()
-	_, _ = ld.dumpBuffer.Write([]byte{typeByte})
-	_, _ = ld.dumpBuffer.Write(val)
-	_ = binary.Write(&ld.dumpBuffer, binary.LittleEndian, uint16(6))
-	// calc crc
-	sum64 := utils.CalcCRC64(ld.dumpBuffer.Bytes())
-	_ = binary.Write(&ld.dumpBuffer, binary.LittleEndian, sum64)
-	return ld.dumpBuffer.String()
 }

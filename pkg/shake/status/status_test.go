@@ -50,8 +50,7 @@ func resetStatusState() {
 	theReader = nil
 	theWriter = nil
 	startTime = ""
-	readerStatus = nil
-	writerStatus = nil
+	oneShot, extraKeys = false, 0
 	totalOps = EntryCount{}
 	stateMu.Unlock()
 }
@@ -120,8 +119,6 @@ func TestStatusJSONMatchesLegacy(t *testing.T) {
 	startTime = startedAt
 	theReader = fakeReader{}
 	theWriter = fakeWriter{}
-	readerStatus = fakeReader{}.Status()
-	writerStatus = fakeWriter{}.Status()
 	stateMu.Unlock()
 
 	legacy := newFrozenLegacyStatus(startedAt, true, fakeReader{}.Status(), fakeWriter{}.Status())
@@ -292,8 +289,6 @@ func TestHandlerServesStatusDocument(t *testing.T) {
 	startTime = "2024-05-06 07:08:09"
 	theReader = fakeReader{}
 	theWriter = fakeWriter{}
-	readerStatus = fakeReader{}.Status()
-	writerStatus = fakeWriter{}.Status()
 	stateMu.Unlock()
 
 	AddReadCount("SET")
@@ -374,7 +369,7 @@ func TestConcurrentHandlerTickerAndCounters(t *testing.T) {
 	}
 }
 
-func TestInitCachesReaderWriterStatus(t *testing.T) {
+func TestInitReadsLiveReaderWriterStatus(t *testing.T) {
 	if port := config.Opt.Advanced.StatusPort; port != 0 {
 		t.Skipf("status port %d configured, refusing to bind it in a unit test", port)
 	}
@@ -390,8 +385,8 @@ func TestInitCachesReaderWriterStatus(t *testing.T) {
 	if stat.Time == "" {
 		t.Fatal("Init did not set start_time")
 	}
-	if stat.Reader != nil || stat.Writer != nil {
-		t.Fatalf("reader/writer populated before the first tick: %+v / %+v", stat.Reader, stat.Writer)
+	if !reflect.DeepEqual(stat.Reader, fakeReader{}.Status()) || !reflect.DeepEqual(stat.Writer, fakeWriter{}.Status()) {
+		t.Fatalf("missing live reader/writer before first tick: %+v / %+v", stat.Reader, stat.Writer)
 	}
 	if !stat.Consistent {
 		t.Fatal("consistent is evaluated live from the Statusable objects")
@@ -401,9 +396,16 @@ func TestInitCachesReaderWriterStatus(t *testing.T) {
 
 	stat = buildStat()
 	if !reflect.DeepEqual(stat.Reader, fakeReader{}.Status()) {
-		t.Fatalf("cached reader = %+v, want %+v", stat.Reader, fakeReader{}.Status())
+		t.Fatalf("live reader = %+v, want %+v", stat.Reader, fakeReader{}.Status())
 	}
 	if !reflect.DeepEqual(stat.Writer, fakeWriter{}.Status()) {
-		t.Fatalf("cached writer = %+v, want %+v", stat.Writer, fakeWriter{}.Status())
+		t.Fatalf("live writer = %+v, want %+v", stat.Writer, fakeWriter{}.Status())
+	}
+
+	stateMu.Lock()
+	oneShot = true
+	stateMu.Unlock()
+	if stat := Snapshot(); stat.Consistent || stat.Completed {
+		t.Fatal("live one-shot status cannot prove staging and replay are complete")
 	}
 }

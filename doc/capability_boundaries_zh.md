@@ -22,7 +22,7 @@ Codis 的目标是让业务像用单机 Redis 一样使用可扩缩容的 Redis 
 
 | 能力 | 支持 | 限制 |
 | --- | --- | --- |
-| 数据迁移控制台 | FE / Dashboard API 创建迁移任务，`codis-shake` 直连 standalone、Redis Cluster 或 Codis 静态分片，支持 `sync`、`scan` 和 `rdb` | Codis 拓扑采用创建时的快照。任务中断后需重新创建，目标数据校验和客户端切换由运维完成。详见 [数据迁移控制台](data_migration_zh.md) |
+| 数据迁移控制台 | FE / Dashboard API 创建迁移任务，`codis-shake` 直连 standalone、Redis Cluster 或 Codis 静态分片，支持 `sync`、`scan` 和 `rdb` | Codis 使用静态拓扑，发现当前产品拓扑变化时任务失败。跨分片事务和无法等价转换的对象会被拒绝。重建 sync 检查目标额外 key，停写、数据核对和切换由运维完成。详见 [数据迁移控制台](data_migration_zh.md) |
 
 ## ACL 与认证
 

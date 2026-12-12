@@ -20,12 +20,7 @@ Go 的 `internal` 包规则禁止其它 module 导入上游 `internal/`，因此
 
 ## 与上游的差异
 
-本目录最初是上游 `internal/` 的逐字节拷贝，但 M2 性能改动（见下文「M2 性能改动」）
-新增并改写了多个文件，因此**不能再把整个目录当作与上游逐字节一致**：下表的集成
-改动之外的未改动文件仍应保持上游原样（仅 import path 不同），而 M2 改动过的文件
-必须按「M2 性能改动」表人工合并。核对方式仍是把本目录每个文件的
-`github.com/CodisLabs/codis/pkg/shake/` 前缀替换回 `RedisShake/internal/` 后与上游逐文件
-`diff`，但要把 M2 表中的文件排除在外。
+本目录基于上游 `internal/`。核对时先将 `github.com/CodisLabs/codis/pkg/shake/` 前缀换回 `RedisShake/internal/`，再逐文件比较。下表、M2 表和迁移正确性章节涉及的文件需要人工合并。
 
 | 文件 | 差异 | 原因 |
 | --- | --- | --- |
@@ -65,7 +60,7 @@ dashboard 在创建任务时从 topom 快照导出 Group Master 地址与 1024 s
 由 `pkg/migration` 用本目录的 `reader` / `writer` 组合出静态拓扑的
 `StaticClusterReader` / `StaticClusterWriter`：每个分片一个 standalone reader，
 写入按 Codis 的 `crc32(hashTagOrKey) % 1024`（与 `pkg/proxy.Hash` 同一实现）路由，
-无 key 的命令广播到所有分片，多 key 跨分片按上游 CROSSSLOT 语义 `log.Panicf`。
+内部保活和确认屏障广播给所有目标。worker 拦截未知命令和不安全的全局操作，跨分片多 key 命令或事务按 CROSSSLOT 拒绝。
 
 ## Codis 侧性能改动（M2，2026-12-06）
 
@@ -83,12 +78,18 @@ dashboard 在创建任务时从 topom 快照导出 Group Master 地址与 1024 s
 | **K6** | `reader/sync_standalone_stream.go`（新）、`reader/sync_standalone_reader.go`、`config/config.go`、`pkg/migration/spec.go`、`pkg/migration/worker.go` | 可选 `StreamRDB`（`ModeRDB` 默认开、`ModeSync` 默认关可显式开）：有界内存管道（默认 64MiB）边收边喂 `rdb.NewLoader`，解析跟不上时自动回退磁盘溢出文件；新增状态字段 `rdb_streaming` / `rdb_stream_fallback`。已接入 `Advanced.StreamRDB`（`syncReaderOptions` → `SyncReaderOptions.StreamRDB`），模式默认值保持不变 |
 | **M2 复审修复** | `entry/entry.go`、`writer/redis_standalone_writer.go`、`writer/file_writer.go`、`pkg/migration/spec.go` | ① 序列化字节数不再写回共享的 `Entry.SerializedSize`：改由 `writer.pendingReply{entry,size}` 随应答槽携带（无 key 命令会把**同一个** `*Entry` 广播给所有目标分片，写回会与各分片的写协程/应答协程竞争）；`SerializedSize` 仅由 `Serialize()`（单协程文件导出，JSON 输出含该字段）写入。② keep-alive PING 改为在车道上**轮询**（原先只走 `lanes[0]`，`lanes[1..]` 会被目标 `timeout`/空闲代理断开，下一次写入 `EOF → Panicf` 杀进程），仍不触发全分片 `drain()`。③ `file_writer.go` 取消后 `ctxDone = nil`，消除 `ctx.Done()` 空分支空转。④ `scan_dump_parallel` 与 `writer_parallel` 统一校验策略：`0` 取默认、`1..16` 合法、其余**报错拒绝**（原先 `scan_dump_parallel > 16` 被静默截断） |
 
+## 迁移正确性改动
+
+- `client/redis.go`、`utils/cluster_nodes.go` 选择在线副本、检查槽表并保留实际节点信息。`reader/scan_standalone_reader.go` 区分集群副本和普通副本，优先读取绝对过期时间。
+- `reader/sync_standalone_reader.go`、`sync_standalone_stream.go`、`entry/`、`writer/` 和 `status/status.go` 配合实现事务、同步切库、字节预算、全分片确认屏障和实时统计。复制 ACK 只推进到已确认的完整命令位置。
+- `commands/keys.go`、`filter/filter.go` 及 `pkg/migration/worker.go` 区分可裁剪的多键操作和过滤冲突，保留完整事务。
+- `rdb/rdb.go`、`rdb/dump.go`、`rdb/structure/string.go`、`rdb/types/{interface,raw,stream}.go` 处理对象边界、CRC、绝对过期时间、Redis Stream 类型 26 和两套 Hash 字段过期编码。
+- `log/init.go` 和 `utils/file_rotate/aof_writer.go` 收紧临时文件权限并支持日志轮转。集成层负责预检、暂存、停止确认和生命周期管理，详见[数据迁移说明](../../doc/data_migration_zh.md)。
+
 ## 升级上游时的流程
 
 1. 按上表的 tag/提交重新拷贝 `internal/`（跳过 `*_test.go`）。
 2. 批量改写 import path 前缀。
-3. 重新应用「与上游的差异」表和「M2 性能改动」表列出的全部改动
-   （`config/config.go`、`log/func.go`、`status/handler.go` 三处集成改动 + K1–K6）。
-4. 未改动的上游文件不要 `gofmt`；M2 改动过的文件按仓库 `AGENTS.md` 要求 `gofmt`。
-5. 用上面的“替换 import path 后 diff”方法（排除 M2 表文件）确认没有其它漂移，再跑
-   `go test ./pkg/migration ./pkg/shake ./cmd/shake ./pkg/topom`。
+3. 重新应用集成改动、K1–K6 与迁移正确性改动。
+4. 仅对改动过的文件执行 `gofmt`。
+5. 逐文件复查差异，再跑 `go test ./pkg/migration ./pkg/shake/... ./cmd/shake ./pkg/topom`。

@@ -14,6 +14,30 @@ const (
 	RDBEncLZF   = 3 // RDB_ENC_LZF
 )
 
+// SkipString 只消费编码后的字节，不解压或创建临时字符串。
+func SkipString(rd io.Reader) {
+	n, special, err := readEncodedLength(rd)
+	if err != nil {
+		log.Panicf("read string length: %v", err)
+	}
+	if special {
+		switch n {
+		case RDBEncInt8, RDBEncInt16, RDBEncInt32:
+			n = 1 << n
+		case RDBEncLZF:
+			n = ReadLength(rd)
+			_ = ReadLength(rd)
+		default:
+			log.Panicf("unsupported string encoding %d", n)
+		}
+	}
+	if n > 0 {
+		if _, err := io.CopyN(io.Discard, rd, int64(n)); err != nil {
+			log.Panicf("skip string: %v", err)
+		}
+	}
+}
+
 func ReadString(rd io.Reader) string {
 	length, special, err := readEncodedLength(rd)
 	if err != nil {

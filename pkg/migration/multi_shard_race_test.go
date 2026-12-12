@@ -47,7 +47,7 @@ func TestMultiShardTaskBroadcastNoRace(t *testing.T) {
 			if len(cmd) > 1 && strings.EqualFold(cmd[1], "keyspace") {
 				return respBulk("# Keyspace\ndb0:keys=5,expires=0,avg_ttl=0\n")
 			}
-			return respBulk("# Server\nredis_version:7.2.4\n")
+			return respBulk("# Server\nredis_version:7.2.4\nrun_id:source\n")
 		case "SCAN":
 			// Four cursor round trips, ~700ms each: the task lives ~3s, i.e.
 			// several keep-alive ticks.
@@ -73,14 +73,19 @@ func TestMultiShardTaskBroadcastNoRace(t *testing.T) {
 		return respSimple("OK")
 	})
 
-	okHandler := func(cmd []string) []byte {
-		if strings.EqualFold(cmd[0], "PING") {
-			return respSimple("PONG")
+	okHandler := func(id string) func([]string) []byte {
+		return func(cmd []string) []byte {
+			if strings.EqualFold(cmd[0], "INFO") {
+				return respBulk("redis_version:7.2.4\nrun_id:" + id + "\n")
+			}
+			if strings.EqualFold(cmd[0], "PING") {
+				return respSimple("PONG")
+			}
+			return respSimple("OK")
 		}
-		return respSimple("OK")
 	}
-	shardA := startFakeRedis(t, okHandler)
-	shardB := startFakeRedis(t, okHandler)
+	shardA := startFakeRedis(t, okHandler("left"))
+	shardB := startFakeRedis(t, okHandler("right"))
 
 	dir := t.TempDir()
 	cwd, err := os.Getwd()

@@ -13,6 +13,8 @@ type Statusable interface {
 }
 
 type Stat struct {
+	Completed  bool   `json:"completed,omitempty"`
+	ExtraKeys  int64  `json:"extra_keys,omitempty"`
 	Time       string `json:"start_time"`
 	Consistent bool   `json:"consistent"`
 	// function
@@ -86,12 +88,10 @@ var (
 	theReader Statusable
 	theWriter Statusable
 
-	// The fields below are refreshed only by the 1s ticker and read when the
-	// status document is built; stateMu guards them.
-	startTime    string
-	readerStatus interface{}
-	writerStatus interface{}
-	totalOps     EntryCount
+	startTime string
+	totalOps  EntryCount
+	oneShot   bool
+	extraKeys int64
 
 	// tickInterval is a variable so tests can neutralize the background ticker.
 	tickInterval = time.Second
@@ -159,10 +159,7 @@ func perCmdCounts() map[string]EntryCount {
 	return counts
 }
 
-// buildStat renders the counters into the document served on the status port.
-// It keeps the legacy document semantics: per-command read_ops / write_ops stay
-// 0 because the former ticker only updated copies of the map values, and
-// reader / writer are the values cached by the last tick (null before it).
+// 进度和判定在同一次请求内采样，OPS 保持每秒刷新。
 func buildStat() *Stat {
 	totalReadCount, totalWriteCount := totalCounts()
 	perCmd := perCmdCounts()
@@ -177,44 +174,39 @@ func buildStat() *Stat {
 			WriteOps:   totalOps.WriteOps,
 		},
 		PerCmdEntriesCount: perCmd,
-		Reader:             readerStatus,
-		Writer:             writerStatus,
+		ExtraKeys:          extraKeys,
 	}
-	r, w := theReader, theWriter
+	r, w, snapshot := theReader, theWriter, oneShot
 	stateMu.RUnlock()
 
 	if r != nil && w != nil {
-		stat.Consistent = r.StatusConsistent() && w.StatusConsistent()
+		stat.Reader, stat.Writer = r.Status(), w.Status()
+		// 一次性任务可能正从临时文件回放，只有 worker 排空后生成的最终快照才能证明完成。
+		stat.Consistent = !snapshot && stat.ExtraKeys == 0 && r.StatusConsistent() && w.StatusConsistent()
 	}
 	return stat
 }
 
-// tick refreshes the once-per-second aggregates: the cached reader / writer
-// status and the total OPS derived from the atomic counters.
+// 只有 OPS 需要按秒刷新。
 func tick() {
-	stateMu.RLock()
-	r, w := theReader, theWriter
-	stateMu.RUnlock()
-
-	var readerStat, writerStat interface{}
-	if r != nil {
-		readerStat = r.Status()
-	}
-	if w != nil {
-		writerStat = w.Status()
-	}
-
 	readCount, writeCount := totalCounts()
 
 	stateMu.Lock()
-	readerStatus, writerStatus = readerStat, writerStat
 	totalOps.ReadCount, totalOps.WriteCount = readCount, writeCount
 	totalOps.UpdateOPS()
 	stateMu.Unlock()
 }
 
+// Snapshot 在本进程直接取得最终统计，不依赖状态端口是否已经监听。
+func Snapshot() *Stat { return buildStat() }
+
 func Init(r Statusable, w Statusable) {
+	InitMigration(r, w, false, 0)
+}
+
+func InitMigration(r Statusable, w Statusable, snapshot bool, extra int64) {
 	stateMu.Lock()
+	oneShot, extraKeys = snapshot, extra
 	theReader = r
 	theWriter = w
 	startTime = time.Now().Format("2006-01-02 15:04:05")

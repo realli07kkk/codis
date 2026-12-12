@@ -30,7 +30,7 @@ func NewAOFWriter(name string, dir string, offset int64) *AOFWriter {
 func (w *AOFWriter) openFile(offset int64) {
 	w.filepath = fmt.Sprintf("%s/%d.aof", w.dir, w.offset)
 	var err error
-	w.file, err = os.OpenFile(w.filepath, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0644)
+	w.file, err = os.OpenFile(w.filepath, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
 	if err != nil {
 		log.Panicf("%v", err)
 	}

@@ -46,16 +46,19 @@ const (
 )
 
 type ScanReaderOptions struct {
-	Cluster       bool             `mapstructure:"cluster" default:"false"`
-	Address       string           `mapstructure:"address" default:""`
-	Username      string           `mapstructure:"username" default:""`
-	Password      string           `mapstructure:"password" default:""`
-	Tls           bool             `mapstructure:"tls" default:"false"`
-	TlsConfig     client.TlsConfig `mapstructure:"tls_config" default:"{}"`
-	Scan          bool             `mapstructure:"scan" default:"true"`
-	KSN           bool             `mapstructure:"ksn" default:"false"`
-	DBS           []int            `mapstructure:"dbs"`
-	PreferReplica bool             `mapstructure:"prefer_replica" default:"false"`
+	QueueBytes        int64
+	PreferAbsoluteTTL bool
+	Cluster           bool             `mapstructure:"cluster" default:"false"`
+	Address           string           `mapstructure:"address" default:""`
+	Username          string           `mapstructure:"username" default:""`
+	Password          string           `mapstructure:"password" default:""`
+	Tls               bool             `mapstructure:"tls" default:"false"`
+	TlsConfig         client.TlsConfig `mapstructure:"tls_config" default:"{}"`
+	Scan              bool             `mapstructure:"scan" default:"true"`
+	KSN               bool             `mapstructure:"ksn" default:"false"`
+	DBS               []int            `mapstructure:"dbs"`
+	ReadOnly          bool
+	PreferReplica     bool `mapstructure:"prefer_replica" default:"false"`
 	// Count is the SCAN COUNT hint. It defaults to DefaultScanCount (2000).
 	Count int `mapstructure:"count" default:"2000"`
 	// QueueSize bounds how many keys wait for DUMP. It defaults to
@@ -199,6 +202,7 @@ func (q *dumpQueue) forget(item dbKey) {
 
 type scanStandaloneReaderStat struct {
 	Name              string `json:"name"`
+	DumpFinished      bool   `json:"dump_finished"`
 	ScanFinished      bool   `json:"scan_finished"`
 	ScanDbId          int    `json:"scan_dbId"`
 	ScanCursor        uint64 `json:"scan_cursor"`
@@ -214,6 +218,7 @@ type scanStandaloneReaderStat struct {
 }
 
 type scanStandaloneReader struct {
+	budget        *entry.Budget
 	ctx           context.Context
 	dbs           []int
 	opts          *ScanReaderOptions
@@ -256,6 +261,7 @@ func NewScanStandaloneReader(ctx context.Context, opts *ScanReaderOptions) Reade
 	r := new(scanStandaloneReader)
 	r.dbs = opts.DBS
 	r.opts = opts
+	r.budget = entry.NewBudget(opts.QueueBytes)
 	r.ch = make(chan *entry.Entry, 1024)
 	r.stat.Name = "reader_" + strings.Replace(opts.Address, ":", "_", -1)
 	// KSN has to keep coalescing in-flight key events. A pure SCAN reader without
@@ -362,7 +368,7 @@ func (r *scanStandaloneReader) subscribe() {
 				e := entry.NewEntry()
 				e.DbId = dbIdInt
 				e.Argv = []string{"DEL", key}
-				r.ch <- e
+				r.budget.Send(r.ch, e)
 				continue
 			}
 			r.needDumpQueue.put(dbKey{db: dbIdInt, key: key})
@@ -438,7 +444,7 @@ func (r *scanStandaloneReader) dump() {
 		conns = append(conns, client.NewRedisClient(r.ctx, r.opts.Address, r.opts.Username, r.opts.Password, r.opts.Tls, r.opts.TlsConfig, r.opts.PreferReplica))
 	}
 	// Support prefer_replica=true in both Cluster and Standalone mode
-	if r.opts.PreferReplica {
+	if (r.opts.ReadOnly || r.opts.PreferReplica) && r.opts.Cluster {
 		for _, c := range conns {
 			c.Do("READONLY")
 		}
@@ -461,7 +467,7 @@ func (r *scanStandaloneReader) dump() {
 		c.Close()
 	}
 	log.Infof("[%s] scanStandaloneReader dump finished.", r.stat.Name)
-	r.updateStat(func(s *scanStandaloneReaderStat) { s.NeedUpdateCount = 0 })
+	r.updateStat(func(s *scanStandaloneReaderStat) { s.NeedUpdateCount = 0; s.DumpFinished = true })
 	// The dump workers forward the restored entries themselves, so the output
 	// channel is closed here instead of in the old restore() goroutine.
 	close(r.ch)
@@ -476,11 +482,32 @@ func (r *scanStandaloneReader) dumpWorker(c *client.Redis) {
 	pending := make([]dbKey, 0, scanDumpBatchSize)
 	argv := make([]string, 2)
 	hasType := len(r.opts.SkipUnknownType) > 0
+	ttlCommand := "PTTL"
+	probeExpiry := r.opts.PreferAbsoluteTTL
 	for {
 		var open bool
 		pending, open = r.needDumpQueue.nextBatch(pending)
 		if len(pending) > 0 {
+			// 每条连接用首个实际 key 探测一次。旧版本或 ACL 不支持时沿用 PTTL。
+			if probeExpiry {
+				for _, item := range pending {
+					if item.isPing() {
+						continue
+					}
+					c.Send("PEXPIRETIME", item.key)
+					reply, err := c.Receive()
+					if _, ok := reply.(int64); err == nil && ok {
+						ttlCommand = "PEXPIRETIME"
+					}
+					probeExpiry = false
+					break
+				}
+			}
 			keys := int64(0)
+			var sampledAt int64
+			if ttlCommand == "PTTL" {
+				sampledAt = time.Now().UnixMilli()
+			}
 			for _, item := range pending {
 				if item.isPing() {
 					c.SendNoFlush("PING")
@@ -492,7 +519,7 @@ func (r *scanStandaloneReader) dumpWorker(c *client.Redis) {
 				}
 				argv[0], argv[1] = "DUMP", item.key
 				c.SendStringsNoFlush(argv)
-				argv[0] = "PTTL"
+				argv[0] = ttlCommand
 				c.SendStringsNoFlush(argv)
 				if hasType {
 					argv[0] = "TYPE"
@@ -501,7 +528,7 @@ func (r *scanStandaloneReader) dumpWorker(c *client.Redis) {
 				keys++
 			}
 			c.Flush()
-			r.restoreBatch(c, pending, &recvDb)
+			r.restoreBatch(c, pending, &recvDb, sampledAt)
 			queued := r.needDumpQueue.len()
 			r.updateStat(func(s *scanStandaloneReaderStat) {
 				s.NeedUpdateCount = int64(queued)
@@ -516,11 +543,8 @@ func (r *scanStandaloneReader) dumpWorker(c *client.Redis) {
 	}
 }
 
-// restoreBatch reads the replies of one flushed batch in the order the commands
-// were written and turns them into entries on r.ch. It is the per-connection
-// half of the legacy restore() goroutine: error handling, log messages, DB
-// switching and the RESTORE argv are unchanged.
-func (r *scanStandaloneReader) restoreBatch(c *client.Redis, batch []dbKey, nowDbId *int) {
+// sampledAt 为 0 表示收到源端绝对时间，否则以批次发出时间换算 PTTL。
+func (r *scanStandaloneReader) restoreBatch(c *client.Redis, batch []dbKey, nowDbId *int, sampledAt int64) {
 	for _, item := range batch {
 		if item.isPing() {
 			reply, err := c.Receive()
@@ -566,26 +590,21 @@ func (r *scanStandaloneReader) restoreBatch(c *client.Redis, batch []dbKey, nowD
 			log.Panicf("%v", err2)
 		}
 		dump := iDump.(string)
-		pttl := 0
-		switch v := iPttl.(type) {
-		case int64:
-			pttl = int(v)
-			if pttl == 0 {
-				pttl = 1
-			}
-		case string:
-			log.Panicf("iPttl is string, this should not happen. key=[%s], pttl=[%s]", key, v)
-		default:
-			log.Panicf("unexpected type for pttl: %T", iPttl)
+		ttl, ok := iPttl.(int64)
+		if !ok || ttl < -2 {
+			log.Panicf("invalid key expiry, reply type=%T", iPttl)
 		}
-
-		if pttl == -2 {
-			continue // key not exist
+		if ttl == -2 {
+			continue
 		}
-		if pttl == -1 {
-			pttl = 0 // -1 means no expire
+		var expires int64
+		if ttl >= 0 {
+			expires = max(1, sampledAt+ttl)
 		}
 		if uint64(len(dump)) > config.Opt.Advanced.TargetRedisProtoMaxBulkLen {
+			if config.Opt.Advanced.RDBRestoreCommandBehavior != "rewrite" {
+				log.Panicf("oversized object cannot preserve restore policy")
+			}
 			log.Warnf("key=[%s] dump len=[%d] exceeds target_redis_proto_max_bulk_len, falling back to individual commands. "+
 				"rdb_restore_command_behavior setting may not work correctly for this key.", key, len(dump))
 			typeByte := dump[0]
@@ -596,23 +615,27 @@ func (r *scanStandaloneReader) restoreBatch(c *client.Redis, batch []dbKey, nowD
 				e := entry.NewEntry()
 				e.DbId = dbId
 				e.Argv = cmd
-				r.ch <- e
+				r.budget.Send(r.ch, e)
 			}
-			if pttl != 0 {
+			if expires != 0 {
 				e := entry.NewEntry()
 				e.DbId = dbId
-				e.Argv = []string{"PEXPIRE", key, strconv.Itoa(pttl)}
-				r.ch <- e
+				e.Argv = []string{"PEXPIREAT", key, strconv.FormatInt(expires, 10)}
+				r.budget.Send(r.ch, e)
 			}
 		} else {
-			argv := []string{"RESTORE", key, strconv.Itoa(pttl), dump}
+			argv := []string{"RESTORE", key, strconv.FormatInt(expires, 10), dump}
+			if expires > 0 {
+				argv = append(argv, "ABSTTL")
+			}
 			if config.Opt.Advanced.RDBRestoreCommandBehavior == "rewrite" {
 				argv = append(argv, "replace")
 			}
-			r.ch <- &entry.Entry{
-				DbId: dbId,
-				Argv: argv,
-			}
+			r.budget.Send(r.ch, &entry.Entry{
+				DbId:     dbId,
+				Argv:     argv,
+				Snapshot: true,
+			})
 		}
 	}
 }
@@ -631,5 +654,5 @@ func (r *scanStandaloneReader) StatusString() string {
 
 func (r *scanStandaloneReader) StatusConsistent() bool {
 	stat := r.snapshotStat()
-	return stat.ScanFinished && stat.NeedUpdateCount == 0
+	return stat.ScanFinished && stat.DumpFinished && len(r.ch) == 0
 }

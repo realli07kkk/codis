@@ -98,6 +98,9 @@ func TestDataMigrationHelperProcess(t *testing.T) {
 
 	if spec.OneShot() {
 		time.Sleep(1500 * time.Millisecond)
+		if err := os.WriteFile(filepath.Join(filepath.Dir(specPath), migration.StatusFileName), []byte(`{"completed":true,"consistent":true,"reader":{"name":"reader_src","scan_finished":true,"dump_finished":true}}`), 0600); err != nil {
+			os.Exit(1)
+		}
 		fmt.Println("all done")
 		os.Exit(0)
 	}
@@ -267,6 +270,10 @@ func TestDataManagerSyncLifecycle(t *testing.T) {
 	stopped := waitForDataMigrationState(t, m, job.ID, true)
 	if stopped.State != DataMigrationStateStopped || stopped.Error != "" {
 		t.Fatalf("stopped job = %s (%q)", stopped.State, stopped.Error)
+	}
+	// 模拟旧 sync worker 正常退出但没有最终确认文件，不能沿用上次的追平状态。
+	if !stopped.Stats.Stale || stopped.Stats.Consistent || stopped.Stats.AofLagBytes != nil {
+		t.Fatalf("missing stop offsets accepted: %+v", stopped.Stats)
 	}
 	if stopped.ExitCode == nil || *stopped.ExitCode != 0 || stopped.FinishedAt == nil || stopped.PID != 0 {
 		t.Fatalf("stopped job fields = %+v", stopped)
@@ -525,6 +532,24 @@ func TestDataMigrationCodisTopology(t *testing.T) {
 		t.Fatalf("manual source = %+v", manualSrc)
 	}
 
+	// 任务已经运行时，修改原先未分配的槽也会改变当前产品的拓扑快照。
+	job, err := m.Create(&DataMigrationCreateRequest{
+		Name: "topology-change", Mode: "sync",
+		Source: DataMigrationEndpointRequest{Kind: "codis"},
+		Target: standaloneEndpoint("127.0.0.1:6400"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitDataMigrationPhase(t, m, job.ID, "syncing aof")
+	if err := s.SlotsAssignGroup([]*models.SlotMapping{{Id: 1000, GroupId: 2}}); err != nil {
+		t.Fatal(err)
+	}
+	failed := waitForDataMigrationState(t, m, job.ID, true)
+	if failed.State != DataMigrationStateFailed || !strings.Contains(failed.Error, "topology") || failed.Stats.Consistent {
+		t.Fatalf("topology change ignored: %+v", failed)
+	}
+
 	// Snapshot-level rules: slot actions, missing masters, no groups.
 	snap := &codisTopologySnapshot{byGroup: map[int][]int{}, groups: []DataMigrationTopologyGroup{{GroupID: 1, Master: "a:1"}}}
 	if _, err := snap.shards(false); err != nil || len(snap.groups) != 1 {
@@ -575,7 +600,8 @@ func TestDataMigrationStatsParsing(t *testing.T) {
 	if stats.AofLagBytes == nil || *stats.AofLagBytes != 300 {
 		t.Fatalf("lag = %v", stats.AofLagBytes)
 	}
-	if !stats.Consistent || stats.ReadCount != 10 || stats.WriteOps != 1.25 {
+	// 第二个分片仍在同步 RDB，不能采用矛盾的全局 true。
+	if stats.Consistent || stats.ReadCount != 10 || stats.WriteOps != 1.25 {
 		t.Fatalf("stats = %+v", stats)
 	}
 	if string(reply.Writer) == "" {
@@ -600,6 +626,35 @@ func TestDataMigrationStatsParsing(t *testing.T) {
 	}
 	if dataMigrationPhase(dataMigrationReaderStats(json.RawMessage(`{"status":"waiting bgsave"}`))) != "waiting bgsave" {
 		t.Fatal("single object reader status not parsed")
+	}
+}
+
+func TestDataMigrationProductIsolation(t *testing.T) {
+	cfg := NewDefaultConfig()
+	cfg.DataMigrationWorkspace = t.TempDir()
+	cfg.ProductName = "orders"
+	first := newDataMigrationManager(cfg, nil)
+	first.tasks["one"] = &dataMigrationTask{job: &DataMigrationJob{ID: "one", State: DataMigrationStateSucceeded}}
+	first.persistLocked()
+	cfg.ProductName = "other"
+	second := newDataMigrationManager(cfg, nil)
+	if second.Workspace() == first.Workspace() || len(second.List()) != 0 {
+		t.Fatal("different products shared migration history")
+	}
+	cfg.ProductName = "orders"
+	if len(newDataMigrationManager(cfg, nil).List()) != 1 {
+		t.Fatal("same product lost history")
+	}
+}
+
+func TestDataMigrationLostStatus(t *testing.T) {
+	m := newDataMigrationManager(&Config{DataMigrationWorkspace: t.TempDir()}, nil)
+	tk := &dataMigrationTask{spec: &migration.Spec{Mode: migration.ModeSync}, job: &DataMigrationJob{
+		Stats: DataMigrationStats{Consistent: true, ConsistentShards: 1, AofLagBytes: new(int64)},
+	}}
+	m.pollStatus(tk)
+	if s := tk.job.Stats; s.Consistent || s.ConsistentShards != 0 || !s.Stale || s.AofLagBytes != nil {
+		t.Fatalf("kept stale success: %+v", s)
 	}
 }
 

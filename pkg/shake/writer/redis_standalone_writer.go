@@ -59,6 +59,7 @@ type redisStandaloneWriterStat struct {
 	Name              string `json:"name"`
 	UnansweredBytes   int64  `json:"unanswered_bytes"`
 	UnansweredEntries int64  `json:"unanswered_entries"`
+	PendingEntries    int64  `json:"pending_entries"`
 }
 
 // pendingReply is one write handed to the target whose reply has not been read
@@ -68,8 +69,9 @@ type redisStandaloneWriterStat struct {
 // hold the same Entry pointer at once. Storing the size on the Entry made
 // processWrite, WriteTo and the reply goroutines race on it.
 type pendingReply struct {
-	entry *entry.Entry
-	size  int64
+	entry   *entry.Entry
+	size    int64
+	confirm chan any
 }
 
 // writerLane is one connection of a target shard. A lane owns its connection,
@@ -203,26 +205,48 @@ func (l *writerLane) waitForRoom(size int64) {
 	l.bpMu.Unlock()
 }
 
-// switchDbTo selects newDbId on this connection only. Every lane tracks its own
-// current database, which makes a DB switch an intra-lane operation and removes
-// the need for a global barrier.
-func (l *writerLane) switchDbTo(newDbId int) {
-	if log.IsDebugEnabled() {
-		log.Debugf("[%s] switch db to [%d]", l.name, newDbId)
-	}
-	l.client.SendStringsNoFlush([]string{"select", strconv.Itoa(newDbId)})
+// 每条连接只有应答协程读取 socket。控制命令发送后等待对应应答，
+// 避免 SELECT 失败时后面的写入落在旧库。当前条目本身仍计入 pending。
+func (l *writerLane) confirmed(e *entry.Entry) any {
+	l.flush()
+	done := make(chan any, 1)
+	l.chWaitReply <- pendingReply{entry: e, confirm: done}
+	l.client.SendStringsNoFlush(e.Argv)
 	l.client.Flush()
 	atomic.AddInt64(&l.flushCount, 1)
-	l.pendingBytes = 0
-	l.pendingEntries = 0
-	l.db = newDbId
-	l.bpMu.Lock()
-	atomic.AddInt64(&l.pending, 1)
-	l.bpMu.Unlock()
-	l.chWaitReply <- pendingReply{entry: &entry.Entry{
-		Argv:    []string{"select", strconv.Itoa(newDbId)},
-		CmdName: "select",
-	}}
+	return <-done
+}
+
+func (l *writerLane) switchDbTo(db int) {
+	reply := l.confirmed(&entry.Entry{CmdName: "SELECT", DbId: db, Argv: []string{"SELECT", strconv.Itoa(db)}})
+	if reply != "OK" {
+		log.Panicf("[%s] SELECT %d rejected", l.name, db)
+	}
+	l.db = db
+}
+
+// 整个事务占用同一连接。所有子命令在投递前已经完成过滤和路由检查。
+func (l *writerLane) transaction(e *entry.Entry, rate *laneRate) {
+	if l.confirmed(&entry.Entry{CmdName: "MULTI", Argv: []string{"MULTI"}}) != "OK" {
+		log.Panicf("[%s] MULTI rejected", l.name)
+	}
+	for _, sub := range e.Transaction {
+		rate.wait()
+		if l.confirmed(sub) != "QUEUED" {
+			log.Panicf("[%s] transaction command %s rejected", l.name, sub.CmdName)
+		}
+	}
+	replies, ok := l.confirmed(&entry.Entry{CmdName: "EXEC", Argv: []string{"EXEC"}}).([]interface{})
+	if !ok || len(replies) != len(e.Transaction) {
+		log.Panicf("[%s] invalid EXEC reply", l.name)
+	}
+	for i, reply := range replies {
+		if err, ok := reply.(error); ok {
+			log.Panicf("[%s] EXEC failed at command %d (%s): %v", l.name, i, e.Transaction[i].CmdName, err)
+		}
+	}
+	l.finish(0, false)
+	e.Acknowledge()
 }
 
 // debugSendCmd and debugReceiveReply wrap the two per-command debug log lines.
@@ -288,6 +312,10 @@ func (l *writerLane) processWrite(ctx context.Context) {
 			if !e.KeepAlive && l.db != e.DbId {
 				l.switchDbTo(e.DbId)
 			}
+			if len(e.Transaction) != 0 {
+				l.transaction(e, &rate)
+				continue
+			}
 			// The serialized size is needed before the bytes are written (the
 			// query-buffer backpressure and expectReply both use it), so compute
 			// it from the exact size formula instead of allocating via Serialize.
@@ -306,7 +334,9 @@ func (l *writerLane) processWrite(ctx context.Context) {
 				log.Warnf("[%s] entry serialized size=%d exceeds target_redis_client_max_querybuf_len=%d, sending anyway. cmd=[%s] key=[%s]",
 					l.name, size, config.Opt.Advanced.TargetRedisClientMaxQuerybufLen, e.CmdName, key)
 			}
-			rate.wait()
+			if !e.KeepAlive {
+				rate.wait()
+			}
 			debugSendCmd(l.name, e)
 			l.expectReply(e, size)
 			// K4 zero-copy path: encode the argv directly into the connection's
@@ -339,30 +369,34 @@ func (l *writerLane) processReply() {
 		reply, err := l.client.Receive()
 		debugReceiveReply(l.name, reply, e)
 
-		// It's good to skip the nil error since some write commands will return the null reply. For example,
-		// the SET command with NX option will return nil if the key already exists.
+		if pr.confirm != nil {
+			if err != nil {
+				log.Panicf("[%s] %s failed in db %d: %v", l.name, e.CmdName, e.DbId, err)
+			}
+			pr.confirm <- reply
+			continue
+		}
 		if err != nil && !errors.Is(err, proto.Nil) {
-			if err.Error() == "BUSYKEY Target key name already exists." {
-				if config.Opt.Advanced.RDBRestoreCommandBehavior == "skip" {
-					if log.IsDebugEnabled() {
-						log.Debugf("[%s] redisStandaloneWriter received BUSYKEY reply. cmd=[%s]", l.name, e.String())
-					}
-				} else if config.Opt.Advanced.RDBRestoreCommandBehavior == "panic" {
-					log.Panicf("[%s] redisStandaloneWriter received BUSYKEY reply. cmd=[%s]", l.name, e.String())
-				}
-			} else {
-				log.Panicf("[%s] receive reply failed. cmd=[%s], error=[%v]", l.name, e.String(), err)
+			// 只允许显式 skip 的全量 RESTORE 跳过冲突，增量冲突必须失败。
+			if !e.Snapshot || !strings.EqualFold(e.CmdName, "RESTORE") ||
+				config.Opt.Advanced.RDBRestoreCommandBehavior != "skip" || !strings.HasPrefix(err.Error(), "BUSYKEY ") {
+				log.Panicf("[%s] receive reply failed. cmd=[%s] db=%d, error=[%v]", l.name, e.CmdName, e.DbId, err)
 			}
 		}
-		l.bpMu.Lock()
-		if !strings.EqualFold(e.CmdName, "select") { // skip select command
-			atomic.AddInt64(&l.unansweredBytes, -pr.size)
-			atomic.AddInt64(&l.unansweredEntries, -1)
-		}
-		atomic.AddInt64(&l.pending, -1)
-		l.bpCond.Broadcast()
-		l.bpMu.Unlock()
+		l.finish(pr.size, true)
+		e.Acknowledge()
 	}
+}
+
+func (l *writerLane) finish(size int64, counted bool) {
+	l.bpMu.Lock()
+	if counted {
+		atomic.AddInt64(&l.unansweredBytes, -size)
+		atomic.AddInt64(&l.unansweredEntries, -1)
+	}
+	atomic.AddInt64(&l.pending, -1)
+	l.bpCond.Broadcast()
+	l.bpMu.Unlock()
 }
 
 type redisStandaloneWriter struct {
@@ -373,7 +407,8 @@ type redisStandaloneWriter struct {
 	ch chan *entry.Entry
 	// dispatchWg tracks the routing goroutine; every lane tracks its own write
 	// and reply goroutines.
-	dispatchWg sync.WaitGroup
+	dispatchWg      sync.WaitGroup
+	dispatchPending atomic.Int64
 
 	// keepAliveSeq is the round-robin cursor of the keep-alive PING over the
 	// lanes. Only the dispatcher goroutine (processWrite) touches it, so it
@@ -451,6 +486,7 @@ func (w *redisStandaloneWriter) StartWrite(ctx context.Context) chan *entry.Entr
 }
 
 func (w *redisStandaloneWriter) Write(e *entry.Entry) {
+	w.dispatchPending.Add(1)
 	w.ch <- e
 }
 
@@ -474,7 +510,7 @@ func laneIndex(key string, lanes int) int {
 // or a multi-key command whose keys hash to different lanes (MSET / DEL /
 // RENAME ...).
 func (w *redisStandaloneWriter) route(e *entry.Entry) *writerLane {
-	if len(e.Keys) == 0 {
+	if len(e.Transaction) != 0 || len(e.Keys) == 0 {
 		return nil
 	}
 	idx := laneIndex(e.Keys[0], len(w.lanes))
@@ -506,6 +542,8 @@ func (w *redisStandaloneWriter) processWrite(ctx context.Context) {
 			// send, only the guarantee that the whole snapshot is applied
 			// before the incremental replay starts.
 			w.drain()
+			e.Acknowledge()
+			w.dispatchPending.Add(-1)
 			continue
 		}
 		if e.KeepAlive {
@@ -518,6 +556,7 @@ func (w *redisStandaloneWriter) processWrite(ctx context.Context) {
 			// unaffected: the PING has no keys and no observable effect, and each
 			// lane still writes its own entries in FIFO order.
 			w.lanes[w.keepAliveSeq].enqueue(e)
+			w.dispatchPending.Add(-1)
 			w.keepAliveSeq++
 			if w.keepAliveSeq == len(w.lanes) {
 				w.keepAliveSeq = 0
@@ -527,6 +566,7 @@ func (w *redisStandaloneWriter) processWrite(ctx context.Context) {
 		lane := w.route(e)
 		if lane != nil {
 			lane.enqueue(e)
+			w.dispatchPending.Add(-1)
 			continue
 		}
 		// Barrier class 1 and 2: key-less global commands, and multi-key
@@ -534,6 +574,7 @@ func (w *redisStandaloneWriter) processWrite(ctx context.Context) {
 		w.drain()
 		lane = w.lanes[0]
 		lane.enqueue(e)
+		w.dispatchPending.Add(-1)
 		lane.waitIdle()
 	}
 	for _, l := range w.lanes {
@@ -558,12 +599,22 @@ func (w *redisStandaloneWriter) flushCount() int64 {
 	return n
 }
 
+// 先读分发计数，再读各连接，转交期间允许保守地多计一次。
+func (w *redisStandaloneWriter) pendingEntries() int64 {
+	n := max(int64(len(w.ch)), w.dispatchPending.Load())
+	for _, l := range w.lanes {
+		n += atomic.LoadInt64(&l.pending)
+	}
+	return n
+}
+
 func (w *redisStandaloneWriter) Status() interface{} {
 	bytes, entries := w.statCounters()
 	return redisStandaloneWriterStat{
 		Name:              w.stat.Name,
 		UnansweredBytes:   bytes,
 		UnansweredEntries: entries,
+		PendingEntries:    w.pendingEntries(),
 	}
 }
 
@@ -574,5 +625,5 @@ func (w *redisStandaloneWriter) StatusString() string {
 
 func (w *redisStandaloneWriter) StatusConsistent() bool {
 	bytes, entries := w.statCounters()
-	return bytes == 0 && entries == 0
+	return bytes == 0 && entries == 0 && w.pendingEntries() == 0
 }

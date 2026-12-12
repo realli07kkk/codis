@@ -18,6 +18,7 @@ import json
 import shutil
 import sys
 import time
+import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -250,11 +251,14 @@ class ExtraServer(object):
 
 
 def write_keys(client, prefix, count, start=0):
+    expire_at = int(time.time() * 1000) + 3600000
     for i in range(start, start + count):
         if i % 5 == 0:
             client.cmd("HSET", "{}{}".format(prefix, i), "field", "value-{}".format(i))
         else:
             client.cmd("SET", "{}{}".format(prefix, i), "value-{}".format(i))
+        if i % 11 == 0 and client.cmd("PEXPIREAT", "{}{}".format(prefix, i), expire_at) != 1:
+            raise vlib.ValidationError("failed to set seed expiration for key {}".format(i))
 
 
 def delete_keys(client, prefix, count, start=0):
@@ -272,13 +276,64 @@ def delete_via(case, factory, prefix, count, start=0):
 
 
 def keys_present(client, prefix, count, start=0):
-    """Return the list of missing keys among ``prefix<start..start+count>``."""
+    """核对每个种子 key 的存在性、类型和内容，避免旧值通过回归。"""
     missing = []
     for i in range(start, start + count):
         key = "{}{}".format(prefix, i)
         if int(client.cmd("EXISTS", key)) != 1:
             missing.append(key)
+            continue
+        value = client.cmd("HGET", key, "field") if i % 5 == 0 else client.cmd("GET", key)
+        if value != "value-{}".format(i):
+            raise vlib.ValidationError("mismatched value for test key {}".format(key))
     return missing
+
+
+def snapshot_keys(client, prefix):
+    """只读取本用例的 key。SCAN 可重复返回同一项，同一节点内按 key 去重。"""
+    result = {}
+    cursor = 0
+    while True:
+        cursor, keys = client.cmd("SCAN", cursor, "MATCH", prefix + "*", "COUNT", 512)
+        for key in keys:
+            kind = client.cmd("TYPE", key)
+            if kind == "hash":
+                value = client.cmd("HGETALL", key)
+            elif kind == "string":
+                value = client.cmd("GET", key)
+            else:
+                raise vlib.ValidationError("unexpected type {} for {}".format(kind, key))
+            result[key] = (kind, value, client.cmd("PEXPIRETIME", key))
+        if int(cursor) == 0:
+            return result
+
+
+def verify_keysets(cluster, other, prefix, count):
+    """停写后直连两侧，核对全部样本、绝对到期时间和 Codis 分片归属。"""
+    status, topology = vlib.topom_json(cluster, "GET", "/api/topom/data-migration/topology/codis/{xauth}")
+    if status != 200 or not isinstance(topology, dict) or not topology.get("complete"):
+        raise vlib.ValidationError("cannot verify data without a complete Codis topology")
+    with other.resp() as client:
+        standalone = snapshot_keys(client, prefix)
+    codis = {}
+    for group in topology["groups"]:
+        host, port = vlib.split_addr(group["master"])
+        with vlib.Resp(host, port, timeout=10) as client:
+            shard = snapshot_keys(client, prefix)
+        for key, record in shard.items():
+            # 验证脚本生成的 key 不含 hash tag，与 pkg/proxy.Hash 的输入相同。
+            slot = zlib.crc32(key.encode("utf-8")) % 1024
+            if key in codis or not any(r["start"] <= slot <= r["end"] for r in group["slots"]):
+                raise vlib.ValidationError("duplicate or misplaced key {} on group {}".format(key, group["group_id"]))
+            codis[key] = record
+    expected = {"{}{}".format(prefix, i) for i in range(count)}
+    for side, actual in (("standalone/cluster", standalone), ("codis", codis)):
+        if set(actual) != expected:
+            raise vlib.ValidationError("{} missing {} extra {}".format(
+                side, sorted(expected - set(actual))[:5], sorted(set(actual) - expected)[:5]))
+    for key, record in standalone.items():
+        if codis[key] != record:
+            raise vlib.ValidationError("type, value or absolute expiry mismatch for {}".format(key))
 
 
 def wait_keys_present(client, prefix, count, start=0, timeout=60):
@@ -363,7 +418,7 @@ def case_standalone_to_codis(evidence, ctx, mode, count):
                 case.step("live writes reached the Codis side", keys=total)
                 stop_job(cluster, job_id)
                 job = wait_job(cluster, job_id, timeout=60)
-                if job.get("state") != "stopped":
+                if job.get("state") != "stopped" or job.get("exit_code") != 0 or job.get("error"):
                     raise vlib.ValidationError("sync job ended {} after stop: {!r}".format(job.get("state"), _summary(job)))
             else:
                 job = wait_job(cluster, job_id, timeout=300)
@@ -373,6 +428,7 @@ def case_standalone_to_codis(evidence, ctx, mode, count):
                 missing = keys_present(client, prefix, total)
             if missing:
                 raise vlib.ValidationError("{} keys missing on the Codis side, e.g. {}".format(len(missing), missing[:5]))
+            verify_keysets(cluster, source, prefix, total)
             case.set(job=_summary(job), keys=total)
         finally:
             cleanup_job(case, cluster, job_id)
@@ -408,6 +464,7 @@ def case_codis_to_standalone(evidence, ctx, count):
                 missing = keys_present(client, prefix, count)
             if missing:
                 raise vlib.ValidationError("{} keys missing on the standalone target, e.g. {}".format(len(missing), missing[:5]))
+            verify_keysets(cluster, target, prefix, count)
             case.set(job=_summary(job), keys=count)
         finally:
             cleanup_job(case, cluster, job_id)
@@ -451,6 +508,7 @@ def case_cluster_to_codis(evidence, ctx, count):
                 missing = keys_present(client, prefix, count)
             if missing:
                 raise vlib.ValidationError("{} keys missing on the Codis side, e.g. {}".format(len(missing), missing[:5]))
+            verify_keysets(cluster, source, prefix, count)
             case.set(job=_summary(job), keys=count, shards=(job.get("stats") or {}).get("shards"))
         finally:
             cleanup_job(case, cluster, job_id)

@@ -63,8 +63,11 @@ func (o *StreamObject) Rewrite() <-chan RedisCmd {
 			o.readStream()
 		case rdbTypeStreamListpacks2:
 			o.readStream()
-		case rdbTypeStreamListpacks3:
+		case rdbTypeStreamListpacks3, rdbTypeStreamListpacks4:
 			o.readStream()
+			if o.typeByte == rdbTypeStreamListpacks4 && !ConsumeIDMP(o.rd) {
+				log.Panicf("cannot rewrite Stream with IDMP state")
+			}
 		default:
 			log.Panicf("unknown hash type. typeByte=[%d]", o.typeByte)
 		}

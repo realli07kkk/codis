@@ -1,6 +1,7 @@
 package filter
 
 import (
+	"fmt"
 	"github.com/CodisLabs/codis/pkg/shake/config"
 	"github.com/CodisLabs/codis/pkg/shake/entry"
 	"github.com/CodisLabs/codis/pkg/shake/log"
@@ -9,51 +10,14 @@ import (
 	"sync"
 )
 
+// KeyAllowed 与普通过滤复用同一规则，供分片和重建校验使用。
+func KeyAllowed(key string) bool { return !blockKeyFilter(key) && allowKeyFilter(key) }
+
 // Filter returns:
 // - true if the entry should be processed
 // - false if it should be filtered out
 func Filter(e *entry.Entry) bool {
 	if !slotFilter(e) {
-		return false
-	}
-
-	keyResults := make([]bool, len(e.Keys))
-	for i := range keyResults {
-		keyResults[i] = true
-	}
-
-	for inx, key := range e.Keys {
-		// Check if the key matches any of the blocked patterns
-		if blockKeyFilter(key) {
-			keyResults[inx] = false
-			continue
-		}
-		if !allowKeyFilter(key) {
-			keyResults[inx] = false
-		}
-	}
-
-	allTrue := true
-	allFalse := true
-	var passedKeys, filteredKeys []string
-	for i, result := range keyResults {
-		if result {
-			allFalse = false
-			passedKeys = append(passedKeys, e.Keys[i])
-		} else {
-			allTrue = false
-			filteredKeys = append(filteredKeys, e.Keys[i])
-		}
-	}
-	if allTrue {
-		// All keys are allowed, continue checking
-	} else if allFalse {
-		return false
-	} else {
-		// If we reach here, it means some keys are true and some are false
-		log.Infof("Error: Inconsistent filter results for entry with %d keys", len(e.Keys))
-		log.Infof("Passed keys: %v", passedKeys)
-		log.Infof("Filtered keys: %v", filteredKeys)
 		return false
 	}
 
@@ -96,7 +60,49 @@ func Filter(e *entry.Entry) bool {
 		}
 	}
 
+	for _, key := range e.Keys {
+		if !KeyAllowed(key) {
+			return false
+		}
+	}
 	return true
+}
+
+// Apply 为可独立投影的多键命令保留匹配的键，其余混合范围操作必须显式失败。
+func Apply(e *entry.Entry, transactional bool) (bool, error) {
+	if len(e.Keys) < 2 {
+		return Filter(e), nil
+	}
+	criteria := *e
+	criteria.Keys = nil
+	if !Filter(&criteria) {
+		return false, nil
+	}
+	kept := 0
+	for _, k := range e.Keys {
+		if KeyAllowed(k) {
+			kept++
+		}
+	}
+	if kept == 0 || kept == len(e.Keys) {
+		return kept != 0, nil
+	}
+	if transactional || (e.CmdName != "DEL" && e.CmdName != "UNLINK" && e.CmdName != "MSET") {
+		return false, fmt.Errorf("%s mixes included and excluded keys", e.CmdName)
+	}
+	args := []string{e.Argv[0]}
+	for i, key := range e.Keys {
+		if !KeyAllowed(key) {
+			continue
+		}
+		args = append(args, key)
+		if e.CmdName == "MSET" {
+			args = append(args, e.Argv[e.KeyIndexes[i]])
+		}
+	}
+	e.Argv = args
+	e.ParseWithoutSlots()
+	return true, nil
 }
 
 // blockKeyFilter is block key? default false

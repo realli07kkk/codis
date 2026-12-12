@@ -71,7 +71,7 @@ type Endpoint struct {
 	TLS      bool    `json:"tls,omitempty"`
 	Shards   []Shard `json:"shards,omitempty"`
 
-	// PreferReplica reads from a replica instead of the master (sync mode).
+	// PreferReplica 在预检时固定所选读副本，三种模式共用。
 	PreferReplica bool `json:"prefer_replica,omitempty"`
 }
 
@@ -222,8 +222,8 @@ func (s *Spec) ShakeOptions() config.ShakeOptions {
 	f.BlockKeyPrefix = append([]string(nil), s.Filter.BlockKeyPrefix...)
 	f.AllowDB = append([]int(nil), s.Filter.AllowDB...)
 	f.BlockDB = append([]int(nil), s.Filter.BlockDB...)
-	f.AllowCommand = append([]string(nil), s.Filter.AllowCommand...)
-	f.BlockCommand = append([]string(nil), s.Filter.BlockCommand...)
+	f.AllowCommand = normalizedCommands(s.Filter.AllowCommand)
+	f.BlockCommand = normalizedCommands(s.Filter.BlockCommand)
 
 	a := &opt.Advanced
 	if s.Advanced.RestoreBehavior != "" {
@@ -255,6 +255,14 @@ func (s *Spec) ShakeOptions() config.ShakeOptions {
 		a.Dir = "."
 	}
 	return opt
+}
+
+func normalizedCommands(commands []string) []string {
+	var out []string
+	for _, c := range commands {
+		out = append(out, strings.ToUpper(strings.TrimSpace(c)))
+	}
+	return out
 }
 
 // IsStaticTarget reports whether the target uses the Codis slot router.
@@ -289,6 +297,15 @@ func (s *Spec) Validate() error {
 	}
 	if err := validateEndpoint("target", s.Target, true); err != nil {
 		return err
+	}
+	seen := make(map[string]bool)
+	for _, addr := range endpointAddresses(s.Source) {
+		seen[canonicalAddress(addr)] = true
+	}
+	for _, addr := range endpointAddresses(s.Target) {
+		if seen[canonicalAddress(addr)] {
+			return fmt.Errorf("source and target both contain server %s", addr)
+		}
 	}
 	switch s.Advanced.RestoreBehavior {
 	case "", RestoreRewrite, RestoreSkip, RestorePanic:
@@ -356,15 +373,14 @@ func validateEndpoint(side string, e Endpoint, requireSlots bool) error {
 			if err := validateAddress(shard.Address); err != nil {
 				return fmt.Errorf("%s shard %d: %w", side, i, err)
 			}
-			if seen[shard.Address] {
+			addr := canonicalAddress(shard.Address)
+			if seen[addr] {
 				return fmt.Errorf("%s: duplicate shard address %s", side, shard.Address)
 			}
-			seen[shard.Address] = true
+			seen[addr] = true
 		}
-		if requireSlots {
-			if err := ValidateSlotCoverage(e.Shards); err != nil {
-				return fmt.Errorf("%s: %w", side, err)
-			}
+		if err := validateSlotRanges(e.Shards, requireSlots); err != nil {
+			return fmt.Errorf("%s: %w", side, err)
 		}
 	default:
 		return fmt.Errorf("%s: invalid kind %q", side, e.Kind)
@@ -375,12 +391,17 @@ func validateEndpoint(side string, e Endpoint, requireSlots bool) error {
 // ValidateSlotCoverage verifies that the shard slot ranges are well formed,
 // do not overlap and cover every Codis slot exactly once.
 func ValidateSlotCoverage(shards []Shard) error {
+	return validateSlotRanges(shards, true)
+}
+
+// 手工源不强求完整槽表，但提供的区间必须合法且互斥。
+func validateSlotRanges(shards []Shard, complete bool) error {
 	owner := make([]int, models.MaxSlotNum)
 	for i := range owner {
 		owner[i] = -1
 	}
 	for i, shard := range shards {
-		if len(shard.Slots) == 0 {
+		if complete && len(shard.Slots) == 0 {
 			return fmt.Errorf("shard %s has no slot range", shard.Address)
 		}
 		for _, r := range shard.Slots {
@@ -398,7 +419,7 @@ func ValidateSlotCoverage(shards []Shard) error {
 		}
 	}
 	for sid, o := range owner {
-		if o == -1 {
+		if complete && o == -1 {
 			return fmt.Errorf("slot %d is not covered by any shard", sid)
 		}
 	}
@@ -413,8 +434,10 @@ func validateAddress(addr string) error {
 	if err != nil || host == "" || port == "" {
 		return fmt.Errorf("%q is not host:port", addr)
 	}
-	if _, err := strconv.Atoi(port); err != nil {
+	if n, err := strconv.Atoi(port); err != nil {
 		return fmt.Errorf("%q has a non-numeric port", addr)
+	} else if n < 1 || n > 65535 {
+		return fmt.Errorf("invalid port %q", port)
 	}
 	return nil
 }

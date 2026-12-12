@@ -20,8 +20,14 @@ type RedisClusterWriter struct {
 }
 
 func NewRedisClusterWriter(ctx context.Context, opts *RedisWriterOptions) Writer {
+	addresses, slots := utils.GetRedisClusterNodes(ctx, opts.Address, opts.Username, opts.Password, opts.Tls, opts.TlsConfig, false)
+	return NewRedisClusterWriterWithNodes(ctx, opts, addresses, slots)
+}
+
+// 使用已经校验过的同一份拓扑，避免二次发现时写到其他实例。
+func NewRedisClusterWriterWithNodes(ctx context.Context, opts *RedisWriterOptions, addresses []string, slots [][]int) Writer {
 	rw := new(RedisClusterWriter)
-	rw.loadClusterNodes(ctx, opts)
+	rw.loadClusterNodes(ctx, opts, addresses, slots)
 	rw.ch = make(chan *entry.Entry, 1024)
 	log.Infof("redisClusterWriter connected to redis cluster successful. addresses=%v", rw.addresses)
 	return rw
@@ -35,8 +41,7 @@ func (r *RedisClusterWriter) Close() {
 	}
 }
 
-func (r *RedisClusterWriter) loadClusterNodes(ctx context.Context, opts *RedisWriterOptions) {
-	addresses, slots := utils.GetRedisClusterNodes(ctx, opts.Address, opts.Username, opts.Password, opts.Tls, opts.TlsConfig, false)
+func (r *RedisClusterWriter) loadClusterNodes(ctx context.Context, opts *RedisWriterOptions, addresses []string, slots [][]int) {
 	r.addresses = addresses
 	for i, address := range addresses {
 		theOpts := *opts
@@ -70,9 +75,7 @@ func (r *RedisClusterWriter) StartWrite(ctx context.Context) chan *entry.Entry {
 
 func (r *RedisClusterWriter) Write(entry *entry.Entry) {
 	if len(entry.Slots) == 0 {
-		for _, writer := range r.writers {
-			writer.Write(entry)
-		}
+		Broadcast(r.writers, entry)
 		return
 	}
 	lastSlot := -1
@@ -81,7 +84,7 @@ func (r *RedisClusterWriter) Write(entry *entry.Entry) {
 			lastSlot = slot
 		}
 		if slot != lastSlot {
-			log.Panicf("CROSSSLOT Keys in request don't hash to the same slot. argv=%v", entry.Argv)
+			log.Panicf("CROSSSLOT Keys in request don't hash to the same slot. cmd=%s", entry.CmdName)
 		}
 	}
 	r.router[lastSlot].Write(entry)

@@ -148,12 +148,14 @@ dashboard.component('migrationPage', {
                             </div>
                             <ui-icon name="refresh" size="16" class="is-spinning" ng-if="$ctrl.detailRefreshing"></ui-icon>
                         </div>
+                        <p class="inline-alert inline-alert--error" ng-if="$ctrl.detailJob.stats.stale">状态采集失败，当前进度已过期。请勿切流。</p>
+                        <p class="inline-alert inline-alert--error" ng-if="$ctrl.detailJob.stats.extra_keys">启动检查发现目标范围内有 {{$ctrl.detailJob.stats.extra_keys}} 个额外 key。请核对残留数据，或改用空目标重建任务。</p>
                         <dl class="key-value-grid">
                             <div class="key-value-item" ng-repeat="field in $ctrl.progressFields track by field.key">
                                 <dt>{{field.label}}</dt><dd ng-attr-title="{{field.value}}">{{field.value}}</dd>
                             </div>
                             <div class="key-value-item">
-                                <dt>一致性 · consistent</dt>
+                                <dt>写入进度 · consistent</dt>
                                 <dd>
                                     <status-tag status="$ctrl.detailJob.stats.consistent ? 'succeeded' : 'pending'"
                                         label="{{$ctrl.detailJob.stats.consistent ? '已追平 (consistent)' : '尚未追平'}}"></status-tag>
@@ -280,8 +282,8 @@ dashboard.component('migrationPage', {
                             <label class="form-hint" for="migration-source-prefer-replica">
                                 <input id="migration-source-prefer-replica" type="checkbox"
                                     ng-model="$ctrl.editor.source.preferReplica"
-                                    ng-disabled="$ctrl.submitting || $ctrl.editor.mode !== 'sync'">
-                                prefer_replica · 从副本读取（仅 sync 模式生效）
+                                    ng-disabled="$ctrl.submitting">
+                                prefer_replica · 从在线副本读取
                             </label>
                         </div>
                         <div class="form-group form-group--full" ng-if="$ctrl.editor.source.kind === 'codis'">
@@ -447,7 +449,7 @@ dashboard.component('migrationPage', {
                             <input id="migration-block-command" class="form-control" type="text"
                                 ng-model="$ctrl.editor.filter.blockCommand" ng-disabled="$ctrl.submitting"
                                 placeholder="FLUSHALL,FLUSHDB" autocomplete="off" spellcheck="false">
-                            <p class="form-hint">默认拦截 FLUSHALL 与 FLUSHDB。</p>
+                            <p class="form-hint">默认跳过 FLUSHALL 与 FLUSHDB，源端清库后请核对目标残留。跨分片或仅部分命中过滤条件的事务会终止任务。</p>
                         </div>
                     </div>
                 </details>
@@ -489,8 +491,8 @@ dashboard.component('migrationPage', {
                     <div class="inline-alert inline-alert--warning" ng-if="$ctrl.editor.emptyDbBeforeSync">
                         <ui-icon name="alert" size="18"></ui-icon>
                         <div>
-                            <strong>会先对目标端执行 FLUSHALL</strong>
-                            <p>任务启动阶段会清空目标实例（或全部 Codis 分片）的数据，请确认目标端没有仍需保留的数据。</p>
+                            <strong>全量暂存成功后将对所有目标分片执行 FLUSHALL</strong>
+                            <p>所有 DB 和过滤范围外的 key 都会被清空。请先备份，预留全量暂存空间，并确认目标账号可执行 ACL DRYRUN。</p>
                         </div>
                     </div>
                 </details>
@@ -912,14 +914,11 @@ dashboard.component('migrationPage', {
                 if (mode === 'rdb') {
                     return '只导入 RDB 快照，不追 AOF 增量；适合离线一次性迁移。';
                 }
-                return '全量 RDB + 持续 AOF 增量同步，直到用户停止；停止/重启后不能续传，需新建任务（会重新全量同步）；可用 consistent / aof_lag_bytes 判断是否追平。';
+                return '先同步 RDB，再持续同步增量。重建任务不会清理目标端多余的 key。切流前请停写、正常停止任务，并核对退出码与数据。';
             };
 
             ctrl.modeChanged = function () {
                 ctrl.clearEditorError('mode');
-                if (ctrl.editor.mode !== 'sync') {
-                    ctrl.editor.source.preferReplica = false;
-                }
             };
 
             function stopPolling() {
@@ -1206,7 +1205,8 @@ dashboard.component('migrationPage', {
                 ];
                 ctrl.progressFields = [
                     {key: 'read-count', label: '读取条目 · read_count', value: Format.number(stats.read_count)},
-                    {key: 'write-count', label: '写入条目 · write_count', value: Format.number(stats.write_count)},
+                    {key: 'pending', label: '待确认条目 · pending_entries', value: Format.number(stats.pending_entries || 0)},
+                    {key: 'write-count', label: '已提交条目 · write_count', value: Format.number(stats.write_count)},
                     {key: 'read-ops', label: '读取 QPS · read_ops', value: Format.number(stats.read_ops, 1)},
                     {key: 'write-ops', label: '写入 QPS · write_ops', value: Format.number(stats.write_ops, 1)},
                     {key: 'rdb', label: 'RDB 进度 · rdb_received/rdb_total', value: rdbProgressText(stats)},
@@ -1412,7 +1412,7 @@ dashboard.component('migrationPage', {
                 if (!editor || !editor.source || !editor.target) {
                     return false;
                 }
-                // 后端只比较 address：Codis 端点是 static（分片列表），不参与比较。
+                // 表单先检查单地址，分片交集和实际实例身份由服务端检查。
                 if (editor.source.kind === 'codis' || editor.target.kind === 'codis') {
                     return false;
                 }
@@ -1764,7 +1764,7 @@ dashboard.component('migrationPage', {
                 }
                 result.address = address;
                 if (!isTarget) {
-                    result.prefer_replica = !!side.preferReplica && ctrl.editor.mode === 'sync';
+                    result.prefer_replica = !!side.preferReplica;
                 }
                 return result;
             }
@@ -1878,7 +1878,7 @@ dashboard.component('migrationPage', {
                     'empty_db_before_sync: ' + (value.emptyDbBeforeSync ? 'true' : 'false')
                 ];
                 if (value.emptyDbBeforeSync) {
-                    details.push('警告：创建后会立即对目标端执行 FLUSHALL，清空目标端全部数据。');
+                    details.push('警告：全量数据将先暂存到磁盘，检查通过后执行 FLUSHALL，清空所有目标分片的全部数据库。');
                 }
                 return confirmOperation({
                     title: '确认创建数据迁移任务？',

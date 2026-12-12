@@ -384,7 +384,9 @@ func (r *syncStandaloneReader) parseRDBStream(s *rdbStream) {
 	// Closing our handle after ParseRDB returned unblocks the feeder with EPIPE
 	// once the parser stops reading (it opens its own descriptor).
 	defer func() { _ = s.readEnd.Close() }()
-	s.dbId = rdb.NewLoader(s.name, nil, s.path, r.ch).ParseRDB(r.ctx)
+	loader := rdb.NewLoader(s.name, nil, s.path, r.ch)
+	loader.Budget = r.budget
+	s.dbId = loader.ParseRDB(r.ctx)
 }
 
 // feedRDBStream moves bytes from the bounded pipe into the parser and then

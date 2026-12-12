@@ -170,9 +170,7 @@ func (w *StaticClusterWriter) Shard(key string) int {
 // is rejected the same way upstream rejects CROSSSLOT.
 func (w *StaticClusterWriter) Write(e *entry.Entry) {
 	if len(e.Keys) == 0 {
-		for _, sw := range w.writers {
-			sw.Write(e)
-		}
+		writer.Broadcast(w.writers, e)
 		return
 	}
 	last := -1
@@ -180,7 +178,7 @@ func (w *StaticClusterWriter) Write(e *entry.Entry) {
 		if idx := w.Shard(key); last == -1 {
 			last = idx
 		} else if idx != last {
-			log.Panicf("CROSSSLOT Keys in request don't hash to the same Codis shard. argv=%v", e.Argv)
+			log.Panicf("CROSSSLOT Keys in request don't hash to the same Codis shard. cmd=%s", e.CmdName)
 		}
 	}
 	w.writers[last].Write(e)

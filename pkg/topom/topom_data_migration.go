@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -63,6 +64,9 @@ func dataMigrationStateIsTerminal(state string) bool {
 
 // DataMigrationStats is the compact view of the RedisShake status document.
 type DataMigrationStats struct {
+	ExtraKeys        int64   `json:"extra_keys,omitempty"`
+	Stale            bool    `json:"stale,omitempty"`
+	PendingEntries   int64   `json:"pending_entries,omitempty"`
 	ReadCount        uint64  `json:"read_count"`
 	WriteCount       uint64  `json:"write_count"`
 	ReadOps          float64 `json:"read_ops"`
@@ -120,6 +124,9 @@ type dataMigrationTask struct {
 	cmd           *exec.Cmd
 	console       *os.File
 	statusPort    int
+	currentSource bool
+	currentTarget bool
+	topologyError string
 	stopRequested bool
 	shutdown      bool
 	done          chan struct{}
@@ -198,6 +205,8 @@ func newDataMigrationManager(config *Config, topom *Topom) *DataMigrationManager
 	if abs, err := filepath.Abs(workspace); err == nil {
 		workspace = abs
 	}
+	// 产品名按字节编码，避免路径穿越和大小写不敏感文件系统上的冲突。
+	workspace = filepath.Join(workspace, "products", fmt.Sprintf("p-%x", config.ProductName))
 	maxConcurrent := config.DataMigrationMaxConcurrentJobs
 	if maxConcurrent <= 0 {
 		maxConcurrent = 1
@@ -631,9 +640,7 @@ func (m *DataMigrationManager) Create(req *DataMigrationCreateRequest) (*DataMig
 	}
 
 	jobDir := filepath.Join(m.workspace, dataMigrationJobsDirName, id)
-	// The directory holds spec.json (credentials) and the worker logs, which
-	// may contain key names: keep it private to the dashboard user even though
-	// RedisShake creates shake.log with 0666&~umask.
+	// 任务目录保存凭据及原始日志，仅允许运行账户访问。
 	if err := os.MkdirAll(jobDir, 0700); err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -690,7 +697,11 @@ func (m *DataMigrationManager) Create(req *DataMigrationCreateRequest) (*DataMig
 	job.State = DataMigrationStateStarting
 	job.StartedAt = &now
 
+	isCurrent := func(ep DataMigrationEndpointRequest) bool {
+		return strings.EqualFold(strings.TrimSpace(ep.Kind), "codis") && !strings.EqualFold(strings.TrimSpace(ep.CodisScope), "manual")
+	}
 	task := &dataMigrationTask{
+		currentSource: isCurrent(req.Source), currentTarget: isCurrent(req.Target),
 		job:        job,
 		spec:       spec,
 		cmd:        cmd,
@@ -790,6 +801,7 @@ func (m *DataMigrationManager) stopTask(t *dataMigrationTask, grace time.Duratio
 	select {
 	case <-t.done:
 	case <-time.After(5 * time.Second):
+		return errors.New("worker termination not confirmed, do not cut over")
 	}
 	return nil
 }
@@ -915,6 +927,7 @@ func (m *DataMigrationManager) supervise(t *dataMigrationTask) {
 	ticker := time.NewTicker(m.pollInterval)
 	defer ticker.Stop()
 	startDeadline := time.Now().Add(m.startTimeout)
+	var diskLow bool
 	for {
 		select {
 		case err := <-waitCh:
@@ -922,6 +935,12 @@ func (m *DataMigrationManager) supervise(t *dataMigrationTask) {
 			return
 		case <-ticker.C:
 			m.pollStatus(t)
+			if free, err := freeDisk(m.workspace); err == nil {
+				if free < 1<<30 && !diskLow {
+					log.Warnf("data migration workspace %s low on disk space: %d bytes free, check AOF backlog", m.workspace, free)
+				}
+				diskLow = free < 1<<30
+			}
 			t.mu.Lock()
 			starting := t.job.State == DataMigrationStateStarting && t.job.StartedAt != nil
 			t.mu.Unlock()
@@ -939,7 +958,9 @@ func (m *DataMigrationManager) supervise(t *dataMigrationTask) {
 
 // shakeStatusReply mirrors the RedisShake status document.
 type shakeStatusReply struct {
-	Consistent bool `json:"consistent"`
+	Completed  bool  `json:"completed"`
+	ExtraKeys  int64 `json:"extra_keys"`
+	Consistent bool  `json:"consistent"`
 	Total      struct {
 		ReadCount  uint64  `json:"read_count"`
 		ReadOps    float64 `json:"read_ops"`
@@ -952,6 +973,11 @@ type shakeStatusReply struct {
 
 // shakeReaderStat mirrors syncStandaloneReaderStat / scanStandaloneReader stat.
 type shakeReaderStat struct {
+	ReplID            string `json:"repl_id"`
+	CutoverOffset     *int64 `json:"cutover_offset"`
+	RDBApplied        bool   `json:"rdb_applied"`
+	AofAppliedOffset  int64  `json:"aof_applied_offset"`
+	DumpFinished      *bool  `json:"dump_finished"`
 	Name              string `json:"name"`
 	Status            string `json:"status"`
 	ScanFinished      bool   `json:"scan_finished"`
@@ -1020,7 +1046,8 @@ func dataMigrationStats(reply *shakeStatusReply, oneShot bool) DataMigrationStat
 		WriteCount: reply.Total.WriteCount,
 		ReadOps:    reply.Total.ReadOps,
 		WriteOps:   reply.Total.WriteOps,
-		Consistent: reply.Consistent,
+		Consistent: reply.Consistent && reply.ExtraKeys == 0,
+		ExtraKeys:  reply.ExtraKeys,
 	}
 	readers := dataMigrationReaderStats(reply.Reader)
 	stats.Shards = len(readers)
@@ -1029,24 +1056,85 @@ func dataMigrationStats(reply *shakeStatusReply, oneShot bool) DataMigrationStat
 	for _, r := range readers {
 		stats.RdbTotalBytes += r.RdbFileSizeBytes
 		stats.RdbReceivedBytes += max(r.RdbReceivedBytes, r.RdbSentBytes)
-		lag += max(r.AofReceivedOffset-r.AofSentOffset, 0)
-		if (r.Status == "syncing aof" && r.AofReceivedOffset != 0 && r.AofReceivedOffset == r.AofSentOffset) || r.ScanFinished {
+		applied := r.AofSentOffset
+		ready := r.AofReceivedOffset != 0
+		if r.ReplID != "" {
+			applied = r.AofAppliedOffset
+			ready = r.RDBApplied && applied == r.AofSentOffset
+		}
+		lag += max(r.AofReceivedOffset-applied, 0)
+		if (r.Status == "syncing aof" && ready && r.AofReceivedOffset == applied) ||
+			(r.ScanFinished && (r.DumpFinished == nil || *r.DumpFinished)) || (oneShot && reply.Completed) {
 			stats.ConsistentShards++
 		}
 	}
 	if !oneShot {
 		stats.AofLagBytes = &lag
 	}
+	type pending struct {
+		Count int64 `json:"pending_entries"`
+	}
+	var all []pending
+	if json.Unmarshal(reply.Writer, &all) != nil {
+		var one pending
+		if json.Unmarshal(reply.Writer, &one) == nil {
+			all = []pending{one}
+		}
+	}
+	for _, w := range all {
+		stats.PendingEntries += w.Count
+	}
+	if stats.PendingEntries > 0 || stats.Shards == 0 || stats.ConsistentShards != stats.Shards {
+		stats.Consistent = false
+	}
 	return stats
 }
 
+// 自动拓扑任务只接受建任务时的映射。漂移后继续消费会写错主库。
+func (m *DataMigrationManager) topologyChanged(t *dataMigrationTask) bool {
+	if !t.currentSource && !t.currentTarget {
+		return false
+	}
+	snap, err := m.topom.codisTopologySnapshot()
+	if err != nil {
+		return true
+	}
+	if t.currentSource {
+		shards, err := snap.shards(false)
+		if err != nil || !reflect.DeepEqual(shards, t.spec.Source.Shards) {
+			return true
+		}
+	}
+	if t.currentTarget {
+		shards, err := snap.shards(true)
+		if err != nil || !reflect.DeepEqual(shards, t.spec.Target.Shards) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *DataMigrationManager) pollStatus(t *dataMigrationTask) {
+	if m.topologyChanged(t) {
+		t.mu.Lock()
+		t.topologyError = "Codis topology changed or unavailable during migration"
+		t.job.Stats.Consistent = false
+		t.mu.Unlock()
+		_ = t.cmd.Process.Kill()
+		return
+	}
 	t.mu.Lock()
 	port := t.statusPort
 	oneShot := t.spec.OneShot()
 	t.mu.Unlock()
 	reply, err := m.fetchStatus(port)
 	if err != nil {
+		t.mu.Lock()
+		t.job.Stats.Stale = true
+		t.job.Stats.Consistent = false
+		t.job.Stats.ConsistentShards = 0
+		t.job.Stats.AofLagBytes = nil
+		t.mu.Unlock()
 		return
 	}
 	now := time.Now()
@@ -1068,40 +1156,95 @@ func (m *DataMigrationManager) pollStatus(t *dataMigrationTask) {
 // applyFinalStatus fills the job stats from the snapshot the worker writes
 // right before it exits. A one-shot task can drain between two polls (or before
 // the first one), and the last live poll is always slightly stale, so the
-// worker's own final document is the authoritative end state. Missing files
-// (worker killed, or it died before publishing) leave the last poll in place.
-func (m *DataMigrationManager) applyFinalStatus(t *dataMigrationTask) {
+// worker's final document is the authoritative end state. The return value
+// indicates whether the expected completion markers are present.
+func (m *DataMigrationManager) applyFinalStatus(t *dataMigrationTask) bool {
 	t.mu.Lock()
 	if t.spec == nil {
 		t.mu.Unlock()
-		return
+		return false
 	}
 	dir := t.job.Dir
 	t.mu.Unlock()
 	if dir == "" {
-		return
+		return false
 	}
 	b, err := os.ReadFile(filepath.Join(dir, migration.StatusFileName))
 	if err != nil {
-		return
+		return false
 	}
 	var reply shakeStatusReply
 	if err := json.Unmarshal(b, &reply); err != nil {
 		log.WarnErrorf(err, "decode final status of data migration job %s failed", dir)
-		return
+		return false
 	}
 	now := time.Now()
 	t.mu.Lock()
-	t.job.Stats = dataMigrationStats(&reply, t.spec.OneShot())
+	final := dataMigrationStats(&reply, t.spec.OneShot())
+	t.job.Stats = final
 	t.job.Phase = t.job.Stats.Phase
 	t.job.Reader = append(json.RawMessage(nil), reply.Reader...)
 	t.job.Writer = append(json.RawMessage(nil), reply.Writer...)
 	t.job.UpdatedAt = now
 	t.mu.Unlock()
+	readers := dataMigrationReaderStats(reply.Reader)
+	if !t.spec.OneShot() {
+		for _, r := range readers {
+			if r.ReplID == "" || !r.RDBApplied || r.CutoverOffset == nil || r.AofAppliedOffset < *r.CutoverOffset {
+				return false
+			}
+		}
+		return len(readers) > 0 && final.PendingEntries == 0
+	}
+	if reply.Completed {
+		if !final.Consistent {
+			return false
+		}
+		if t.spec.Mode == migration.ModeScan {
+			for _, r := range readers {
+				if !r.ScanFinished || r.DumpFinished == nil || !*r.DumpFinished {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	// 旧版 scan 有明确的扫描结束标记，旧版 RDB 无法证明读到了 EOF。
+	if t.spec.Mode != migration.ModeScan || !final.Consistent {
+		return false
+	}
+	for _, r := range readers {
+		if !r.ScanFinished || r.DumpFinished != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// worker 已经退出，任务不能从本地 AOF 恢复。只清除本次进程产生的
+// reader 目录，保留状态、日志和 spec，避免按历史条数长期保存整份数据。
+func cleanupMigrationSpool(dir string) {
+	if dir == "" {
+		return
+	}
+	items, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, item := range items {
+		if !item.IsDir() || !strings.HasPrefix(item.Name(), "reader_") {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(dir, item.Name())); err != nil {
+			log.WarnErrorf(err, "remove migration temporary files in %s failed", dir)
+		}
+	}
 }
 
 func (m *DataMigrationManager) finalize(t *dataMigrationTask, waitErr error) {
-	m.applyFinalStatus(t)
+	cleanupMigrationSpool(t.job.Dir)
+	complete := m.applyFinalStatus(t)
+	changed := m.topologyChanged(t)
 	exitCode := 0
 	if waitErr != nil {
 		var ee *exec.ExitError
@@ -1119,19 +1262,34 @@ func (m *DataMigrationManager) finalize(t *dataMigrationTask, waitErr error) {
 	case t.shutdown:
 		job.State = DataMigrationStateFailed
 		job.Error = dataMigrationInterrupted
+	case changed || t.topologyError != "":
+		job.State = DataMigrationStateFailed
+		job.Error = "Codis topology changed or unavailable during migration"
 	case t.stopRequested:
 		job.State = DataMigrationStateStopped
 		if exitCode != 0 {
 			job.Error = fmt.Sprintf("worker stopped with exit code %d", exitCode)
 		}
-	case exitCode == 0 && oneShot:
+	case exitCode == 0 && oneShot && complete:
 		job.State = DataMigrationStateSucceeded
+	case exitCode == 0 && oneShot:
+		job.State = DataMigrationStateFailed
+		job.Error = "worker exited without a completed snapshot, check worker version and task log"
 	case exitCode == 0:
 		job.State = DataMigrationStateStopped
 		job.Error = "worker exited on its own; create a new task to resume replication"
 	default:
 		job.State = DataMigrationStateFailed
 		job.Error = fmt.Sprintf("codis-shake exited with code %d; check the task log", exitCode)
+	}
+	if !oneShot && !complete {
+		// 没有逐分片停止位置时，最后一次轮询无法充当切流确认。
+		job.Stats.Stale = true
+		job.Stats.AofLagBytes = nil
+	}
+	if job.State == DataMigrationStateFailed || exitCode != 0 || !complete {
+		job.Stats.Consistent = false
+		job.Stats.ConsistentShards = 0
 	}
 	job.PID = 0
 	job.ExitCode = &exitCode
@@ -1238,10 +1396,19 @@ func (m *DataMigrationManager) load() {
 		if job == nil || job.ID == "" {
 			continue
 		}
+		// 快照里的旧绝对路径不能作为读取或清理其他产品目录的依据。
+		if filepath.Base(job.ID) != job.ID || job.ID == "." || job.ID == ".." {
+			continue
+		}
+		job.Dir = filepath.Join(m.workspace, dataMigrationJobsDirName, job.ID)
+		job.LogFile = filepath.Join(job.Dir, migration.LogFileName)
+		job.ConsoleFile = filepath.Join(job.Dir, dataMigrationConsoleFileName)
 		job.ConsoleTail = ""
 		if !dataMigrationStateIsTerminal(job.State) {
 			job.State = DataMigrationStateFailed
 			job.Error = dataMigrationInterrupted
+			job.Stats.Consistent = false
+			job.Stats.ConsistentShards = 0
 			job.FinishedAt = &now
 			job.UpdatedAt = now
 			code := -1

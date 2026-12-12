@@ -58,6 +58,12 @@ func Init(level string, file string, dir string, rotation bool, size int, age in
 	consoleWriter := zerolog.ConsoleWriter{Out: os.Stdout, TimeFormat: "2006-01-02 15:04:05"}
 	var fileWriter io.Writer
 	if rotation {
+		// 即便告警级别没有输出，也让 Dashboard 能区分任务日志与控制台。
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+		if err != nil {
+			panic(fmt.Sprintf("open log file failed: %v", err))
+		}
+		_ = f.Close()
 		fileWriter = &lumberjack.Logger{
 			Filename:   path,
 			MaxSize:    size, // megabytes
