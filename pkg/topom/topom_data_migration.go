@@ -264,11 +264,13 @@ type DataMigrationShardRequest struct {
 
 // DataMigrationEndpointRequest is one side of a create request.
 type DataMigrationEndpointRequest struct {
-	Kind     string `json:"kind"`
-	Address  string `json:"address"`
-	Username string `json:"username"`
-	Password string `json:"password"`
-	TLS      bool   `json:"tls"`
+	// 仅 current 端点使用，确保实际解析的分片与操作者确认的预览一致。
+	ExpectedGroups []DataMigrationTopologyGroup `json:"expected_groups,omitempty"`
+	Kind           string                       `json:"kind"`
+	Address        string                       `json:"address"`
+	Username       string                       `json:"username"`
+	Password       string                       `json:"password"`
+	TLS            bool                         `json:"tls"`
 
 	// PreferReplica reads from a replica (sync mode, source only).
 	PreferReplica bool `json:"prefer_replica"`
@@ -462,6 +464,9 @@ func (m *DataMigrationManager) resolveEndpoint(side string, r DataMigrationEndpo
 			shards, err := snap.shards(isTarget)
 			if err != nil {
 				return e, errors.Errorf("%s: %v", side, err)
+			}
+			if r.ExpectedGroups != nil && !reflect.DeepEqual(snap.groups, r.ExpectedGroups) {
+				return e, errors.Errorf("%s: codis topology changed: preview again", side)
 			}
 			auth := m.topom.config.BackendAuthIdentity()
 			e.Kind = migration.EndpointStatic

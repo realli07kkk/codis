@@ -176,7 +176,7 @@
                     </span>
                 </div>
                 <div class="metric-card__value-row">
-                    <strong class="metric-card__value">{{$ctrl.displayValue()}}</strong>
+                    <strong class="metric-card__value" title="{{$ctrl.displayValue()}}">{{$ctrl.displayValue()}}</strong>
                     <span class="metric-card__unit" ng-if="$ctrl.metric.unit && $ctrl.hasValue()">{{$ctrl.metric.unit}}</span>
                 </div>
                 <div class="metric-card__footer">
@@ -240,7 +240,7 @@
             label: '@?'
         },
         template: `
-            <span class="status-tag" ng-class="'status-tag--' + $ctrl.tone" ng-attr-aria-label="状态：{{$ctrl.displayLabel}}">
+            <span class="status-tag" ng-class="'status-tag--' + $ctrl.tone" ng-attr-title="{{$ctrl.status || $ctrl.value}}" ng-attr-aria-label="状态：{{$ctrl.displayLabel}}">
                 <span class="status-tag__dot" aria-hidden="true"></span>
                 <ui-icon name="{{$ctrl.iconName}}" size="13"></ui-icon>
                 <span>{{$ctrl.displayLabel}}</span>
@@ -253,9 +253,9 @@
             function update() {
                 var value = present(ctrl.status) ? ctrl.status : ctrl.value;
                 var normalized = present(value) ? String(value).trim().toUpperCase().replace(/[\s-]+/g, '_') : 'UNKNOWN';
-                var success = ['HEALTHY', 'ONLINE', 'SUCCEEDED', 'SUCCESS', 'DONE', 'ENABLED', 'OK', 'ACTIVE', 'NORMAL', 'COMPLETED', 'UP', 'MASTER'];
+                var success = ['IN_SYNC', 'HEALTHY', 'ONLINE', 'SUCCEEDED', 'SUCCESS', 'DONE', 'ENABLED', 'OK', 'ACTIVE', 'NORMAL', 'COMPLETED', 'UP', 'MASTER'];
                 var warning = ['WARNING', 'WARN', 'TIMEOUT', 'PENDING', 'RUNNING', 'QUEUED', 'PROCESSING', 'SYNCING', 'IN_PROGRESS', 'DEGRADED'];
-                var error = ['ERROR', 'FAILED', 'FAILURE', 'CANCELED', 'CANCELLED', 'OFFLINE', 'DOWN', 'CRITICAL', 'OUT_OF_SYNC'];
+                var error = ['CONFLICT', 'ERROR', 'FAILED', 'FAILURE', 'CANCELED', 'CANCELLED', 'OFFLINE', 'DOWN', 'CRITICAL', 'OUT_OF_SYNC'];
                 if (success.indexOf(normalized) >= 0) {
                     ctrl.tone = 'success';
                     ctrl.iconName = 'check';
@@ -269,7 +269,8 @@
                     ctrl.tone = 'neutral';
                     ctrl.iconName = 'info';
                 }
-                ctrl.displayLabel = ctrl.label || (present(value) ? String(value) : '未知');
+                ctrl.displayLabel = ctrl.label || ({HEALTHY: '健康', TIMEOUT: '超时', WARNING: '警告', ERROR: '错误',
+                    PENDING: '待处理', UNKNOWN: '未知', CONFLICT: '冲突', IN_SYNC: '已同步', OUT_OF_SYNC: '未同步'})[normalized] || (present(value) ? String(value) : '未知');
             }
         }]
     });
@@ -369,11 +370,6 @@
         },
         template: `
             <div class="data-table-shell">
-                <div class="table-selection-strip" ng-if="$ctrl.selectable && $ctrl.selected.length">
-                    <ui-icon name="check" size="15"></ui-icon>
-                    <span>已选择 <strong>{{$ctrl.selected.length}}</strong> 项</span>
-                    <button type="button" class="text-button" ng-click="$ctrl.clearSelection()">清除选择</button>
-                </div>
                 <div class="data-table-state" ng-if="$ctrl.loading">
                     <loading-skeleton variant="table"></loading-skeleton>
                 </div>
@@ -394,13 +390,17 @@
                                         ng-click="$ctrl.togglePage()" ng-attr-aria-label="选择当前页全部记录"
                                         ng-attr-aria-checked="{{$ctrl.allPageSelected() ? 'true' : ($ctrl.somePageSelected() ? 'mixed' : 'false')}}">
                                 </th>
-                                <th ng-repeat="column in $ctrl.columns track by $index" ng-style="$ctrl.columnStyle(column)"
+                                <th ng-repeat="column in $ctrl.visibleColumns track by column.key" ng-style="$ctrl.columnStyle(column)"
                                     ng-class="{'is-numeric': $ctrl.isNumeric(column), 'is-actions': column.type === 'actions'}" ng-attr-aria-sort="{{$ctrl.sortAria(column)}}">
                                     <button type="button" class="table-sort-button" ng-if="column.sortable" ng-click="$ctrl.sort(column)">
                                         <span>{{column.label}}</span>
                                         <ui-icon name="chevron-down" size="12" ng-class="{'is-sorted': $ctrl.sortKey === column.key, 'is-ascending': $ctrl.sortKey === column.key && $ctrl.sortDirection === 'asc'}"></ui-icon>
                                     </button>
                                     <span ng-if="!column.sortable">{{column.label}}</span>
+                                    <button type="button" class="text-button table-columns" title="展开或收起次要列，保留当前排序" ng-if="column.type === 'actions' && $ctrl.hasOptional"
+                                        ng-attr-aria-expanded="{{$ctrl.showAll}}" ng-click="$ctrl.toggleColumns()">
+                                        {{$ctrl.showAll ? '精简列' : '更多列'}}
+                                    </button>
                                 </th>
                             </tr>
                         </thead>
@@ -410,7 +410,7 @@
                                     <input type="checkbox" ng-checked="$ctrl.isSelected(row)" ng-click="$ctrl.toggleRow(row)"
                                         ng-attr-aria-label="选择记录 {{$ctrl.keyFor(row)}}">
                                 </td>
-                                <td ng-repeat="column in $ctrl.columns track by $index"
+                                <td ng-repeat="column in $ctrl.visibleColumns track by column.key" data-label="{{column.label}}" data-key="{{column.key}}"
                                     ng-class="{'is-numeric': $ctrl.isNumeric(column), 'is-actions': column.type === 'actions'}">
                                     <div class="table-cell" ng-switch="column.type || 'text'">
                                         <span ng-switch-when="number" class="table-number">{{$ctrl.formatValue(row, column)}}</span>
@@ -427,7 +427,7 @@
                                             <button type="button" ng-repeat="action in $ctrl.actionsFor(row, column) track by action.name"
                                                 class="table-action" ng-class="{'table-action--danger': action.danger}"
                                                 ng-disabled="$ctrl.actionDisabled(action, row)" ng-click="$ctrl.rowAction(action, row)"
-                                                ng-attr-title="{{action.title || action.label}}" ng-attr-aria-label="{{action.label}}">
+                                                ng-attr-title="{{action.title || action.label}}" ng-attr-aria-label="{{action.label || action.title}} · {{row.name || $ctrl.keyFor(row)}}">
                                                 <ui-icon ng-if="action.icon" name="{{action.icon}}" size="15"></ui-icon>
                                                 <span ng-if="action.label">{{action.label}}</span>
                                             </button>
@@ -460,7 +460,7 @@
         `,
         controller: ['Format', '$element', function (Format, $element) {
             var ctrl = this;
-            var actionCache = [];
+            var actionCache = new WeakMap();
             ctrl.rows = [];
             ctrl.columns = [];
             ctrl.viewRows = [];
@@ -480,6 +480,17 @@
                 if (checkbox) {
                     checkbox.indeterminate = ctrl.somePageSelected() && !ctrl.allPageSelected();
                 }
+            };
+
+            function selectColumns() {
+                ctrl.visibleColumns = ctrl.columns.filter(function (column) {
+                    return ctrl.showAll || !column.optional;
+                });
+                ctrl.hasOptional = ctrl.columns.some(function (column) { return column.optional; });
+            }
+            ctrl.toggleColumns = function () {
+                ctrl.showAll = !ctrl.showAll;
+                selectColumns();
             };
 
             function setDefaults() {
@@ -518,6 +529,8 @@
             }
 
             function refresh() {
+                actionCache = new WeakMap();
+                selectColumns();
                 var entries = ctrl.rows.map(function (row, index) {
                     return {row: row, index: index};
                 });
@@ -634,16 +647,10 @@
             ctrl.actionsFor = function (row, column) {
                 var next = angular.isFunction(column.actions) ? column.actions(row) : column.actions;
                 next = angular.isArray(next) ? next : [];
-                var cached = null;
-                for (var index = 0; index < actionCache.length; index++) {
-                    if (actionCache[index].row === row && actionCache[index].column === column) {
-                        cached = actionCache[index];
-                        break;
-                    }
-                }
-                if (!cached) {
-                    cached = {row: row, column: column, actions: next};
-                    actionCache.push(cached);
+                var cached = actionCache.get(row);
+                if (!cached || cached.column !== column) {
+                    cached = {column: column, actions: next};
+                    actionCache.set(row, cached);
                     return cached.actions;
                 }
                 var sameStructure = cached.actions.length === next.length && next.every(function (action, index) {
@@ -1112,13 +1119,13 @@
                         </button>
                     </header>
                     <div class="resource-drawer__body">
-                        <div class="inline-alert inline-alert--error" ng-if="$ctrl.error" role="alert">
+                        <div class="inline-alert inline-alert--error drawer-error" ng-if="$ctrl.error" role="alert" tabindex="-1">
                             <ui-icon name="alert" size="17"></ui-icon><span>{{$ctrl.error}}</span>
                         </div>
                         <div ng-transclude></div>
                     </div>
                     <footer class="resource-drawer__footer">
-                        <button type="button" class="button button-secondary" ng-click="$ctrl.close()" ng-disabled="$ctrl.submitting">取消</button>
+                        <button type="button" class="button button-secondary" ng-click="$ctrl.close()" ng-disabled="$ctrl.submitting">{{$ctrl.shouldShowSubmit() ? '取消' : '关闭'}}</button>
                         <button type="button" class="button button-primary" ng-if="$ctrl.shouldShowSubmit()" ng-click="$ctrl.submit()"
                             ng-disabled="$ctrl.submitting || $ctrl.submitDisabled">
                             <ui-icon name="refresh" size="15" class="is-spinning" ng-if="$ctrl.submitting"></ui-icon>
@@ -1141,6 +1148,13 @@
             ctrl.subtitleId = 'resource-drawer-subtitle-' + id;
 
             ctrl.$onChanges = function (changes) {
+                if (changes.error && ctrl.error && ctrl.open) {
+                    if (focusTimer) { $timeout.cancel(focusTimer); }
+                    focusTimer = $timeout(function () {
+                        var error = $element[0].querySelector('.drawer-error');
+                        if (error && UiOverlayStack.isTop(token)) { error.focus(); }
+                    });
+                }
                 var width = Number(ctrl.width);
                 ctrl.drawerWidth = isFinite(width) && width >= 280 ? Math.min(width, 1600) : 760;
                 if (changes.open && ready) {
@@ -1233,7 +1247,7 @@
         }]
     });
 
-    dashboard.factory('Confirm', ['$q', '$rootScope', function ($q, $rootScope) {
+    dashboard.factory('Confirm', ['$q', '$rootScope', 'Router', function ($q, $rootScope, Router) {
         var state = {current: null};
         function digest() {
             $rootScope.$evalAsync(angular.noop);
@@ -1243,7 +1257,7 @@
                 return '';
             }
             if (angular.isArray(details)) {
-                return details.join('\n');
+                return details.map(detailsText).join('\n');
             }
             if (angular.isObject(details)) {
                 return angular.toJson(details, 2);
@@ -1259,7 +1273,8 @@
             state.current = {
                 title: options.title || '确认操作',
                 message: present(options.message) ? String(options.message) : '',
-                details: detailsText(options.details),
+                details: ['集群 ' + Router.parse().product, detailsText(options.details)].filter(Boolean).join('\n'),
+                cancelText: options.cancelText || '取消',
                 confirmText: options.confirmText || '确认',
                 danger: !!options.danger,
                 deferred: deferred
@@ -1296,7 +1311,7 @@
                         <pre class="confirm-dialog__details" ng-if="$ctrl.state.current.details">{{$ctrl.state.current.details}}</pre>
                     </div>
                     <div class="confirm-dialog__actions">
-                        <button type="button" class="button button-secondary confirm-cancel" ng-click="$ctrl.cancel()">取消</button>
+                        <button type="button" class="button button-secondary confirm-cancel" ng-click="$ctrl.cancel()">{{$ctrl.state.current.cancelText}}</button>
                         <button type="button" class="button confirm-accept" ng-class="$ctrl.state.current.danger ? 'button-danger' : 'button-primary'" ng-click="$ctrl.confirm()">
                             {{$ctrl.state.current.confirmText}}
                         </button>

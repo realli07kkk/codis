@@ -1,5 +1,23 @@
 .DEFAULT_GOAL := build-all
 
+# 仅发布入口实际引用的依赖及其许可信息。codis-fe 启动时会缓存整个 assets 目录。
+FE_RUNTIME_ASSETS := index.html favicon.ico css/main.css *.js \
+	node_modules/angular/angular.min.js node_modules/angular/LICENSE.md \
+	node_modules/highcharts/highcharts.js node_modules/highcharts/highcharts-more.js node_modules/highcharts/license.txt \
+	node_modules/convert-string/convert-string.js node_modules/convert-string/README.md node_modules/convert-string/package.json \
+	node_modules/convert-hex/convert-hex.js node_modules/convert-hex/README.md node_modules/convert-hex/package.json \
+	node_modules/sha256/lib/sha256.js node_modules/sha256/README.md node_modules/sha256/package.json
+
+define copy-fe-assets
+	@set -e; dest="$(abspath $(1))/assets"; \
+	rm -rf "$$dest"; \
+	cd cmd/fe/assets; \
+	for file in $(FE_RUNTIME_ASSETS); do \
+		mkdir -p "$$dest/$$(dirname "$$file")"; \
+		cp "$$file" "$$dest/$$file"; \
+	done
+endef
+
 VERSION_LDFLAGS = -ldflags "$$(cat bin/version.ldflags)"
 # Valkey 9.2.1 is the only engine built into codis-server (doc/valkey9_codis_server_contract_zh.md).
 VALKEY9_DIR ?= extern/valkey-9.2.1
@@ -155,7 +173,7 @@ build-platform-artifact: codis-deps check-server-toolchain check-pgo
 	$(GO_BUILD_ENV) go build $(VERSION_LDFLAGS) -o $(TARGET_DIR)/codis-ha ./cmd/ha
 	$(GO_BUILD_ENV) go build $(VERSION_LDFLAGS) -o $(TARGET_DIR)/codis-fe ./cmd/fe
 	$(GO_BUILD_ENV) go build $(PGO_FLAG) $(VERSION_LDFLAGS) -o $(TARGET_DIR)/codis-shake ./cmd/shake
-	@rm -rf $(TARGET_DIR)/assets; cp -rf cmd/fe/assets $(TARGET_DIR)/
+	$(call copy-fe-assets,$(TARGET_DIR))
 	@$(MAKE) --no-print-directory --quiet -C $(VALKEY9_DIR) TARGET_OS= TARGET_ARCH= clean
 	$(REDIS_BUILD_ENV) $(MAKE) -j4 -C $(VALKEY9_DIR)/ TARGET_OS= TARGET_ARCH=
 	@cp -f $(VALKEY9_DIR)/src/valkey-server $(TARGET_DIR)/codis-server
@@ -206,7 +224,7 @@ build-no-redis-platform: codis-deps check-pgo
 		else \
 			$(GO_BUILD_ENV) go build $(PGO_FLAG) $(VERSION_LDFLAGS) -o $(NO_REDIS_DIR)/codis-proxy ./cmd/proxy; \
 		fi
-	@rm -rf $(NO_REDIS_DIR)/assets; cp -rf cmd/fe/assets $(NO_REDIS_DIR)/
+	$(call copy-fe-assets,$(NO_REDIS_DIR))
 	@cp -f config/dashboard.toml config/proxy.toml config/valkey.conf config/sentinel.conf $(NO_REDIS_DIR)/
 	@$(MAKE) --no-print-directory jemalloc-source-restore
 
@@ -227,7 +245,7 @@ codis-ha: codis-deps
 
 codis-fe: codis-deps
 	go build $(VERSION_LDFLAGS) -o bin/codis-fe ./cmd/fe
-	@rm -rf bin/assets; cp -rf cmd/fe/assets bin/
+	$(call copy-fe-assets,bin)
 
 # codis-shake embeds the RedisShake v4.8.0 kernel (pkg/shake) and runs one data
 # migration task per process on behalf of codis-dashboard.

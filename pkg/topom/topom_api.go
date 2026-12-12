@@ -1001,7 +1001,7 @@ func (s *apiServer) SlotsRebalance(w http.ResponseWriter, req *http.Request) {
 		s.writeError(w, err)
 		return
 	}
-	plans, err := s.topom.SlotsRebalance(confirm != 0)
+	plans, err := s.topom.slotsRebalance(confirm != 0, req.URL.Query().Get("expected_plan"))
 	if err != nil {
 		s.writeError(w, err)
 		return

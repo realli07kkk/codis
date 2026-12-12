@@ -44,6 +44,8 @@ dashboard.component('analysisPage', {
                     <p>{{$ctrl.refreshError}}</p>
                     <button class="button button-secondary" type="button"
                         ng-click="$ctrl.refresh()" ng-disabled="$ctrl.refreshing || $ctrl.busy()">重试</button>
+                    <button type="button" class="text-button" ng-if="!$ctrl.hasSnapshot" ng-disabled="$ctrl.refreshing"
+                        ng-click="$ctrl.forgetJob()">忘记本地记录</button>
                 </div>
             </div>
 
@@ -53,7 +55,7 @@ dashboard.component('analysisPage', {
                 description="从浏览器上传 RDB 文件、选择 workspace 中的相对路径，或从当前集群 Redis Server 获取快照。"
                 action-label="新建分析" on-action="$ctrl.openDrawer()"></empty-state>
 
-            <div ng-if="!$ctrl.initialLoading && $ctrl.job">
+            <div ng-if="!$ctrl.initialLoading && $ctrl.job && $ctrl.hasSnapshot">
                 <section class="panel" aria-label="当前分析任务">
                     <div class="card-header">
                         <div style="min-width:0">
@@ -82,13 +84,13 @@ dashboard.component('analysisPage', {
                     <div aria-label="任务进度">
                         <div style="display:flex;justify-content:space-between;gap:12px;margin-bottom:7px">
                             <span class="form-hint" style="margin:0">读取进度</span>
-                            <strong class="table-number">{{$ctrl.progressPercent()}}%</strong>
+                            <strong class="table-number">{{$ctrl.progressText}}</strong>
                         </div>
                         <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100"
-                            ng-attr-aria-valuenow="{{$ctrl.progressPercent()}}"
-                            ng-attr-aria-label="RDB 分析进度 {{$ctrl.progressPercent()}}%">
+                            ng-attr-aria-valuenow="{{$ctrl.progressPercent() === null ? undefined : $ctrl.progressPercent()}}"
+                            ng-attr-aria-label="RDB 分析进度 {{$ctrl.progressText}}">
                             <span class="progress-bar" ng-class="$ctrl.progressBarClass()"
-                                ng-style="{width: $ctrl.progressPercent() + '%'}"></span>
+                                ng-style="{width: $ctrl.progressPercent() === null ? '36%' : $ctrl.progressPercent() + '%'}"></span>
                         </div>
                     </div>
                     <div class="key-value-grid" style="margin-top:12px">
@@ -112,7 +114,7 @@ dashboard.component('analysisPage', {
                     <div class="card-header">
                         <div>
                             <h2 class="card-title">分析结果</h2>
-                            <p>结果仅来自 Dashboard 返回的任务快照；运行中的结果会随后台轮询更新。</p>
+                            <p>运行期间更新已读字节和对象数，分析完成后展示汇总与排行。</p>
                         </div>
                         <span class="form-hint" ng-if="$ctrl.lastUpdated">更新于 {{$ctrl.date($ctrl.lastUpdated)}}</span>
                     </div>
@@ -340,7 +342,12 @@ dashboard.component('analysisPage', {
                         <input id="rdb-upload-file" class="form-control" type="file"
                             rdb-file-input="$ctrl.fileChanged(input)"
                             ng-disabled="$ctrl.submitting" required>
-                        <p class="form-hint">文件仅用于本次 multipart 上传，不会写入浏览器 Preferences。</p>
+                        <p class="form-hint">文件仅用于本次上传。</p>
+                        <div role="status" ng-if="$ctrl.submitting">
+                            <progress max="100" ng-attr-value="{{$ctrl.uploadPercent}}" aria-label="文件上传进度"></progress>
+                            {{$ctrl.uploadPercent === 100 ? '上传完成，正在等待 Dashboard 返回任务' :
+                                '正在上传 ' + ($ctrl.uploadPercent == null ? '' : $ctrl.uploadPercent + '%')}}
+                        </div>
                         <p class="form-hint" ng-if="$ctrl.form.file">已选择：{{$ctrl.fileText()}}</p>
                         <p class="form-error" ng-if="$ctrl.fieldErrors.file" role="alert">{{$ctrl.fieldErrors.file}}</p>
                     </section>
@@ -432,8 +439,8 @@ dashboard.component('analysisPage', {
             </resource-drawer>
         </div>
     `,
-    controller: ['Api', 'Activity', 'ClusterStore', 'Confirm', 'Format', 'Preferences', 'Toast', '$scope', '$timeout',
-        function (Api, Activity, ClusterStore, Confirm, Format, Preferences, Toast, $scope, $timeout) {
+    controller: ['Api', 'Activity', 'ClusterStore', 'Confirm', 'Format', 'Preferences', 'Toast', '$scope', 'VisibleTimeout',
+        function (Api, Activity, ClusterStore, Confirm, Format, Preferences, Toast, $scope, visibleTimeout) {
             var ctrl = this;
             var destroyed = false;
             var pollTimer = null;
@@ -524,7 +531,7 @@ dashboard.component('analysisPage', {
                 data = angular.isObject(data) ? data : {};
                 return angular.extend({}, data, {
                     id: present(data.id) ? String(data.id) : requestedId,
-                    status: present(data.status) ? String(data.status) : 'queued',
+                    status: present(data.status) ? String(data.status) : 'unknown',
                     options: angular.isObject(data.options) ? data.options : {},
                     type_summary: angular.isArray(data.type_summary) ? data.type_summary : [],
                     db_summary: angular.isArray(data.db_summary) ? data.db_summary : [],
@@ -562,7 +569,7 @@ dashboard.component('analysisPage', {
                     progress = Math.floor(bytesRead * 100 / fileSize);
                 } else if (job.status === 'done') {
                     progress = 100;
-                }
+                } else { return null; }
                 return Math.max(0, Math.min(100, isFinite(progress) ? progress : 0));
             };
 
@@ -571,6 +578,7 @@ dashboard.component('analysisPage', {
                 if (ctrl.job.status === 'done') { return 'is-success'; }
                 if (ctrl.job.status === 'error') { return 'is-error'; }
                 if (ctrl.job.status === 'canceled') { return 'is-warning'; }
+                if (ctrl.progressPercent() === null) { return 'is-indeterminate'; }
                 return '';
             };
 
@@ -610,16 +618,18 @@ dashboard.component('analysisPage', {
                 ctrl.summaryMetrics = [];
                 if (!job) { return; }
                 var options = job.options || {};
+                var percent = ctrl.progressPercent();
+                ctrl.progressText = percent === null ? '总长度未知 · 已读取 ' + ctrl.bytes(job.bytes_read) : percent + '%';
                 ctrl.summaryMetrics = [
                     {key: 'status', title: '任务状态', value: job.status || 'unknown', caption: 'status', icon: 'activity', status: job.status || 'unknown'},
-                    {key: 'progress', title: '读取进度', value: ctrl.progressPercent(), unit: '%', caption: 'bytes_read / file_size，限制为 0–100', icon: 'analysis', theme: 'primary'},
+                    {key: 'progress', title: '读取进度', value: percent === null ? '长度未知' : percent, unit: '%', caption: '已读取 ' + ctrl.number(job.objects_read) + ' 个对象', icon: 'analysis', theme: 'primary'},
                     {key: 'read', title: '已读取', value: ctrl.bytes(job.bytes_read), caption: 'bytes_read', icon: 'file'},
                     {key: 'file', title: '文件大小', value: ctrl.bytes(job.file_size), caption: 'file_size', icon: 'database'}
                 ];
                 ctrl.summaryFields = [
                     {key: 'id', label: 'Job ID', value: ctrl.text(job.id)},
                     {key: 'status', label: 'status', value: ctrl.text(job.status)},
-                    {key: 'progress', label: 'progress', value: ctrl.progressPercent() + '%', numeric: true},
+                    {key: 'progress', label: 'progress', value: ctrl.progressText, numeric: true},
                     {key: 'source', label: 'source', value: ctrl.text(job.source)},
                     {key: 'created', label: 'created_at', value: ctrl.date(job.created_at)},
                     {key: 'updated', label: 'updated_at', value: ctrl.date(job.updated_at)},
@@ -663,7 +673,7 @@ dashboard.component('analysisPage', {
 
             function stopPolling() {
                 if (pollTimer !== null) {
-                    $timeout.cancel(pollTimer);
+                    visibleTimeout.cancel(pollTimer);
                     pollTimer = null;
                 }
             }
@@ -672,15 +682,16 @@ dashboard.component('analysisPage', {
                 return !destroyed && ctrl.product === product && activeJobId === id && requestSequence === sequence;
             }
 
+            var failures = 0;
             function schedulePoll(product, id, sequence) {
                 if (!loadIsCurrent(product, id, sequence) || !ctrl.job || isTerminal(ctrl.job.status)) { return; }
                 stopPolling();
-                pollTimer = $timeout(function () {
+                pollTimer = visibleTimeout(function () {
                     pollTimer = null;
                     if (loadIsCurrent(product, id, sequence)) {
                         loadJob({background: true});
                     }
-                }, 1500);
+                }, Math.min(30000, 1500 * Math.pow(2, failures)));
             }
 
             function loadJob(options) {
@@ -689,6 +700,7 @@ dashboard.component('analysisPage', {
                 var id = activeJobId;
                 if (destroyed || !product || !id) { return; }
                 if (options.manual && ctrl.busy()) { return; }
+                if (options.manual) { failures = 0; }
                 stopPolling();
                 var sequence = ++requestSequence;
                 ctrl.initialLoading = !ctrl.hasSnapshot;
@@ -702,6 +714,7 @@ dashboard.component('analysisPage', {
                 var path = '/api/topom/rdb-analysis/{xauth}/' + Api.segment(id);
                 return Api.request('GET', product, path).then(function (data) {
                     if (!loadIsCurrent(product, id, sequence)) { return; }
+                    failures = 0;
                     ctrl.job = normalizeJob(data, id);
                     ctrl.hasSnapshot = true;
                     ctrl.lastUpdated = new Date();
@@ -713,10 +726,13 @@ dashboard.component('analysisPage', {
                 }).catch(function (response) {
                     if (!loadIsCurrent(product, id, sequence)) { return; }
                     var message = Api.errorMessage(response);
-                    ctrl.refreshError = message;
-                    ctrl.refreshFeedback = options.manual ? '手动刷新失败，已保留当前内容' : '后台刷新失败，已保留当前内容';
-                    if (options.manual) { Toast.error('刷新 RDB 分析任务失败：' + message); }
-                    schedulePoll(product, id, sequence);
+                    var missing = response.status === 404 || /rdb analysis job .*not found|任务不存在/i.test(message);
+                    var stop = missing || response.status === 403 || ++failures >= 4;
+                    if (missing) { ctrl.hasSnapshot = false; }
+                    ctrl.refreshError = '任务 ' + id + ' · ' + (missing ? '任务已不存在' : message) +
+                        (stop ? '，已停止自动重试。' : '，稍后自动重试。');
+                    ctrl.refreshFeedback = '';
+                    if (!stop) { schedulePoll(product, id, sequence); }
                 }).finally(function () {
                     if (!loadIsCurrent(product, id, sequence)) { return; }
                     ctrl.initialLoading = false;
@@ -725,13 +741,25 @@ dashboard.component('analysisPage', {
                 });
             }
 
+            ctrl.forgetJob = function () {
+                if (ctrl.refreshing || ctrl.hasSnapshot) { return; }
+                requestSequence++;
+                stopPolling();
+                activeJobId = '';
+                saveJobId(ctrl.product, '');
+                ctrl.job = null;
+                ctrl.refreshError = '';
+                updateView();
+            };
+
             function activateJob(id) {
+                failures = 0;
                 id = String(id || '').trim();
                 if (!id || !ctrl.product) { return; }
                 stopPolling();
                 requestSequence++;
                 activeJobId = id;
-                ctrl.job = normalizeJob({id: id, status: 'queued'}, id);
+                ctrl.job = normalizeJob({id: id, status: 'unknown'}, id);
                 ctrl.hasSnapshot = false;
                 ctrl.initialLoading = true;
                 ctrl.refreshing = false;
@@ -752,8 +780,11 @@ dashboard.component('analysisPage', {
                 return loadJob({manual: true});
             };
 
+            var serversAt;
             function syncCluster(state) {
                 if (destroyed || !state || state.product !== ctrl.product) { return; }
+                if (state.updatedAt && serversAt === state.updatedAt) { return; }
+                serversAt = state.updatedAt;
                 ctrl.cluster = state;
                 var servers = [];
                 (state.groups || []).forEach(function (group) {
@@ -916,6 +947,13 @@ dashboard.component('analysisPage', {
                     if (form.file) { body.append('file', form.file); }
                     config = {
                         transformRequest: angular.identity,
+                        uploadEventHandlers: {
+                            progress: function (event) {
+                                if (destroyed || sequence !== mutationSequence || product !== ctrl.product) { return; }
+                                ctrl.uploadPercent = event.lengthComputable && event.total > 0 ?
+                                    Math.floor(100 * event.loaded / event.total) : undefined;
+                            }
+                        },
                         headers: {'Content-Type': undefined}
                     };
                 } else if (form.source === 'workspace') {
@@ -943,6 +981,7 @@ dashboard.component('analysisPage', {
                 ctrl.submitting = true;
                 ctrl.drawerError = '';
                 ctrl.operationError = '';
+                ctrl.uploadPercent = undefined;
                 var method = form.source === 'upload' ? 'POST' : 'PUT';
                 return Api.request(method, product, path, body, config).then(function (data) {
                     if (destroyed || sequence !== mutationSequence || product !== ctrl.product) { return; }
@@ -1064,6 +1103,7 @@ dashboard.component('analysisPage', {
             };
 
             function resetForProduct() {
+                serversAt = null;
                 stopPolling();
                 requestSequence++;
                 mutationSequence++;

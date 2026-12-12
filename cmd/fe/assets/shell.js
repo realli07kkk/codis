@@ -9,7 +9,7 @@ dashboard.component('appShell', {
                     <span class="brand-copy"><strong>Codis</strong><small>CONSOLE</small></span>
                 </button>
                 <nav class="top-navigation" aria-label="主要业务模块">
-                    <button type="button" ng-repeat="item in $ctrl.topNavigation"
+                    <button type="button" ng-repeat="item in $ctrl.topNavigation" aria-label="{{item.label}}"
                         ng-class="{active: $ctrl.isTopActive(item)}"
                         ng-click="$ctrl.go(item.page)" ng-disabled="!$ctrl.route.product">
                         <ui-icon name="{{item.icon}}" size="17"></ui-icon>
@@ -17,7 +17,7 @@ dashboard.component('appShell', {
                     </button>
                 </nav>
                 <div class="topbar-actions">
-                    <span class="environment-badge" ng-if="$ctrl.mock"><span></span> Mock 环境</span>
+                    <span class="environment-badge" ng-if="$ctrl.mock"><span></span> Mock</span>
                     <button class="icon-button" type="button" ng-click="$ctrl.refresh()" ng-disabled="!$ctrl.route.product"
                         aria-label="刷新当前集群" title="刷新当前集群">
                         <ui-icon name="refresh" size="18" ng-class="{'is-spinning': $ctrl.cluster.refreshing}"></ui-icon>
@@ -27,7 +27,7 @@ dashboard.component('appShell', {
                     </button>
                     <div class="user-menu-wrap">
                         <button class="user-menu-trigger" type="button" ng-click="$ctrl.userMenuOpen = !$ctrl.userMenuOpen"
-                            aria-haspopup="menu" ng-attr-aria-expanded="{{$ctrl.userMenuOpen}}">
+                            aria-label="用户菜单" aria-haspopup="menu" ng-attr-aria-expanded="{{$ctrl.userMenuOpen}}">
                             <span class="avatar" aria-hidden="true">CO</span>
                             <span class="user-name">Codis Operator</span>
                             <ui-icon name="chevron-down" size="14"></ui-icon>
@@ -48,7 +48,7 @@ dashboard.component('appShell', {
                     <label for="product-select">当前集群</label>
                     <div class="product-select-wrap">
                         <span class="product-dot" aria-hidden="true"></span>
-                        <select id="product-select" ng-model="$ctrl.route.product" ng-change="$ctrl.selectProduct($ctrl.route.product)"
+                        <select id="product-select" ng-model="$ctrl.chosenProduct" ng-change="$ctrl.selectProduct($ctrl.chosenProduct)"
                             ng-options="product as product for product in $ctrl.products" ng-disabled="$ctrl.loadingProducts" title="切换 Codis 集群">
                             <option value="" disabled>选择集群</option>
                         </select>
@@ -60,7 +60,7 @@ dashboard.component('appShell', {
                         <h2>{{section.label}}</h2>
                         <button type="button" ng-repeat="item in section.items" ng-click="$ctrl.go(item.page)"
                             ng-class="{active: $ctrl.isActive(item)}" ng-disabled="!$ctrl.route.product"
-                            ng-attr-title="{{$ctrl.collapsed ? item.label : ''}}" ng-attr-aria-current="{{$ctrl.isActive(item) ? 'page' : undefined}}">
+                            aria-label="{{item.label}}" title="{{item.label}}" ng-attr-aria-current="{{$ctrl.isActive(item) ? 'page' : undefined}}">
                             <ui-icon name="{{item.icon}}" size="18"></ui-icon>
                             <span>{{item.label}}</span>
                             <span class="menu-count" ng-if="item.page === 'proxies' && $ctrl.cluster.proxies.length">{{$ctrl.cluster.proxies.length}}</span>
@@ -70,8 +70,8 @@ dashboard.component('appShell', {
                 </nav>
                 <div class="sidebar-footer">
                     <div class="sidebar-health" ng-if="!$ctrl.collapsed && $ctrl.route.product">
-                        <span class="health-pulse" ng-class="{'has-issues': $ctrl.cluster.totals.issues}"></span>
-                        <div><strong>{{$ctrl.cluster.totals.issues ? '需要关注' : '运行平稳'}}</strong><small>{{$ctrl.cluster.updatedAt ? ('更新于 ' + ($ctrl.cluster.updatedAt | date:'HH:mm:ss')) : '等待集群数据'}}</small></div>
+                        <span class="health-pulse" ng-class="{'has-issues': $ctrl.health() === '需要关注', 'is-unknown': $ctrl.health() !== '运行平稳'}"></span>
+                        <div><strong>{{$ctrl.health()}}</strong><small>{{$ctrl.cluster.updatedAt ? ('更新于 ' + ($ctrl.cluster.updatedAt | date:'HH:mm:ss')) : '等待集群数据'}}</small></div>
                     </div>
                     <button class="collapse-button" type="button" ng-click="$ctrl.toggleSidebar()"
                         ng-attr-aria-label="{{$ctrl.collapsed ? '展开侧栏' : '折叠侧栏'}}" title="{{$ctrl.collapsed ? '展开侧栏' : '折叠侧栏'}}">
@@ -88,11 +88,11 @@ dashboard.component('appShell', {
                 <empty-state ng-if="!$ctrl.loadingProducts && $ctrl.productsError" icon="alert" title="无法获取集群列表"
                     description="{{$ctrl.productsError}}" action-label="重新加载" on-action="$ctrl.loadProducts()"></empty-state>
                 <empty-state ng-if="!$ctrl.loadingProducts && !$ctrl.productsError && !$ctrl.products.length" icon="database" title="还没有可管理的集群"
-                    description="请先在 codis-fe 的 dashboard-list 或 Coordinator 中注册 Dashboard。"></empty-state>
+                    description="请先在 codis-fe 的 dashboard-list 或 Coordinator 中注册 Dashboard。" action-label="刷新集群列表" on-action="$ctrl.loadProducts()"></empty-state>
                 <empty-state ng-if="!$ctrl.loadingProducts && $ctrl.products.length && $ctrl.invalidProduct" icon="alert" title="集群不存在或已移除"
-                    description="当前链接中的集群不在可用列表中，请从左侧重新选择。"></empty-state>
+                    description="当前链接中的集群不在可用列表中，请重新选择集群。" action-label="刷新集群列表" on-action="$ctrl.loadProducts()"></empty-state>
 
-                <div class="page-container" ng-if="$ctrl.route.product && !$ctrl.productsError && !$ctrl.invalidProduct && !$ctrl.loadingProducts" ng-switch="$ctrl.route.page">
+                <div class="page-container" ng-if="$ctrl.products.length && $ctrl.route.product && !$ctrl.productsError && !$ctrl.invalidProduct && !$ctrl.loadingProducts" ng-switch="$ctrl.route.page">
                     <overview-page ng-switch-when="overview" product="$ctrl.route.product"></overview-page>
                     <proxies-page ng-switch-when="proxies" product="$ctrl.route.product"></proxies-page>
                     <groups-page ng-switch-when="groups" product="$ctrl.route.product"></groups-page>
@@ -120,8 +120,8 @@ dashboard.component('appShell', {
             </resource-drawer>
         </div>
     `,
-    controller: ['Api', 'Router', 'ClusterStore', 'Preferences', '$rootScope', '$scope', '$timeout',
-        function (Api, Router, ClusterStore, Preferences, $rootScope, $scope, $timeout) {
+    controller: ['Api', 'Router', 'ClusterStore', 'Preferences', '$rootScope', '$scope', 'VisibleTimeout',
+        function (Api, Router, ClusterStore, Preferences, $rootScope, $scope, visibleTimeout) {
             var ctrl = this;
             ctrl.mock = Api.isMock();
             ctrl.collapsed = Preferences.get('sidebar.collapsed', false);
@@ -152,25 +152,67 @@ dashboard.component('appShell', {
                 ]}
             ];
 
-            ctrl.loadProducts = function () {
-                ctrl.loadingProducts = true;
+            var discoveryTimer;
+            var discoveryRetries = 0;
+            var destroyed = false;
+            ctrl.health = function () {
+                var state = ctrl.cluster;
+                if (ctrl.invalidProduct) { return '集群不可用'; }
+                if (state.forbidden) { return '无访问权限'; }
+                if (state.error) { return '采样失败'; }
+                if (!state.updatedAt) { return '等待数据'; }
+                if (Date.now() - state.updatedAt.getTime() > 60000) { return '数据已过期'; }
+                if (!state.totals.resources) { return '暂无资源'; }
+                return state.totals.issues ? '需要关注' : '运行平稳';
+            };
+
+            function updateRoute() {
+                var route = ctrl.route;
+                ctrl.invalidProduct = !!route.product && ctrl.products.indexOf(route.product) < 0;
+                ctrl.chosenProduct = ctrl.invalidProduct ? '' : route.product;
+                if (route.product && !ctrl.invalidProduct && ['security', 'migration'].indexOf(route.page) >= 0) {
+                    ClusterStore.load(route.product).catch(angular.noop);
+                }
+            }
+
+            function applyProducts(products) {
+                ctrl.products.forEach(function (product) {
+                    if (products.indexOf(product) < 0) { ClusterStore.clear(product); }
+                });
+                ctrl.products = products;
                 ctrl.productsError = '';
+                ctrl.cluster = ClusterStore.state(ctrl.route.product || 'default');
+                updateRoute();
+                if (!ctrl.route.product && products.length) { Router.go(products[0], 'overview'); }
+            }
+
+            ctrl.loadProducts = function () {
+                if (destroyed || ctrl.discovering) { return; }
+                visibleTimeout.cancel(discoveryTimer);
+                ctrl.discovering = true;
+                ctrl.loadingProducts = !ctrl.products.length && !ctrl.discoveryComplete;
                 return Api.list().then(function (products) {
-                    ctrl.products = products || [];
-                    ctrl.invalidProduct = ctrl.route.product && ctrl.products.indexOf(ctrl.route.product) < 0;
-                    if (!ctrl.route.product && ctrl.products.length) {
-                        $timeout(function () { Router.go(ctrl.products[0], 'overview'); });
-                    }
+                    if (!destroyed) { applyProducts(products || []); }
                 }).catch(function (response) {
-                    ctrl.productsError = Api.errorMessage(response);
+                    if (!ctrl.products.length) { ctrl.productsError = Api.errorMessage(response); }
                 }).finally(function () {
-                    ctrl.loadingProducts = false;
+                    ctrl.loadingProducts = ctrl.discovering = false;
+                    ctrl.discoveryComplete = true;
+                    if (!destroyed) {
+                        if (ctrl.products.length && !ctrl.invalidProduct) { discoveryRetries = 0; }
+                        else { discoveryRetries++; }
+                        discoveryTimer = visibleTimeout(ctrl.loadProducts, discoveryRetries && discoveryRetries <= 2 ? 5000 : 30000);
+                    }
                 });
             };
+            ctrl.$onDestroy = function () {
+                destroyed = true;
+                visibleTimeout.cancel(discoveryTimer);
+            };
+            $scope.$on('products:updated', function (event, products) { applyProducts(products); });
 
             ctrl.selectProduct = function (product) {
                 if (product) {
-                    ctrl.invalidProduct = false;
                     Router.go(product, 'overview');
                 }
             };
@@ -187,14 +229,19 @@ dashboard.component('appShell', {
                 Preferences.set('sidebar.collapsed', ctrl.collapsed);
             };
             ctrl.refresh = function () {
-                if (!ctrl.route.product) { return; }
+                ctrl.loadProducts();
+                if (ctrl.invalidProduct || !ctrl.route.product) { return; }
+                if (['security', 'migration', 'analysis'].indexOf(ctrl.route.page) >= 0) {
+                    ClusterStore.refresh(ctrl.route.product).catch(angular.noop);
+                }
                 $rootScope.$broadcast('cluster:refreshRequested', {product: ctrl.route.product});
             };
 
             $scope.$on('route:changed', function (event, route) {
                 ctrl.route = route;
                 ctrl.cluster = ClusterStore.state(route.product || 'default');
-                ctrl.invalidProduct = ctrl.products.length > 0 && route.product && ctrl.products.indexOf(route.product) < 0;
+                updateRoute();
+                if (ctrl.invalidProduct) { ctrl.loadProducts(); }
                 ctrl.userMenuOpen = false;
             });
             $scope.$on('cluster:updated', function (event, payload) {

@@ -498,6 +498,16 @@ func TestDataMigrationCodisTopology(t *testing.T) {
 		t.Fatalf("slot ranges = %+v", r)
 	}
 
+	preview := DataMigrationEndpointRequest{Kind: "codis", ExpectedGroups: topology.Groups}
+	if _, err := m.resolveEndpoint("source", preview, false); err != nil {
+		t.Fatal(err)
+	}
+	preview.ExpectedGroups[0].Master = srcOther
+	if _, err := m.resolveEndpoint("source", preview, false); err == nil || !strings.Contains(err.Error(), "topology changed") {
+		t.Fatalf("accepted changed master: %v", err)
+	}
+	preview.ExpectedGroups[0].Master = srcMaster
+
 	// Source: groups owning slots, masters only, backend auth from config.
 	endpoint, err := m.resolveEndpoint("source", DataMigrationEndpointRequest{Kind: "codis"}, false)
 	if err != nil {
@@ -548,6 +558,23 @@ func TestDataMigrationCodisTopology(t *testing.T) {
 	failed := waitForDataMigrationState(t, m, job.ID, true)
 	if failed.State != DataMigrationStateFailed || !strings.Contains(failed.Error, "topology") || failed.Stats.Consistent {
 		t.Fatalf("topology change ignored: %+v", failed)
+	}
+
+	// 补齐 1000 后，目标端已满足完整覆盖要求，但旧预览依然需要拒绝。
+	if _, err := m.resolveEndpoint("target", preview, true); err == nil || !strings.Contains(err.Error(), "topology changed") {
+		t.Fatalf("stale target slot ranges: %v", err)
+	}
+	fresh, err := m.Topology()
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview.ExpectedGroups = fresh.Groups
+	if _, err := m.resolveEndpoint("target", preview, true); err != nil {
+		t.Fatalf("fresh target: %v", err)
+	}
+	preview.ExpectedGroups[0].Master = srcOther
+	if _, err := m.resolveEndpoint("target", preview, true); err == nil || !strings.Contains(err.Error(), "topology changed") {
+		t.Fatalf("stale target master: %v", err)
 	}
 
 	// Snapshot-level rules: slot actions, missing masters, no groups.

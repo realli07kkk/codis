@@ -85,6 +85,7 @@ flowchart LR
 
 - 每条写连接必须收到 `SELECT` 的 `OK` 才能写新 DB。目标 DB 数不足、拒绝切库或不支持非零 DB 时任务失败。只需 DB0 可配置 `allow_db = [0]`。
 - `cluster` 源端的拓扑由 `CLUSTER NODES` 自动发现；`cluster` 目标由 RedisShake 的 cluster writer 写入（按 16384 个 Redis Cluster slot 路由）。
+- FE 在确认当前集群的端点时，将拓扑预览的 `groups` 原样放入该端点的 `expected_groups`。创建时若分组、Master 或槽范围已变化，Dashboard 拒绝本次请求。此字段可选，旧客户端可继续省略。
 - `codis` 目标要求完整的 1024 槽表。`current` 端不允许正在执行的 slot action。源分片有槽表时会逐 key 检查归属。
 - `prefer_replica` 支持 standalone 和 Cluster 源，按在线副本的数值 offset 选择并固定读节点。仅 Cluster 副本使用 `READONLY`。Codis 端使用所选 Master。使用副本切流前须先确认该副本已追上原主。
 - `rdb` 在实现上复用 sync reader，只是把 AOF 同步关掉，因此仍然需要源端支持 PSYNC。

@@ -38,6 +38,11 @@
                 <div class="inline-alert inline-alert--error" ng-if="$ctrl.operationError" role="alert">
                     <ui-icon name="alert" size="18"></ui-icon><span>{{$ctrl.operationError}}</span>
                 </div>
+                <div class="inline-alert inline-alert--warning" ng-if="$ctrl.resource.observation && $ctrl.resource.status !== 'HEALTHY'" role="status">
+                    <span>{{$ctrl.resource.observation.reason || '节点未上线或监控状态异常'}} · 最近采样
+                        {{$ctrl.resource.observation.sampledAt ? ($ctrl.resource.observation.sampledAt | date:'yyyy-MM-dd HH:mm:ss') : '未上报'}}</span>
+                    <button class="button button-secondary" type="button" ng-click="$ctrl.refresh(true)" ng-disabled="$ctrl.cluster.refreshing">重新采样</button>
+                </div>
                 <div class="inline-alert inline-alert--warning" ng-if="$ctrl.kind === 'group' && $ctrl.resource.haWarning" role="alert">
                     <ui-icon name="alert" size="18"></ui-icon><span>Sentinel 观测到的 master {{$ctrl.resource.haWarning}} 不在当前 Group 中。</span>
                 </div>
@@ -70,7 +75,7 @@
                 </div>
 
                 <section id="resource-panel-overview" role="tabpanel" aria-labelledby="resource-tab-overview" ng-show="$ctrl.activeTab === 'overview'">
-                    <div style="display:grid;grid-template-columns:minmax(220px,240px) minmax(0,1fr);gap:16px;align-items:stretch;margin-top:16px">
+                    <div class="resource-summary">
                         <section class="panel">
                             <div class="card-header"><div><h2 class="card-title">资源标识</h2><p>{{$ctrl.kindLabel}}</p></div></div>
                             <dl>
@@ -127,7 +132,8 @@
                                 <tbody>
                                     <tr ng-repeat="server in $ctrl.resource.servers track by server.server">
                                         <td><strong>{{server.server}}</strong><br><small>{{server.datacenter || '—'}}</small><br><small class="server-engine" ng-if="server.engine">{{server.engine}}</small></td>
-                                        <td><status-tag status="server.status"></status-tag><small ng-if="server.isPromoting">PROMOTING</small></td>
+                                        <td><status-tag status="server.status"></status-tag>
+                                            <small ng-if="server.observation.reason">{{server.observation.reason}} · {{(server.observation.sampledAt | date:'HH:mm:ss') || '未上报'}}</small><small ng-if="server.isPromoting">PROMOTING</small></td>
                                         <td>{{server.isPrimary ? 'Logical Master' : 'Replica'}}<br><small>{{server.master}}</small></td>
                                         <td>{{$ctrl.bytes(server.memory)}}</td>
                                         <td>{{server.maxMemory === 0 ? 'INF.' : $ctrl.bytes(server.maxMemory)}}</td>
@@ -211,7 +217,7 @@
 
                 <section id="resource-panel-activity" role="tabpanel" aria-labelledby="resource-tab-activity" ng-show="$ctrl.activeTab === 'activity'">
                     <section class="panel">
-                        <div class="card-header"><div><h2 class="card-title">本地操作记录</h2><p>仅记录操作名称、资源标识、结果与时间，不记录表单或敏感数据。</p></div></div>
+                        <div class="card-header"><div><h2 class="card-title">本地操作记录</h2><p>仅显示本浏览器记录的操作名称、资源标识、结果与时间。</p></div></div>
                         <empty-state ng-if="!$ctrl.activities.length" icon="history" title="暂无操作记录"
                             description="此浏览器中还没有针对当前资源的写操作记录。"></empty-state>
                         <div class="data-table-scroll" ng-if="$ctrl.activities.length">
@@ -260,8 +266,8 @@
         </div>
     `;
 
-    dashboard.factory('ResourceDetailFactory', ['Api', 'Router', 'ClusterStore', 'Preferences', 'ResourceActions', 'Activity', 'Format', 'Toast', '$interval',
-        function (Api, Router, ClusterStore, Preferences, ResourceActions, Activity, Format, Toast, $interval) {
+    dashboard.factory('ResourceDetailFactory', ['Api', 'Router', 'ClusterStore', 'Preferences', 'ResourceActions', 'Activity', 'Format', 'Toast', 'VisibleTimeout',
+        function (Api, Router, ClusterStore, Preferences, ResourceActions, Activity, Format, Toast, visibleTimeout) {
             var configs = {
                 proxy: {listPage: 'proxies', listTitle: 'Proxy 列表', kindLabel: 'Codis Proxy', collection: 'proxies'},
                 group: {listPage: 'groups', listTitle: 'Group 列表', kindLabel: 'Codis Group', collection: 'groups'},
@@ -534,7 +540,10 @@
                 function loadActivities() {
                     ctrl.activities = ctrl.product ? Activity.list(ctrl.product, target()) : [];
                 }
+                var renderedAt;
                 function sync(state) {
+                    if (state && state.updatedAt && renderedAt === state.updatedAt) { return; }
+                    renderedAt = state && state.updatedAt;
                     if (destroyed || (state && state.product !== ctrl.product)) { return; }
                     ctrl.cluster = state || ClusterStore.state(ctrl.product);
                     var found = null;
@@ -568,7 +577,7 @@
                 }
                 function stopTimer() {
                     if (refreshTimer) {
-                        $interval.cancel(refreshTimer);
+                        visibleTimeout.cancel(refreshTimer);
                         refreshTimer = null;
                     }
                 }
@@ -577,7 +586,8 @@
                     if (!ctrl.autoRefresh || ctrl.activeTab !== 'monitor' || kind === 'sentinel' || !ctrl.resource || destroyed) { return; }
                     var product = ctrl.product;
                     var resourceId = ctrl.resourceId;
-                    refreshTimer = $interval(function () {
+                    refreshTimer = visibleTimeout(function () {
+                        updateTimer();
                         if (ctrl.resourceContext(product) && ctrl.resourceId === resourceId && !ctrl.cluster.refreshing && !ctrl.submitting) {
                             ClusterStore.refresh(product).then(function (state) {
                                 if (ctrl.resourceContext(product) && ctrl.resourceId === resourceId) { sync(state); }
@@ -641,11 +651,7 @@
                 };
 
                 function realMaster(group) {
-                    var address = '';
-                    (group.servers || []).forEach(function (server) {
-                        if (server.haStatus === 'real-master') { address = server.server; }
-                    });
-                    return address;
+                    return group.haMaster || '';
                 }
                 ctrl.haLabel = function (server) {
                     return {master: 'HA MASTER', 'real-master': 'REAL MASTER', 'not-master': 'NOT MASTER', replica: 'REPLICA', unknown: 'UNKNOWN'}[server.haStatus] || 'UNKNOWN';
@@ -669,8 +675,8 @@
                     var conflicts = ResourceActions.haConflicts(ctrl.cluster);
                     ResourceActions.confirmAndRun(ctrl, ctrl.product, {
                         title: 'Reinit and Start Proxy？',
-                        message: conflicts.length ? 'HA real master 与 logical master 冲突。继续 Reinit 可能按错误拓扑恢复流量，请先修复冲突。' : '将重新初始化并启动该 Proxy，现有连接可能受到影响。',
-                        details: conflicts.length ? conflicts : ctrl.resource.token,
+                        message: conflicts.length ? 'HA 主节点冲突或未知。继续 Reinit 可能按错误拓扑恢复流量，请先修复冲突。' : '将重新初始化并启动该 Proxy，现有连接可能受到影响。',
+                        details: ['Token: ' + ctrl.resource.token].concat(conflicts),
                         confirmText: conflicts.length ? '了解风险，仍要 Reinit' : '确认 Reinit', danger: conflicts.length > 0
                     }, {
                         path: '/api/topom/proxy/reinit/{xauth}/' + Api.segment(ctrl.resource.token),
@@ -682,8 +688,8 @@
                     var conflicts = ResourceActions.haConflicts(ctrl.cluster, [ctrl.resource]);
                     ResourceActions.confirmAndRun(ctrl, ctrl.product, {
                         title: 'Resync Group-' + ctrl.resource.id + '？',
-                        message: conflicts.length ? 'HA real master 与 logical master 冲突；继续可能按 logical 拓扑覆盖真实主从关系。' : '将按 Dashboard logical 拓扑重新同步该 Group。',
-                        details: conflicts.length ? conflicts : (realMaster(ctrl.resource) || '当前无 HA real-master 冲突'),
+                        message: conflicts.length ? 'HA 主节点冲突或未知；继续可能按 logical 拓扑覆盖真实主从关系。' : '将按 Dashboard logical 拓扑重新同步该 Group。',
+                        details: conflicts.length ? conflicts : (realMaster(ctrl.resource) || '未观测到 HA 主节点'),
                         confirmText: conflicts.length ? '了解风险，仍要 Resync' : '确认 Resync', danger: conflicts.length > 0
                     }, {
                         path: '/api/topom/group/resync/{xauth}/' + Api.segment(ctrl.resource.id),
@@ -695,7 +701,7 @@
                     var conflicts = ResourceActions.haConflicts(ctrl.cluster);
                     ResourceActions.confirmAndRun(ctrl, ctrl.product, {
                         title: 'Resync All Sentinels？',
-                        message: conflicts.length ? 'HA real master 与 logical master 冲突；继续可能将错误拓扑同步到全部 Sentinel。' : '将按 Dashboard 当前拓扑重新同步全部 Sentinel。',
+                        message: conflicts.length ? 'HA 主节点冲突或未知；继续可能将错误拓扑同步到全部 Sentinel。' : '将按 Dashboard 当前拓扑重新同步全部 Sentinel。',
                         details: conflicts.length ? conflicts : '全部 Sentinel',
                         confirmText: conflicts.length ? '了解风险，仍要全部同步' : '确认全部同步', danger: conflicts.length > 0
                     }, {
@@ -826,6 +832,7 @@
                 };
 
                 function activate() {
+                    renderedAt = null;
                     contextSequence++;
                     ctrl._mutationSequence = (ctrl._mutationSequence || 0) + 1;
                     stopTimer();

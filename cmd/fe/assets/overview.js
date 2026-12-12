@@ -58,7 +58,7 @@ dashboard.component('overviewPage', {
                 </section>
 
                 <div class="overview-content-grid overview-trend-grid">
-                    <chart-card title="集群 QPS 趋势" unit="次/秒" subtitle="最近采样记录，最多保留 180 个数据点"
+                    <chart-card title="集群 QPS 趋势" unit="次/秒" subtitle="{{$ctrl.qpsCaption}}"
                         on-expand="$ctrl.expandChart()">
                         <trend-chart series="$ctrl.qpsSeries" height="292" unit="次/秒"></trend-chart>
                     </chart-card>
@@ -91,7 +91,15 @@ dashboard.component('overviewPage', {
                             </button>
                         </div>
 
-                        <div class="overview-calm" ng-if="!$ctrl.issues.length">
+                        <div class="overview-calm" ng-if="!$ctrl.issues.length && !$ctrl.cluster.totals.resources">
+                            <strong>暂无可监控实例</strong>
+                            <p>请核对当前集群与资源注册情况。</p>
+                        </div>
+                        <div class="overview-calm" ng-if="!$ctrl.issues.length && $ctrl.cluster.totals.resources && $ctrl.cluster.error">
+                            <strong>最新状态未知</strong>
+                            <p>上次采样于 {{$ctrl.updatedTime}}，请重试。</p>
+                        </div>
+                        <div class="overview-calm" ng-if="!$ctrl.issues.length && $ctrl.cluster.totals.resources && !$ctrl.cluster.error">
                             <span class="overview-calm__icon" aria-hidden="true"><ui-icon name="check" size="25"></ui-icon></span>
                             <strong>运行平稳</strong>
                             <p>当前 Proxy、Group 与 Sentinel 均未发现需要处理的异常。</p>
@@ -207,11 +215,11 @@ dashboard.component('overviewPage', {
                 }
                 .overview-page .overview-primary-metric .metric-card {
                     height: 100%;
-                    min-height: 316px;
+                    min-height: 215px;
                     padding: 25px 26px;
                 }
                 .overview-page .overview-primary-metric .metric-card__value-row {
-                    min-height: 82px;
+                    min-height: 52px;
                     align-items: center;
                     margin-top: 20px;
                 }
@@ -528,11 +536,12 @@ dashboard.component('overviewPage', {
                         grid-template-columns: minmax(0, 1fr);
                     }
                     .overview-page .overview-primary-metric .metric-card {
-                        min-height: 190px;
+                        min-height: 112px;
+                        padding: 12px 16px;
                     }
                     .overview-page .overview-primary-metric .metric-card__value-row {
-                        min-height: 62px;
-                        margin-top: 10px;
+                        min-height: 38px;
+                        margin-top: 4px;
                     }
                 }
                 @media (max-width: 720px) {
@@ -541,20 +550,20 @@ dashboard.component('overviewPage', {
                         flex-wrap: wrap;
                     }
                     .overview-page .overview-secondary-metrics {
-                        grid-template-columns: minmax(0, 1fr);
+                        gap: 8px;
                     }
                     .overview-page .overview-attention {
                         min-height: 340px;
                     }
-                    .overview-page .overview-issue .status-tag {
-                        display: none;
+                    .overview-page .overview-attention {
+                        order: -1;
                     }
                 }
             </style>
         </div>
     `,
-    controller: ['Api', 'ClusterStore', 'Format', 'Preferences', 'Router', '$scope', '$timeout',
-        function (Api, ClusterStore, Format, Preferences, Router, $scope, $timeout) {
+    controller: ['Api', 'ClusterStore', 'Format', 'Preferences', 'Router', '$scope', 'VisibleTimeout',
+        function (Api, ClusterStore, Format, Preferences, Router, $scope, visibleTimeout) {
             var ctrl = this;
             var timer = null;
             var requestSequence = 0;
@@ -641,7 +650,7 @@ dashboard.component('overviewPage', {
                 var labels = {
                     HEALTHY: '健康',
                     WARNING: '警告',
-                    ERROR: '异常',
+                    ERROR: '错误',
                     TIMEOUT: '超时',
                     PENDING: '待处理'
                 };
@@ -678,7 +687,7 @@ dashboard.component('overviewPage', {
 
             function previousSampleTrend() {
                 var points = ClusterStore.history(ctrl.product, 'cluster', 'qps');
-                if (points.length < 2) {
+                if (!ctrl.cluster.comparableQps || points.length < 2) {
                     return null;
                 }
                 var current = points[points.length - 1][1];
@@ -706,7 +715,6 @@ dashboard.component('overviewPage', {
 
             function updateMetrics() {
                 var totals = ctrl.cluster.totals || {};
-                var proxyCount = (ctrl.cluster.proxies || []).length;
                 var memory = byteParts(totals.memory);
                 var resourceCount = hasNumber(totals.resources) ? Number(totals.resources) : null;
                 var issueCount = hasNumber(totals.issues) ? Number(totals.issues) : null;
@@ -716,18 +724,16 @@ dashboard.component('overviewPage', {
                 } else if (resourceCount === 0) {
                     healthCaption = '尚未发现可监控资源';
                 } else if (issueCount > 0) {
-                    healthCaption = '共 ' + numberText(resourceCount) + ' 项资源 · ' + numberText(issueCount) + ' 项异常';
+                    healthCaption = '共 ' + resourceCount + ' 个实例 · 异常 ' + totals.unhealthy + ' · 未知 ' + totals.unknown + ' · ' + issueCount + ' 条告警';
                 } else {
                     healthCaption = '共 ' + numberText(resourceCount) + ' 项资源 · 未发现异常';
                 }
                 ctrl.primaryMetric = {
                     key: 'qps',
-                    title: '总 QPS',
+                    title: ctrl.cluster.proxies.some(function (p) { return p.qps === null; }) ? 'QPS（部分）' : '总 QPS',
                     value: hasNumber(totals.qps) ? Number(totals.qps) : null,
                     unit: '次/秒',
-                    caption: hasNumber(totals.qps) ?
-                        Format.number(proxyCount) + ' 个 Proxy 聚合 · 采样 ' + (ctrl.updatedTime || '等待中') :
-                        '等待 Proxy 上报有效采样',
+                    caption: ClusterStore.coverage(ctrl.cluster, 'qps') + ' · ' + (ctrl.updatedTime || '等待中'),
                     trend: previousSampleTrend(),
                     icon: 'activity',
                     theme: 'primary'
@@ -738,7 +744,7 @@ dashboard.component('overviewPage', {
                         title: '活跃 Session',
                         value: hasNumber(totals.sessions) ? Number(totals.sessions) : null,
                         unit: '个',
-                        caption: '所有 Proxy 的当前活跃连接',
+                        caption: ClusterStore.coverage(ctrl.cluster, 'sessions'),
                         icon: 'link'
                     },
                     {
@@ -746,7 +752,7 @@ dashboard.component('overviewPage', {
                         title: 'Master 内存',
                         value: memory.value,
                         unit: memory.unit,
-                        caption: '仅汇总各 Group 的 Master 节点',
+                        caption: ClusterStore.coverage(ctrl.cluster, 'memory'),
                         icon: 'database'
                     },
                     {
@@ -754,7 +760,7 @@ dashboard.component('overviewPage', {
                         title: 'Keys',
                         value: hasNumber(totals.keys) ? Number(totals.keys) : null,
                         unit: '个',
-                        caption: '汇总各 Group Master 的数据库键',
+                        caption: ClusterStore.coverage(ctrl.cluster, 'keys'),
                         icon: 'grid'
                     },
                     {
@@ -897,13 +903,17 @@ dashboard.component('overviewPage', {
                 ctrl.description = 'Dashboard ' + dashboardAddress + ' · Coordinator ' + coordinator + coordinatorAddress;
             }
 
+            var renderedAt;
             function updateView() {
+                if (ctrl.cluster.updatedAt && renderedAt === ctrl.cluster.updatedAt) { return; }
+                renderedAt = ctrl.cluster.updatedAt;
                 ctrl.loaded = !!ctrl.cluster.updatedAt;
                 ctrl.updatedTime = ctrl.cluster.updatedAt ? Format.time(ctrl.cluster.updatedAt) : '';
                 updateDescription();
                 updateMetrics();
+                ctrl.qpsCaption = ClusterStore.coverage(ctrl.cluster, 'qps') + ' · 采样范围变化时重新绘图';
                 ctrl.qpsSeries = [{
-                    name: '集群 QPS',
+                    name: '已采集 Proxy QPS',
                     data: angular.copy(ClusterStore.history(ctrl.product, 'cluster', 'qps'))
                 }];
                 updateIssues();
@@ -912,7 +922,7 @@ dashboard.component('overviewPage', {
 
             function cancelTimer() {
                 if (timer) {
-                    $timeout.cancel(timer);
+                    visibleTimeout.cancel(timer);
                     timer = null;
                 }
             }
@@ -922,7 +932,7 @@ dashboard.component('overviewPage', {
                 if (destroyed || ctrl.paused || inFlight || !ctrl.loaded || !ctrl.product) {
                     return;
                 }
-                timer = $timeout(function () {
+                timer = visibleTimeout(function () {
                     timer = null;
                     if (!destroyed && !ctrl.paused && ctrl.product) {
                         refresh({automatic: true});
@@ -1054,7 +1064,9 @@ dashboard.component('overviewPage', {
             }
 
             ctrl.openIssue = function (issue) {
-                if (issue) {
+                if (issue && issue.type === 'sentinel' && !issue.id) {
+                    Router.go(ctrl.product, 'sentinels');
+                } else if (issue) {
                     goToDetail(issue.type, issue.id);
                 }
             };
@@ -1074,6 +1086,7 @@ dashboard.component('overviewPage', {
             };
 
             function resetForProduct() {
+                renderedAt = null;
                 cancelTimer();
                 requestSequence++;
                 inFlight = false;

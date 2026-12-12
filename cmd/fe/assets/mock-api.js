@@ -482,6 +482,11 @@ dashboard.service('MockApi', ['$q', '$timeout', '$window', function ($q, $timeou
             status: state.slotAction.disabled ? 'disabled' : (actions.length ? 'migrating' : 'idle'),
             remain: actions.length
         };
+        [raw.proxy, raw.group, raw.sentinels].forEach(function (collection) {
+            angular.forEach(collection.stats, function (wrapper) {
+                wrapper.unixtime = Math.floor(Date.now() / 1000);
+            });
+        });
         return raw;
     }
 
@@ -674,20 +679,37 @@ dashboard.service('MockApi', ['$q', '$timeout', '$window', function ($q, $timeou
     }
 
     function rebalancePlan(state) {
-        var groups = state.groups.map(function (group) { return group.id; }).sort(function (a, b) { return a - b; });
-        var plan = [];
-        for (var i = 0; i < 1024; i++) {
-            plan.push(groups.length ? groups[Math.floor(i * groups.length / 1024)] : 0);
-        }
+        ensureSlots(state);
+        var groups = state.groups.filter(function (g) { return g.servers.length; })
+            .map(function (g) { return g.id; }).sort(function (a, b) { return a - b; });
+        var plan = {};
+        if (!groups.length) { return plan; }
+        var counts = {};
+        var targets = {};
+        groups.forEach(function (id, index) {
+            counts[id] = 0;
+            targets[id] = Math.floor(state.slots.length / groups.length) + (index < state.slots.length % groups.length ? 1 : 0);
+        });
+        state.slots.forEach(function (slot) {
+            var id = slot.action && slot.action.state ? slot.action.target_id : slot.group_id;
+            counts[id] = (counts[id] || 0) + 1;
+        });
+        state.slots.forEach(function (slot) {
+            if (slot.action && slot.action.state || counts[slot.group_id] <= (targets[slot.group_id] || 0)) { return; }
+            var target = groups.find(function (id) { return counts[id] < targets[id]; });
+            if (target) {
+                counts[slot.group_id]--;
+                counts[target]++;
+                plan[slot.id] = target;
+            }
+        });
         return plan;
     }
 
     function applyRebalance(state, plan) {
-        ensureSlots(state);
-        for (var i = 0; i < 1024; i++) {
-            state.slots[i].group_id = plan[i];
-            state.slots[i].action = {};
-        }
+        Object.keys(plan).forEach(function (id) {
+            state.slots[id].action = {index: 0, state: 'pending', target_id: plan[id]};
+        });
         return plan;
     }
 
@@ -704,6 +726,9 @@ dashboard.service('MockApi', ['$q', '$timeout', '$window', function ($q, $timeou
     function replaceACL(state, data) {
         if (!data || !Array.isArray(data.users)) {
             fail(800, 'ACL update requires a users array');
+        }
+        if (data.expected_revision != null && data.expected_revision !== state.acl.revision) {
+            fail(800, 'acl revision conflict');
         }
         var previous = {};
         state.acl.users.forEach(function (user) { previous[user.name] = user; });
@@ -1394,6 +1419,9 @@ dashboard.service('MockApi', ['$q', '$timeout', '$window', function ($q, $timeou
         if (endpoint.kind === 'codis') {
             var scope = endpoint.codis_scope || 'current';
             if (scope === 'current') {
+                if (endpoint.expected_groups && !angular.equals(endpoint.expected_groups, migrationTopology(state).groups)) {
+                    fail(800, 'Codis 拓扑已变化，请重新确认');
+                }
                 return migrationStaticEndpoint(state);
             }
             return {
@@ -1870,12 +1898,15 @@ dashboard.service('MockApi', ['$q', '$timeout', '$window', function ($q, $timeou
             ['PUT', '/api/topom/slots/action/remove/{xauth}/:sid', function (p) { requireSlot(state, p.sid).action = {}; return {}; }],
             ['PUT', '/api/topom/slots/action/disabled/{xauth}/:value', function (p) { state.slotAction.disabled = flag(p.value); return {}; }],
             ['PUT', '/api/topom/slots/action/interval/{xauth}/:value', function (p) {
-                state.slotAction.interval = integer(p.value, 'slot action interval', 0);
+                state.slotAction.interval = Math.min(1000000, integer(p.value, 'slot action interval', 0));
                 return {};
             }],
             ['PUT', '/api/topom/slots/rebalance/{xauth}/:confirm', function (p) {
                 var confirmed = flag(p.confirm);
                 var plan = rebalancePlan(state);
+                if (confirmed && query.has('expected_plan') && query.get('expected_plan') !== slotPlanDigest(plan)) {
+                    fail(800, 'rebalance plan changed: preview again');
+                }
                 return confirmed ? applyRebalance(state, plan) : plan;
             }],
             ['PUT', '/api/topom/slots/assign/{xauth}/offline', function (p, body) { return assignSlots(state, body, true); }],

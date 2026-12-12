@@ -35,7 +35,7 @@ dashboard.component('qpsLimitPanel', {
                                 {{$ctrl.refreshing ? '刷新中' : '刷新'}}
                             </button>
                             <button class="button button-primary" type="button"
-                                ng-click="$ctrl.openEditor()" ng-disabled="$ctrl.refreshing || $ctrl.submitting">
+                                ng-click="$ctrl.openEditor()" ng-disabled="$ctrl.refreshing || $ctrl.submitting || $ctrl.refreshError">
                                 <ui-icon name="edit" size="16"></ui-icon>编辑限流
                             </button>
                         </div>
@@ -50,7 +50,7 @@ dashboard.component('qpsLimitPanel', {
                             <div>
                                 <span class="form-label">sync_status</span>
                                 <div><status-tag status="$ctrl.syncTone()" label="{{$ctrl.syncLabel()}}"></status-tag></div>
-                                <p class="form-hint">{{$ctrl.model.syncStatus || '—'}}</p>
+                                <p class="form-hint">{{$ctrl.refreshError ? '上次快照' : $ctrl.model.syncStatus || '—'}}</p>
                             </div>
                             <div>
                                 <span class="form-label">enabled</span>
@@ -75,7 +75,7 @@ dashboard.component('qpsLimitPanel', {
             <resource-drawer open="$ctrl.editorOpen" title="'编辑 Proxy 限流'"
                 subtitle="'保存后生成新 revision，并将配置同步到所有 Proxy'"
                 width="520" submitting="$ctrl.submitting"
-                submit-disabled="$ctrl.submitting || !$ctrl.editor" submit-label="保存并同步"
+                submit-disabled="$ctrl.submitting || !$ctrl.editor || $ctrl.refreshError || $ctrl.refreshing" submit-label="保存并同步"
                 show-submit="true" error="$ctrl.drawerError"
                 on-close="$ctrl.closeEditor()" on-submit="$ctrl.submitLimit()">
                 <div class="form-group" ng-class="{'has-error': $ctrl.fieldErrors.limit}">
@@ -179,7 +179,7 @@ dashboard.component('qpsLimitPanel', {
                         key: 'sync',
                         title: '同步状态',
                         value: ctrl.syncLabel(),
-                        caption: ctrl.model.syncStatus || '—',
+                        caption: ctrl.refreshError ? '当前为上次快照' : ctrl.model.syncStatus || '—',
                         icon: 'refresh',
                         theme: 'neutral'
                     }
@@ -198,6 +198,7 @@ dashboard.component('qpsLimitPanel', {
             };
 
             ctrl.syncLabel = function () {
+                if (ctrl.refreshError) { return '同步状态未知'; }
                 var status = ctrl.model.syncStatus;
                 if (status === 'ready') { return '已同步'; }
                 if (status === 'not_configured') { return '未配置'; }
@@ -206,6 +207,7 @@ dashboard.component('qpsLimitPanel', {
             };
 
             ctrl.syncTone = function () {
+                if (ctrl.refreshError) { return 'warning'; }
                 var status = ctrl.model.syncStatus;
                 if (status === 'ready') { return 'success'; }
                 if (status && status.indexOf('proxy_sync_failed:') === 0) { return 'error'; }
@@ -214,12 +216,13 @@ dashboard.component('qpsLimitPanel', {
             };
 
             ctrl.expectedSyncText = function () {
+                if (ctrl.refreshError) { return '回读失败，请刷新配置后核对限流值和同步状态。'; }
                 var status = ctrl.model.syncStatus;
                 if (status === 'ready') {
                     return '当前 revision 已应用到所有可用 Proxy；下次保存后将生成新版本并重新同步。';
                 }
                 if (status && status.indexOf('proxy_sync_failed:') === 0) {
-                    return '部分 Proxy 尚未应用当前 revision，可通过刷新重新探测，或重新保存以触发同步。';
+                    return '部分 Proxy 尚未应用当前 revision，刷新可查看状态，重新保存将生成新版本并再次同步。';
                 }
                 if (status === 'not_configured') {
                     return '当前尚无已保存配置；首次保存后将生成 revision 并同步到所有 Proxy。';
@@ -269,7 +272,6 @@ dashboard.component('qpsLimitPanel', {
                 var hadData = ctrl.loaded;
                 ctrl.initialLoading = !hadData;
                 ctrl.refreshing = hadData;
-                ctrl.refreshError = '';
                 if (!hadData) {
                     ctrl.loadError = '';
                     ctrl.refreshFeedback = '';
@@ -294,6 +296,7 @@ dashboard.component('qpsLimitPanel', {
                     var message = Api.errorMessage(response);
                     if (ctrl.loaded) {
                         ctrl.refreshError = message;
+                        updateMetrics();
                         ctrl.refreshFeedback = (options.manual ? '手动' : '后台') + '刷新失败，已保留原配置';
                         if (options.manual) { Toast.error(message); }
                     } else {
@@ -313,6 +316,7 @@ dashboard.component('qpsLimitPanel', {
             };
 
             ctrl.retry = function () {
+                if (ctrl.submitting || ctrl.refreshing) { return; }
                 return load({manual: true, background: ctrl.loaded});
             };
 
@@ -345,7 +349,7 @@ dashboard.component('qpsLimitPanel', {
             };
 
             ctrl.submitLimit = function () {
-                if (ctrl.submitting || destroyed || !ctrl.editor) { return; }
+                if (ctrl.submitting || ctrl.refreshError || ctrl.refreshing || destroyed || !ctrl.editor) { return; }
                 var limit = parseLimitText(ctrl.editor.limitText);
                 if (limit === null) {
                     ctrl.fieldErrors.limit = '请输入 0 到 ' + Format.number(maxSafeInteger) + ' 之间的非负安全整数';
@@ -359,18 +363,24 @@ dashboard.component('qpsLimitPanel', {
                 ctrl.fieldErrors = {};
                 ctrl.drawerError = '';
 
-                Api.request('PUT', product, '/api/topom/proxy/qps-limit/{xauth}', {limit: limit}).then(function () {
+                var revision = ctrl.model.revision;
+                return Api.request('PUT', product, '/api/topom/proxy/qps-limit/{xauth}', {limit: limit}).then(function () {
                     if (destroyed || sequence !== mutationSequence || product !== ctrl.product) { return; }
                     ctrl.editorOpen = false;
                     scrubEditor();
                     ctrl.drawerError = '';
                     Toast.success('Proxy 限流已保存，正在刷新配置与同步状态');
-                    load({background: true, afterSave: true});
+                    return load({background: true, afterSave: true});
                 }).catch(function (response) {
                     if (destroyed || sequence !== mutationSequence || product !== ctrl.product) { return; }
                     var message = Api.errorMessage(response);
-                    ctrl.drawerError = message;
-                    ctrl.fieldErrors.limit = message;
+                    return load({background: true}).then(function () {
+                        if (destroyed || sequence !== mutationSequence || product !== ctrl.product) { return; }
+                        var result = ctrl.refreshError ? '回读失败，结果未知，请关闭后刷新。' :
+                            '当前配置 #' + ctrl.model.revision + ' · ' + ctrl.model.limit + ' QPS · ' + ctrl.syncLabel() +
+                            (ctrl.model.revision === revision ? '。版本未变化。' : '。版本已更新，重新保存会生成新版本。');
+                        ctrl.drawerError = result + ' ' + message;
+                    });
                 }).finally(function () {
                     if (destroyed || sequence !== mutationSequence || product !== ctrl.product) { return; }
                     ctrl.submitting = false;
@@ -419,7 +429,7 @@ dashboard.component('qpsLimitPanel', {
             };
 
             $scope.$on('cluster:refreshRequested', function (event, payload) {
-                if (!destroyed && payload && payload.product === ctrl.product) {
+                if (!destroyed && !ctrl.submitting && !ctrl.refreshing && payload && payload.product === ctrl.product) {
                     load({background: true});
                 }
             });

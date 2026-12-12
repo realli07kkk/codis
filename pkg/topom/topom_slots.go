@@ -5,6 +5,8 @@ package topom
 
 import (
 	"cmp"
+	"crypto/sha256"
+	"fmt"
 	"slices"
 	"sort"
 
@@ -530,6 +532,21 @@ func (s *Topom) SlotsAssignOffline(slots []*models.SlotMapping) error {
 }
 
 func (s *Topom) SlotsRebalance(confirm bool) (map[int]int, error) {
+	return s.slotsRebalance(confirm, "")
+}
+
+// 与 FE 按 slot 编号升序计算同一摘要，不依赖 JSON 的键顺序。
+func slotPlanDigest(plans map[int]int) string {
+	h := sha256.New()
+	for sid := 0; sid < MaxSlotNum; sid++ {
+		if gid, ok := plans[sid]; ok {
+			fmt.Fprintf(h, "%d=%d\n", sid, gid)
+		}
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+func (s *Topom) slotsRebalance(confirm bool, expected string) (map[int]int, error) {
 	s.topoWriteMu.Lock()
 	defer s.topoWriteMu.Unlock()
 	s.mu.Lock()
@@ -691,6 +708,9 @@ func (s *Topom) SlotsRebalance(confirm bool) (map[int]int, error) {
 
 	if !confirm {
 		return plans, nil
+	}
+	if expected != "" && expected != slotPlanDigest(plans) {
+		return nil, errors.New("rebalance plan changed: preview again")
 	}
 
 	var slotIds []int

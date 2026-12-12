@@ -7,7 +7,7 @@ dashboard.component('migrationPage', {
     template: `
         <div class="migration-page">
             <page-header title="数据迁移"
-                description="基于 RedisShake 内核，支持单机 Redis / 集群 Redis / Codis 之间迁入迁出，并跟踪全量、增量与 SCAN 任务的阶段、进度和运行日志。">
+                description="在 Redis、Redis Cluster 与 Codis 之间迁移数据，跟踪任务进度与日志。">
                 <button type="button" class="button button-primary" ng-click="$ctrl.newTask()"
                     ng-disabled="$ctrl.submitting || $ctrl.actionSubmitting || $ctrl.confirming || $ctrl.featureDisabled">
                     <ui-icon name="plus" size="16"></ui-icon>
@@ -82,7 +82,6 @@ dashboard.component('migrationPage', {
                             <ui-icon class="filter-select__leading" name="filter" size="15"></ui-icon>
                             <select ng-model="$ctrl.filters.status" ng-change="$ctrl.filtersChanged()"
                                 ng-options="option.value as option.label for option in $ctrl.statusOptions" aria-label="状态筛选">
-                                <option value="">全部状态</option>
                             </select>
                             <ui-icon class="filter-select__trailing" name="chevron-down" size="13"></ui-icon>
                         </label>
@@ -148,6 +147,7 @@ dashboard.component('migrationPage', {
                             </div>
                             <ui-icon name="refresh" size="16" class="is-spinning" ng-if="$ctrl.detailRefreshing"></ui-icon>
                         </div>
+                        <p class="inline-alert inline-alert--error" ng-if="$ctrl.detailJob.abnormalStop">任务异常停止，请检查退出码、错误信息和日志，核对目标数据。</p>
                         <p class="inline-alert inline-alert--error" ng-if="$ctrl.detailJob.stats.stale">状态采集失败，当前进度已过期。请勿切流。</p>
                         <p class="inline-alert inline-alert--error" ng-if="$ctrl.detailJob.stats.extra_keys">启动检查发现目标范围内有 {{$ctrl.detailJob.stats.extra_keys}} 个额外 key。请核对残留数据，或改用空目标重建任务。</p>
                         <dl class="key-value-grid">
@@ -157,7 +157,8 @@ dashboard.component('migrationPage', {
                             <div class="key-value-item">
                                 <dt>写入进度 · consistent</dt>
                                 <dd>
-                                    <status-tag status="$ctrl.detailJob.stats.consistent ? 'succeeded' : 'pending'"
+                                    <status-tag ng-if="$ctrl.detailJob.stats.stale" status="'warning'" label="采样过期"></status-tag>
+                                    <status-tag ng-if="!$ctrl.detailJob.stats.stale" status="$ctrl.detailJob.stats.consistent ? 'succeeded' : 'pending'"
                                         label="{{$ctrl.detailJob.stats.consistent ? '已追平 (consistent)' : '尚未追平'}}"></status-tag>
                                 </dd>
                             </div>
@@ -165,11 +166,11 @@ dashboard.component('migrationPage', {
                         <div class="form-grid" style="margin-top:14px">
                             <div class="form-group">
                                 <span class="form-label">reader · 原始状态</span>
-                                <pre class="code-block" style="max-height:220px;">{{$ctrl.prettyJson($ctrl.detailJob.reader)}}</pre>
+                                <pre class="code-block" style="max-height:220px;">{{$ctrl.readerJson}}</pre>
                             </div>
                             <div class="form-group">
                                 <span class="form-label">writer · 原始状态</span>
-                                <pre class="code-block" style="max-height:220px;">{{$ctrl.prettyJson($ctrl.detailJob.writer)}}</pre>
+                                <pre class="code-block" style="max-height:220px;">{{$ctrl.writerJson}}</pre>
                             </div>
                         </div>
                     </section>
@@ -191,10 +192,12 @@ dashboard.component('migrationPage', {
                             </div>
                             <div class="card-actions">
                                 <span class="form-hint" ng-if="$ctrl.logUpdatedAt">{{$ctrl.dateText($ctrl.logUpdatedAt, true)}}</span>
+                                <button type="button" class="button button-secondary" ng-if="$ctrl.logStart > 0"
+                                    ng-click="$ctrl.previousLog()" ng-disabled="$ctrl.logLoading">上一段</button>
                                 <button type="button" class="button button-secondary" ng-click="$ctrl.refreshLog()"
                                     ng-disabled="$ctrl.logLoading">
                                     <ui-icon name="refresh" size="15" ng-class="{'is-spinning': $ctrl.logLoading}"></ui-icon>
-                                    <span>{{$ctrl.logLoading ? '读取中' : '刷新日志'}}</span>
+                                    <span>{{$ctrl.logLoading ? '读取中' : ($ctrl.logHistory ? '返回最新日志' : '刷新日志')}}</span>
                                 </button>
                             </div>
                         </div>
@@ -204,7 +207,7 @@ dashboard.component('migrationPage', {
                         </div>
                         <pre class="code-block" ng-if="$ctrl.logText"
                             style="max-height:320px;white-space:pre-wrap;">{{$ctrl.logText}}</pre>
-                        <p class="form-hint" ng-if="$ctrl.logTrimmed">日志较长，仅保留最近 256KB。</p>
+                        <p class="form-hint" ng-if="$ctrl.logStart || $ctrl.logHistory">从字节 {{$ctrl.logStart}} 开始 · {{$ctrl.logHistory ? '正在查阅历史，已暂停跟随' : '最多保留最近 256 KiB'}}</p>
                         <p class="form-hint" ng-if="!$ctrl.logText && !$ctrl.logError">日志文件暂时没有内容。</p>
                     </section>
                 </div>
@@ -396,6 +399,8 @@ dashboard.component('migrationPage', {
                     <div>
                         <strong>{{$ctrl.topologyTitle()}}</strong>
                         <p>{{$ctrl.topologySummary()}}</p>
+                        <button type="button" class="text-button" ng-click="$ctrl.reloadTopology()"
+                            ng-disabled="$ctrl.topologyLoading || $ctrl.submitting || $ctrl.confirming">重新读取拓扑</button>
                     </div>
                 </div>
 
@@ -484,7 +489,7 @@ dashboard.component('migrationPage', {
                             <label class="form-hint" for="migration-empty-db">
                                 <input id="migration-empty-db" type="checkbox"
                                     ng-model="$ctrl.editor.emptyDbBeforeSync" ng-disabled="$ctrl.submitting">
-                                empty_db_before_sync · 同步前清空目标端数据库
+                                empty_db_before_sync · 全量暂存并检查通过后清空目标端全部 DB
                             </label>
                         </div>
                     </div>
@@ -499,11 +504,12 @@ dashboard.component('migrationPage', {
             </resource-drawer>
         </div>
     `,
-    controller: ['Api', 'Activity', 'Confirm', 'Format', 'Preferences', 'Toast', '$scope', '$timeout',
-        function (Api, Activity, Confirm, Format, Preferences, Toast, $scope, $timeout) {
+    controller: ['Api', 'Activity', 'Confirm', 'Format', 'Preferences', 'Toast', '$scope', 'VisibleTimeout',
+        function (Api, Activity, Confirm, Format, Preferences, Toast, $scope, visibleTimeout) {
             var ctrl = this;
             var terminalStates = {succeeded: true, failed: true, stopped: true};
             var baseStatusOptions = [
+                {value: '', label: '全部状态'},
                 {value: 'pending', label: '等待处理 · pending'},
                 {value: 'starting', label: '启动中 · starting'},
                 {value: 'running', label: '运行中 · running'},
@@ -533,7 +539,9 @@ dashboard.component('migrationPage', {
                 skip: '跳过已存在的 key（skip）',
                 panic: '遇到同名 key 失败（panic）'
             };
-            var maxLogBytes = 262144;
+            var logPageBytes = 65536;
+            var logBlocks = [];
+            var logFailures = 0;
             var destroyed = false;
             var activated = false;
             var loadSequence = 0;
@@ -611,7 +619,7 @@ dashboard.component('migrationPage', {
             ctrl.logFile = '';
             ctrl.logError = '';
             ctrl.logLoading = false;
-            ctrl.logTrimmed = false;
+            ctrl.logStart = 0;
             ctrl.logUpdatedAt = null;
             ctrl.columns = buildColumns();
             ctrl.dateText = dateText;
@@ -683,7 +691,7 @@ dashboard.component('migrationPage', {
                 }
                 var shards = angular.isArray(endpoint.shards) ? endpoint.shards : [];
                 if (shards.length) {
-                    return label + ' · ' + shards.length + ' 个分片';
+                    return (shards[0].address || label) + ' · ' + shards.length + ' 个分片';
                 }
                 return label;
             }
@@ -729,13 +737,20 @@ dashboard.component('migrationPage', {
                 job.phase = hasValue(raw.phase) ? String(raw.phase) : '';
                 job.phaseDisplay = phaseLabel(job.phase);
                 job.stats = angular.isObject(raw.stats) ? angular.extend({}, raw.stats) : {};
+                job.abnormalStop = job.state === 'stopped' && (!!raw.error || Number(raw.exit_code || 0) !== 0);
+                var warnings = [];
+                if (job.abnormalStop) { warnings.push('异常停止 ' + display(raw.exit_code)); }
+                if (job.stats.stale) { warnings.push('采样过期'); }
+                if (job.stats.extra_keys) { warnings.push('额外键 ' + job.stats.extra_keys); }
+                if (job.stats.pending_entries) { warnings.push('待确认 ' + job.stats.pending_entries); }
+                if (warnings.length) { job.phaseDisplay = warnings.join(' · ') + ' · ' + job.phaseDisplay; }
                 job.source = raw.source || null;
                 job.target = raw.target || null;
                 job.sourceDisplay = endpointText(raw.source);
                 job.targetDisplay = endpointText(raw.target);
-                job.writeCount = hasValue(job.stats.write_count) ? Number(job.stats.write_count) : null;
-                job.writeOpsDisplay = hasValue(job.stats.write_ops) ? Format.number(job.stats.write_ops, 1) : '—';
-                job.lagDisplay = job.mode === 'sync' && hasValue(job.stats.aof_lag_bytes) ?
+                job.writeCount = !job.stats.stale && hasValue(job.stats.write_count) ? Number(job.stats.write_count) : null;
+                job.writeOpsDisplay = !job.stats.stale && hasValue(job.stats.write_ops) ? Format.number(job.stats.write_ops, 1) : '—';
+                job.lagDisplay = !job.stats.stale && job.mode === 'sync' && hasValue(job.stats.aof_lag_bytes) ?
                     Format.bytes(job.stats.aof_lag_bytes) : '—';
                 job.consoleTail = hasText(raw.console_tail) ? String(raw.console_tail) : '';
                 job.searchText = [
@@ -759,28 +774,31 @@ dashboard.component('migrationPage', {
 
             function buildColumns() {
                 return [
-                    {key: 'nameDisplay', label: '名称', type: 'link', sortable: true, width: 240},
-                    {key: 'sourceDisplay', label: '源端', sortable: false, width: 200},
-                    {key: 'targetDisplay', label: '目标端', sortable: false, width: 200},
-                    {key: 'modeDisplay', label: '模式', sortable: true, width: 120},
+                    {key: 'nameDisplay', label: '名称', type: 'link', sortable: true, width: 165},
                     {key: 'state', label: '状态', type: 'status', sortable: true, width: 120},
-                    {key: 'phaseDisplay', label: '阶段', sortable: false, width: 130},
-                    {key: 'writeCount', label: '写入条目', type: 'number', sortable: true, width: 130},
-                    {key: 'writeOpsDisplay', label: '写入 QPS', numeric: true, sortable: false, width: 110},
+                    {key: 'phaseDisplay', label: '阶段与告警', sortable: false, width: 180},
                     {key: 'lagDisplay', label: '延迟', numeric: true, sortable: false, width: 110},
-                    {key: 'created_at', label: '创建时间', type: 'date', sortable: true, width: 155},
+                    {key: 'writeOpsDisplay', label: '写入 QPS', numeric: true, sortable: false, optional: true, width: 110},
+                    {key: 'writeCount', label: '写入条目', type: 'number', sortable: true, optional: true, width: 130},
+                    {key: 'sourceDisplay', label: '源端', sortable: false, optional: true, width: 200},
+                    {key: 'targetDisplay', label: '目标端', sortable: false, width: 200},
+                    {key: 'modeDisplay', label: '模式', sortable: true, optional: true, width: 120},
+                    {key: 'created_at', label: '创建时间', type: 'date', sortable: true, optional: true, width: 155},
                     {key: 'actions', label: '操作', type: 'actions', width: 200, actions: rowActions}
                 ];
             }
 
             function updateMetrics() {
                 var running = 0;
+                var stopped = 0;
                 var completed = 0;
                 var failed = 0;
                 ctrl.jobs.forEach(function (job) {
                     if (job.state === 'pending' || job.state === 'starting' || job.state === 'running') {
                         running++;
-                    } else if (job.state === 'succeeded' || job.state === 'stopped') {
+                    } else if (job.state === 'stopped') {
+                        stopped++;
+                    } else if (job.state === 'succeeded') {
                         completed++;
                     } else if (job.state === 'failed') {
                         failed++;
@@ -788,9 +806,10 @@ dashboard.component('migrationPage', {
                 });
                 ctrl.metrics = [
                     {key: 'total', title: '任务总数', value: ctrl.jobs.length, caption: '当前集群的全部数据迁移任务', icon: 'link'},
-                    {key: 'running', title: '运行中', value: running, caption: 'pending + starting + running', icon: 'activity', theme: running ? 'primary' : 'neutral'},
-                    {key: 'completed', title: '已完成', value: completed, caption: 'succeeded + stopped', icon: 'check'},
-                    {key: 'failed', title: '失败', value: failed, caption: 'state = failed', icon: 'alert', status: failed ? 'WARNING' : ''}
+                    {key: 'running', title: '运行中', value: running, caption: '含等待与启动中', icon: 'activity', theme: running ? 'primary' : 'neutral'},
+                    {key: 'completed', title: '已完成', value: completed, caption: '仅统计成功任务', icon: 'check'},
+                    {key: 'stopped', title: '已停止', value: stopped, caption: '请核对退出码与数据', icon: 'stop'},
+                    {key: 'failed', title: '失败', value: failed, caption: failed ? '请检查任务日志' : '无失败任务', icon: 'alert'}
                 ];
             }
 
@@ -914,7 +933,9 @@ dashboard.component('migrationPage', {
                 if (mode === 'rdb') {
                     return '只导入 RDB 快照，不追 AOF 增量；适合离线一次性迁移。';
                 }
-                return '先同步 RDB，再持续同步增量。重建任务不会清理目标端多余的 key。切流前请停写、正常停止任务，并核对退出码与数据。';
+                return '先同步 RDB，再持续同步增量。' +
+                    (ctrl.editor && ctrl.editor.emptyDbBeforeSync ? '暂存与检查通过后会清空目标端全部 DB。' : '默认保留目标端多余的 key。') +
+                    '切流前请停写、正常停止任务，并核对退出码与数据。';
             };
 
             ctrl.modeChanged = function () {
@@ -923,14 +944,14 @@ dashboard.component('migrationPage', {
 
             function stopPolling() {
                 if (pollTimer !== null) {
-                    $timeout.cancel(pollTimer);
+                    visibleTimeout.cancel(pollTimer);
                     pollTimer = null;
                 }
             }
 
             function stopLogPolling() {
                 if (logPollTimer !== null) {
-                    $timeout.cancel(logPollTimer);
+                    visibleTimeout.cancel(logPollTimer);
                     logPollTimer = null;
                 }
             }
@@ -949,7 +970,7 @@ dashboard.component('migrationPage', {
                     ctrl.featureDisabled || !hasActiveJobs()) {
                     return;
                 }
-                pollTimer = $timeout(function () {
+                pollTimer = visibleTimeout(function () {
                     pollTimer = null;
                     if (!destroyed && !busy()) {
                         loadJobs({background: true, poll: true});
@@ -1169,6 +1190,8 @@ dashboard.component('migrationPage', {
                 var stats = job.stats || {};
                 var source = job.source || {};
                 var target = job.target || {};
+                ctrl.readerJson = prettyJson(job.reader);
+                ctrl.writerJson = prettyJson(job.writer);
                 ctrl.detailFields = [
                     {key: 'id', label: '任务 ID · id', value: display(job.id)},
                     {key: 'name', label: '名称 · name', value: display(job.name)},
@@ -1203,7 +1226,10 @@ dashboard.component('migrationPage', {
                     {key: 'console', label: '控制台输出 · console_file', value: display(job.console_file)},
                     {key: 'error', label: '错误 · error', value: display(job.error)}
                 ];
-                ctrl.progressFields = [
+                ctrl.progressFields = stats.stale ? [
+                    {key: 'last', label: '任务更新时间', value: dateText(job.updated_at, true)},
+                    {key: 'progress', label: '当前统计', value: '采样过期，无法确认'}
+                ] : [
                     {key: 'read-count', label: '读取条目 · read_count', value: Format.number(stats.read_count)},
                     {key: 'pending', label: '待确认条目 · pending_entries', value: Format.number(stats.pending_entries || 0)},
                     {key: 'write-count', label: '已提交条目 · write_count', value: Format.number(stats.write_count)},
@@ -1216,13 +1242,13 @@ dashboard.component('migrationPage', {
                 ];
             }
 
-            ctrl.prettyJson = function (value) {
+            function prettyJson(value) {
                 if (!hasValue(value)) {
                     return '—';
                 }
                 var json = angular.toJson(value, 2);
                 return hasText(json) ? json : '—';
-            };
+            }
 
             ctrl.hasConsoleTail = function () {
                 return !!(ctrl.detailJob && hasText(ctrl.detailJob.console_tail));
@@ -1252,115 +1278,75 @@ dashboard.component('migrationPage', {
                 ctrl.logFile = '';
                 ctrl.logError = '';
                 ctrl.logLoading = false;
-                ctrl.logTrimmed = false;
+                ctrl.logHistory = false;
+                ctrl.logStart = logFailures = 0;
+                logBlocks = [];
                 ctrl.logUpdatedAt = null;
             }
 
             function scheduleNextLogPoll() {
                 stopLogPolling();
-                if (destroyed || !ctrl.detailOpen || !ctrl.activeDetailId) {
-                    return;
-                }
-                logPollTimer = $timeout(function () {
+                if (destroyed || !ctrl.detailOpen || !ctrl.activeDetailId || ctrl.logHistory ||
+                    isTerminal(ctrl.detailJob.state) || logFailures >= 4) { return; }
+                logPollTimer = visibleTimeout(function () {
                     logPollTimer = null;
-                    if (!destroyed && ctrl.detailOpen && ctrl.activeDetailId && !ctrl.logLoading) {
-                        loadLog({poll: true});
-                    }
-                }, 2000);
+                    loadLog();
+                }, 2000 * Math.pow(2, logFailures));
             }
 
             function loadLog(options) {
                 options = options || {};
                 var product = ctrl.product;
                 var id = ctrl.activeDetailId;
-                if (!product || !id || destroyed || !ctrl.detailOpen || ctrl.logLoading) {
-                    return;
-                }
-                if (options.reset) {
-                    ctrl.logText = '';
-                    ctrl.logFile = '';
-                    ctrl.logTrimmed = false;
-                    logNextOffset = 0;
-                }
+                if (!product || !id || destroyed || !ctrl.detailOpen || ctrl.logLoading) { return; }
                 var sequence = ++logSequence;
-                var fileSwitched = false;
+                var offset = options.history ? Math.max(0, ctrl.logStart - logPageBytes) :
+                    (options.reset ? 0 : logNextOffset);
+                var length = options.history ? ctrl.logStart - offset : logPageBytes;
                 ctrl.logLoading = true;
                 ctrl.logError = '';
                 stopLogPolling();
-                return Api.request('GET', product, '/api/topom/data-migration/log/{xauth}/' + Api.segment(id) +
-                    '?offset=' + logNextOffset + '&max_bytes=65536').then(function (data) {
-                    if (!currentLog(product, sequence, id)) {
-                        return;
-                    }
-                    data = data || {};
-                    var file = hasText(data.file) ? String(data.file) : '';
-                    if (file && ctrl.logFile && file !== ctrl.logFile) {
-                        // 服务端优先读 shake.log，尚未创建时回退 console.log。文件切换后上一页的
-                        // next_offset 属于另一个文件，这一页必须丢弃：清空已显示文本，offset
-                        // 归零后立即从新文件头部重读（清除而不是保留，与 offset=0 整页覆盖一致）。
-                        fileSwitched = true;
-                        ctrl.logText = '';
-                        ctrl.logTrimmed = false;
-                        ctrl.logFile = file;
-                        logNextOffset = 0;
-                        return;
-                    }
-                    if (file) {
-                        ctrl.logFile = file;
-                    }
-                    var text = hasText(data.text) ? String(data.text) : '';
-                    var offset = Number(data.offset);
-                    // 服务端从头重放（offset=0 或与预期不一致）时覆盖，否则按 offset 增量追加。
-                    if (!text) {
-                        // 没有新增内容。
-                    } else if (!ctrl.logText || !isFinite(offset) || offset === 0) {
-                        ctrl.logText = text;
-                    } else if (offset === logNextOffset) {
-                        ctrl.logText += text;
-                    } else {
-                        ctrl.logText = text;
-                    }
-                    if (ctrl.logText.length > maxLogBytes) {
-                        ctrl.logText = ctrl.logText.slice(ctrl.logText.length - maxLogBytes);
-                        ctrl.logTrimmed = true;
-                    }
-                    var nextOffset = Number(data.next_offset);
-                    if (isFinite(nextOffset) && nextOffset >= 0) {
-                        logNextOffset = nextOffset;
-                    } else if (isFinite(offset) && offset >= 0) {
-                        logNextOffset = offset + text.length;
-                    } else {
-                        logNextOffset = ctrl.logText.length;
-                    }
-                    ctrl.logUpdatedAt = new Date();
-                    if (options.manual) {
-                        Toast.success('运行日志已刷新');
-                    }
-                }).catch(function (response) {
-                    if (!currentLog(product, sequence, id)) {
-                        return;
-                    }
+                var path = '/api/topom/data-migration/log/{xauth}/' + Api.segment(id);
+
+                // 首次读取或追加速度过快时直接跳到文件尾，旧页按需读取。
+                function read(start, size, retry) {
+                    return Api.request('GET', product, path + '?offset=' + start + '&max_bytes=' + size).then(function (data) {
+                        if (!currentLog(product, sequence, id)) { return; }
+                        var switched = ctrl.logFile && data.file && data.file !== ctrl.logFile;
+                        var history = !!options.history && !switched && data.offset === start;
+                        var end = Number(data.next_offset) || 0;
+                        var fileSize = Number(data.size) || 0;
+                        if (!history && retry && (switched || (data.truncated && fileSize > end))) {
+                            return read(Math.max(0, fileSize - logPageBytes), logPageBytes, false);
+                        }
+                        var actual = Number(data.offset) || 0;
+                        if (history || switched || options.reset || !actual || actual !== logNextOffset) { logBlocks = []; }
+                        if (data.text) { logBlocks.push({offset: actual, text: data.text}); }
+                        while (logBlocks.length > 1 && end - logBlocks[0].offset > 4 * logPageBytes) { logBlocks.shift(); }
+                        if (!logBlocks.length || data.text) {
+                            ctrl.logText = logBlocks.map(function (block) { return block.text; }).join('');
+                        }
+                        ctrl.logStart = logBlocks.length ? logBlocks[0].offset : actual;
+                        ctrl.logFile = data.file || '';
+                        ctrl.logHistory = history;
+                        logNextOffset = end;
+                        logFailures = 0;
+                        ctrl.logUpdatedAt = new Date();
+                    });
+                }
+                return read(offset, length, true).catch(function (response) {
+                    if (!currentLog(product, sequence, id)) { return; }
+                    logFailures++;
                     ctrl.logError = Api.errorMessage(response);
-                    if (options.manual) {
-                        Toast.error(ctrl.logError);
-                    }
                 }).finally(function () {
-                    if (!currentLog(product, sequence, id)) {
-                        return;
-                    }
+                    if (!currentLog(product, sequence, id)) { return; }
                     ctrl.logLoading = false;
-                    if (fileSwitched) {
-                        // 丢弃跨文件的那一页后立刻从新文件头部重读，而不是等下一轮 2 秒轮询。
-                        loadLog();
-                        return;
-                    }
                     scheduleNextLogPoll();
                 });
             }
 
-            ctrl.refreshLog = function () {
-                return loadLog({manual: true, reset: true});
-            };
+            ctrl.previousLog = function () { return loadLog({history: true}); };
+            ctrl.refreshLog = function () { return loadLog({reset: true}); };
 
             ctrl.openDetail = function (row) {
                 if (!row) {
@@ -1424,7 +1410,10 @@ dashboard.component('migrationPage', {
             ctrl.sameEndpointAddress = sameEndpointAddress;
 
             ctrl.submitBlocked = function () {
-                return targetTopologyBlocked() || sameEndpointAddress();
+                var t = ctrl.topology;
+                return targetTopologyBlocked() || sameEndpointAddress() || (needsTopology() &&
+                    (ctrl.topologyLoading || !t || !t.groups || !t.groups.length || t.slot_actions > 0 ||
+                        t.online === false || t.groups.some(function (group) { return !group.master; })));
             };
 
             ctrl.topologyVisible = function () {
@@ -1453,7 +1442,7 @@ dashboard.component('migrationPage', {
                     return '正在调用 topology/codis 接口读取 Group 与 slot 分配情况…';
                 }
                 if (ctrl.topologyError) {
-                    return ctrl.topologyError + '；Codis 端点可能仍可用，但需要人工确认拓扑。';
+                    return ctrl.topologyError + '。请重新读取拓扑后再提交。';
                 }
                 if (!ctrl.topology) {
                     return '尚未读取当前集群拓扑。';
@@ -1512,6 +1501,8 @@ dashboard.component('migrationPage', {
                     ctrl.topologyLoading = false;
                 });
             }
+
+            ctrl.reloadTopology = loadTopology;
 
             function ensureTopology() {
                 if (!needsTopology() || ctrl.topologyLoading) {
@@ -1795,7 +1786,7 @@ dashboard.component('migrationPage', {
 
             function endpointBody(endpoint) {
                 if (endpoint && endpoint.kind === 'codis' && endpoint.codis_scope === 'current') {
-                    return {kind: 'codis', codis_scope: 'current'};
+                    return {kind: 'codis', codis_scope: 'current', expected_groups: angular.copy(ctrl.topology.groups)};
                 }
                 return endpoint;
             }
@@ -1806,9 +1797,15 @@ dashboard.component('migrationPage', {
                 }
                 if (endpoint.kind === 'codis') {
                     if (endpoint.codis_scope === 'manual') {
-                        return 'Codis 集群（手动分片） · ' + (endpoint.shards || []).length + ' 个分片';
+                        return 'Codis 手动分片\n' + endpoint.shards.map(function (shard) {
+                            return '  ' + shard.address + (hasValue(shard.slot_start) ?
+                                ' · Slots ' + shard.slot_start + '-' + shard.slot_end : '');
+                        }).join('\n');
                     }
-                    return 'Codis 集群（当前集群拓扑）';
+                    return 'Codis ' + ctrl.product + '\n' + endpoint.expected_groups.map(function (group) {
+                        var ranges = (group.slots || []).map(function (range) { return range.start + '-' + range.end; });
+                        return '  Group-' + group.group_id + ' · ' + group.master + ' · Slots ' + ranges.join(', ');
+                    }).join('\n');
                 }
                 return kindLabel(endpoint.kind) + ' · ' + display(endpoint.address);
             }
@@ -1863,6 +1860,7 @@ dashboard.component('migrationPage', {
                 if (busy() || destroyed || !ctrl.editor) {
                     return;
                 }
+                if (ctrl.submitBlocked()) { return; }
                 var value = validateEditor();
                 if (!value) {
                     return;
@@ -1877,14 +1875,19 @@ dashboard.component('migrationPage', {
                     'restore_behavior: ' + value.restoreBehavior,
                     'empty_db_before_sync: ' + (value.emptyDbBeforeSync ? 'true' : 'false')
                 ];
+                Object.keys(value.filter).forEach(function (key) {
+                    if (value.filter[key].length) { details.push(key + ' · ' + value.filter[key].join(', ')); }
+                });
                 if (value.emptyDbBeforeSync) {
-                    details.push('警告：全量数据将先暂存到磁盘，检查通过后执行 FLUSHALL，清空所有目标分片的全部数据库。');
+                    details.push('警告：全量数据将先暂存到磁盘，检查通过后执行 FLUSHALL，清空所有目标分片的全部数据库，包括过滤范围外的键。');
                 }
                 return confirmOperation({
                     title: '确认创建数据迁移任务？',
-                    message: '任务创建后会立即启动 RedisShake Worker 并开始向目标端写入数据，请确认源端与目标端无误。',
+                    message: value.emptyDbBeforeSync ?
+                        '暂存和检查通过后将先清空下列目标的所有 DB，过滤条件无法保护已有数据。请核对目标和备份。' :
+                        '任务创建后将启动 RedisShake Worker，请确认源端与目标端无误。',
                     details: details,
-                    confirmText: '确认创建并开始迁移',
+                    confirmText: value.emptyDbBeforeSync ? '确认清空目标并迁移' : '确认创建并开始迁移',
                     danger: true
                 }, function (product) {
                     var sequence = ++mutationSequence;
@@ -1915,7 +1918,7 @@ dashboard.component('migrationPage', {
                         ctrl.topologyError = '';
                         var id = data && data.id;
                         pendingSelectId = id ? String(id) : '';
-                        Activity.add(product, '创建数据迁移任务', sourceText + ' → ' + targetText, 'success');
+                        Activity.add(product, '创建数据迁移任务', value.name + ' · ' + value.source.kind + ' → ' + value.target.kind, 'success');
                         Toast.success(id ? '迁移任务 ' + id + ' 已创建，正在刷新' : '数据迁移任务已创建，正在刷新');
                         loadJobs({background: true, afterMutation: true});
                     }).catch(function (response) {
@@ -1924,7 +1927,7 @@ dashboard.component('migrationPage', {
                         }
                         var message = Api.errorMessage(response);
                         ctrl.drawerError = message;
-                        Toast.error(message);
+                        if (needsTopology()) { loadTopology(); }
                     }).finally(function () {
                         if (!currentMutation(product, sequence, '')) {
                             return;
@@ -1965,7 +1968,7 @@ dashboard.component('migrationPage', {
                 return confirmOperation({
                     title: stopping ? '确认停止数据迁移任务？' : '确认删除数据迁移任务？',
                     message: stopping ?
-                        '停止会终止 RedisShake Worker，目标端已写入的数据不会回滚；任务将进入 stopped 终态。' :
+                        '停止会终止 RedisShake Worker，目标端已写入的数据不会回滚；请在停止后核对退出码与数据完整性。' :
                         '删除会移除该终态任务记录及其工作目录中的日志文件，此操作不可撤销。',
                     details: [
                         '任务 ID: ' + id,
@@ -2006,7 +2009,7 @@ dashboard.component('migrationPage', {
                         }
                         Activity.add(product, stopping ? '停止数据迁移任务' : '删除数据迁移任务',
                             id + ' · ' + display(latest.name), 'success');
-                        Toast.success(stopping ? '数据迁移任务已停止，正在刷新' : '数据迁移任务已删除，正在刷新');
+                        Toast.success(stopping ? '停止请求已提交，请核对退出码和最终状态' : '数据迁移任务已删除，正在刷新');
                         if (!stopping && ctrl.detailOpen && ctrl.activeDetailId === id) {
                             ctrl.closeDetail();
                         }
@@ -2090,7 +2093,7 @@ dashboard.component('migrationPage', {
                 ctrl.logFile = '';
                 ctrl.logError = '';
                 ctrl.logLoading = false;
-                ctrl.logTrimmed = false;
+                ctrl.logStart = 0;
                 ctrl.logUpdatedAt = null;
                 ctrl.statusOptions = angular.copy(baseStatusOptions);
                 ctrl.filters = {search: '', status: ''};

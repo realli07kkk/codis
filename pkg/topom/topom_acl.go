@@ -27,6 +27,7 @@ const aclRedisSyncTimeout = time.Second * 5
 const aclPublishConcurrency = 16
 
 type ACLView struct {
+	UpdatedAt  string         `json:"updated_at,omitempty"`
 	Revision   int64          `json:"revision"`
 	Enabled    bool           `json:"enabled"`
 	SyncStatus string         `json:"sync_status"`
@@ -44,8 +45,10 @@ type ACLUserView struct {
 }
 
 type ACLUpdateRequest struct {
-	Enabled bool             `json:"enabled"`
-	Users   []*ACLUserUpdate `json:"users"`
+	// 旧客户端省略时保留原行为。0 表示仅允许首次写入。
+	ExpectedRevision *int64           `json:"expected_revision,omitempty"`
+	Enabled          bool             `json:"enabled"`
+	Users            []*ACLUserUpdate `json:"users"`
 }
 
 type ACLUserUpdate struct {
@@ -132,6 +135,16 @@ func (s *Topom) syncACLToRedisAddr(addr string, acl *models.ACL) error {
 func (s *Topom) buildACL(current *models.ACL, req *ACLUpdateRequest) (*models.ACL, error) {
 	if req == nil {
 		return nil, errors.New("missing acl request")
+	}
+	// UpdateACL 在锁内调用；必须在向任何后端下发前检查版本。
+	if req.ExpectedRevision != nil {
+		var revision int64
+		if current != nil {
+			revision = current.Revision
+		}
+		if *req.ExpectedRevision != revision {
+			return nil, errors.Errorf("acl revision conflict: expected %d, current %d", *req.ExpectedRevision, revision)
+		}
 	}
 	currentUsers := make(map[string]*models.ACLUser)
 	if current != nil {
@@ -267,6 +280,7 @@ func newACLView(acl *models.ACL, status string) *ACLView {
 		return view
 	}
 	view.Revision = acl.Revision
+	view.UpdatedAt = acl.UpdatedAt
 	view.Enabled = acl.Enabled
 	if acl.Revision == 0 && !acl.Enabled && len(acl.Users) == 0 {
 		view.SyncStatus = "not_configured"

@@ -2,11 +2,11 @@
 
 (function () {
     var statusOptions = [
-        {value: 'HEALTHY', label: 'HEALTHY'},
-        {value: 'WARNING', label: 'WARNING'},
-        {value: 'PENDING', label: 'PENDING'},
-        {value: 'TIMEOUT', label: 'TIMEOUT'},
-        {value: 'ERROR', label: 'ERROR'}
+        {value: 'HEALTHY', label: '健康 · HEALTHY'},
+        {value: 'WARNING', label: '警告 · WARNING'},
+        {value: 'PENDING', label: '待处理 · PENDING'},
+        {value: 'TIMEOUT', label: '超时 · TIMEOUT'},
+        {value: 'ERROR', label: '错误 · ERROR'}
     ];
 
     function present(value) {
@@ -86,54 +86,45 @@
                 });
             }
 
-            function confirmAndRun(owner, product, confirmation, request) {
-                if (!owner || owner.submitting || owner.confirming || !product) {
-                    return $q.when(false);
-                }
+            // 确认后重新读取并比较拓扑与强制移除依据，避免在过期快照上执行。
+            function topology(state) {
+                return angular.toJson([
+                    state.groups.map(function (g) {
+                        return [g.id, g.haMaster, g.isPromoting, g.servers.map(function (s) { return s.server; })];
+                    }),
+                    state.proxies.concat(state.sentinels).map(function (r) {
+                        return [r.token || r.server, r.status === 'ERROR'];
+                    })
+                ]);
+            }
+
+            function confirmCurrent(owner, product, confirmation) {
+                if (!owner || owner.submitting || owner.confirming || !product) { return $q.when(false); }
                 var resourceId = owner.resourceId;
+                var before = topology(owner.cluster);
                 owner.confirming = true;
                 owner.operationError = '';
                 return Confirm.open(confirmation).then(function () {
-                    if (!owner.resourceContext(product, resourceId)) {
+                    if (!owner.resourceContext(product, resourceId)) { return false; }
+                    return ClusterStore.load(product, true).then(function (state) {
+                        if (!owner.resourceContext(product, resourceId)) { return false; }
+                        if (!state.loading && !state.refreshing && !state.error && before === topology(state)) { return true; }
+                        owner.operationError = '拓扑或节点状态已变化，本次未执行。请核对后重新确认。';
                         return false;
-                    }
-                    owner.confirming = false;
-                    return execute(owner, product, request);
-                }, function () {
-                    if (owner.resourceContext(product, resourceId)) {
-                        owner.confirming = false;
-                    }
-                    return false;
+                    }, function (response) {
+                        if (owner.resourceContext(product, resourceId)) {
+                            owner.operationError = '未能核对最新拓扑，本次未执行。' + Api.errorMessage(response);
+                        }
+                        return false;
+                    });
+                }, function () { return false; }).finally(function () {
+                    if (owner.resourceContext(product, resourceId)) { owner.confirming = false; }
                 });
             }
 
-            function confirmEach(owner, product, rows, optionsFor) {
-                var accepted = [];
-                var index = 0;
-                var resourceId = owner.resourceId;
-                if (!rows.length) {
-                    return $q.when(accepted);
-                }
-                owner.confirming = true;
-                function next() {
-                    if (!owner.resourceContext(product, resourceId) || index >= rows.length) {
-                        if (owner.resourceContext(product, resourceId)) {
-                            owner.confirming = false;
-                        }
-                        return $q.when(accepted);
-                    }
-                    var row = rows[index++];
-                    return Confirm.open(optionsFor(row, index, rows.length)).then(function () {
-                        accepted.push(row);
-                        return next();
-                    }, function () {
-                        return next();
-                    });
-                }
-                return next().finally(function () {
-                    if (owner.resourceContext(product, resourceId)) {
-                        owner.confirming = false;
-                    }
+            function confirmAndRun(owner, product, confirmation, request) {
+                return confirmCurrent(owner, product, confirmation).then(function (ok) {
+                    return ok && execute(owner, product, request);
                 });
             }
 
@@ -185,18 +176,10 @@
             function haConflicts(state, groups) {
                 var conflicts = [];
                 (groups || (state && state.groups) || []).forEach(function (group) {
-                    var realMaster = null;
-                    (group.servers || []).forEach(function (server) {
-                        if (server.haStatus === 'real-master') {
-                            realMaster = server.server;
-                        }
-                    });
-                    if (realMaster) {
-                        conflicts.push({
-                            group: group.id,
-                            logical_master: group.servers && group.servers.length ? group.servers[0].server : '—',
-                            ha_real_master: realMaster
-                        });
+                    if (group.haState === 'CONFLICT' || (state.sentinels.length && group.haState === 'UNKNOWN')) {
+                        var logical = group.servers.length ? group.servers[0].server : '无';
+                        conflicts.push('Group-' + group.id + ' · Logical Master ' + logical + ' · HA Master ' +
+                            (group.haMaster || '未知') + (group.haWarning ? '（组外）' : ''));
                     }
                 });
                 return conflicts;
@@ -238,7 +221,7 @@
             return {
                 execute: execute,
                 confirmAndRun: confirmAndRun,
-                confirmEach: confirmEach,
+                confirmCurrent: confirmCurrent,
                 batch: batch,
                 haConflicts: haConflicts,
                 safeHttpUrl: safeHttpUrl,
@@ -290,6 +273,10 @@
                     <metric-card ng-repeat="metric in $ctrl.metrics track by metric.key" metric="metric"></metric-card>
                 </div>
 
+                <p class="form-hint snapshot-time" ng-if="$ctrl.cluster.updatedAt" aria-live="polite">
+                    {{$ctrl.cluster.refreshing ? '正在更新 · 上次采样' : '采样时间'}}
+                    {{$ctrl.cluster.updatedAt | date:'yyyy-MM-dd HH:mm:ss'}}
+                </p>
                 <section class="data-table-card" aria-label="{{$ctrl.title}}列表">
                     <div class="table-toolbar">
                         <filter-bar filters="$ctrl.filters" status-options="$ctrl.statusOptions"
@@ -299,14 +286,21 @@
                             on-change="$ctrl.filtersChanged()" on-refresh="$ctrl.refresh(true)"></filter-bar>
                     </div>
                     <div class="batch-bar" ng-if="$ctrl.selected.length">
-                        <span>已选择 <strong>{{$ctrl.selected.length}}</strong> 项</span>
+                        <span>已选择 <strong>{{$ctrl.selected.length}}</strong> 项
+                            <span ng-if="$ctrl.hiddenCount">（筛选隐藏 {{$ctrl.hiddenCount}} 项）</span>
+                        </span>
+                        <details ng-if="$ctrl.hiddenCount"><summary>查看隐藏项</summary>
+                            <div class="table-text" ng-repeat="id in $ctrl.hiddenIds track by $index">{{id}}</div>
+                        </details>
+                        <button type="button" class="text-button" ng-if="$ctrl.hiddenCount" ng-click="$ctrl.clearHidden()">清除隐藏项</button>
+                        <button type="button" class="text-button" ng-click="$ctrl.selected = []">清除选择</button>
                         <div class="batch-bar__actions">
                             <button class="button button-secondary" type="button" ng-if="$ctrl.kind === 'proxy' || $ctrl.kind === 'group'"
-                                ng-click="$ctrl.batchAction($ctrl.kind === 'proxy' ? 'reinit' : 'resync')" ng-disabled="$ctrl.busy()">
+                                ng-click="$ctrl.batchAction($ctrl.kind === 'proxy' ? 'reinit' : 'resync')" ng-disabled="$ctrl.busy() || $ctrl.hiddenCount">
                                 <ui-icon name="refresh" size="15"></ui-icon>批量 {{$ctrl.kind === 'proxy' ? 'Reinit' : 'Resync'}}
                             </button>
                             <button class="button button-danger" type="button" ng-if="$ctrl.kind === 'proxy' || $ctrl.kind === 'sentinel'"
-                                ng-click="$ctrl.batchAction('remove')" ng-disabled="$ctrl.busy()">
+                                ng-click="$ctrl.batchAction('remove')" ng-disabled="$ctrl.busy() || $ctrl.hiddenCount">
                                 <ui-icon name="trash" size="15"></ui-icon>批量移除
                             </button>
                         </div>
@@ -523,11 +517,11 @@
                         {key: 'name', label: 'Token', type: 'link', sortable: true, width: 170},
                         {key: 'status', label: '状态', type: 'status', sortable: true, width: 105},
                         {key: 'proxy_addr', label: 'Proxy 地址', sortable: true, width: 150},
-                        {key: 'admin_addr', label: 'admin_addr', sortable: true, width: 150},
+                        {key: 'admin_addr', label: 'admin_addr', sortable: true, optional: true, width: 150},
                         {key: 'qps', label: 'QPS', type: 'number', sortable: true, width: 90},
                         {key: 'sessions', label: '活跃连接', type: 'number', sortable: true, width: 100},
-                        {key: 'commands', label: '总命令', type: 'number', sortable: true, width: 110},
-                        {key: 'fails', label: '失败', type: 'number', sortable: true, width: 80},
+                        {key: 'commands', label: '总命令', type: 'number', sortable: true, optional: true, width: 110},
+                        {key: 'fails', label: '失败', type: 'number', sortable: true, optional: true, width: 80},
                         {key: 'qpsTrend', label: 'QPS 趋势', type: 'sparkline', width: 110,
                             trend: function (row) { return ClusterStore.history(ctrl.product, 'proxy:' + row.token, 'qps'); }},
                         {key: 'actions', label: '操作', type: 'actions', width: 225, actions: function (row) {
@@ -536,8 +530,8 @@
                                 {name: 'reinit', icon: 'refresh', title: 'Reinit and Start'},
                                 {name: 'remove', icon: 'trash', title: ctrl.removeLabel(row), danger: true}
                             ];
-                            if (row.proxyUrl) { actions.push({name: 'proxy-link', icon: 'link', title: '打开 Proxy'}); }
-                            if (row.statsUrl) { actions.push({name: 'stats-link', icon: 'link', title: '打开 Stats'}); }
+                            if (row.proxyUrl) { actions.push({name: 'proxy-link', label: 'Proxy', title: '打开 Proxy'}); }
+                            if (row.statsUrl) { actions.push({name: 'stats-link', label: 'Stats', title: '打开 Stats'}); }
                             return actions;
                         }}
                     ];
@@ -548,15 +542,15 @@
                         {key: 'name', label: 'Group', type: 'link', sortable: true, width: 115},
                         {key: 'status', label: '状态', type: 'status', sortable: true, width: 100},
                         {key: 'masterDisplay', label: 'Logical Master', sortable: true, width: 160},
-                        {key: 'serverCount', label: 'Servers', type: 'number', sortable: true, width: 85},
+                        {key: 'serverCount', label: 'Servers', type: 'number', sortable: true, optional: true, width: 85},
                         {key: 'memory', label: 'Memory', type: 'bytes', sortable: true, width: 105},
                         {key: 'keys', label: 'Keys', type: 'number', sortable: true, width: 105},
                         {key: 'haState', label: 'HA', type: 'status', sortable: true, width: 100},
                         {key: 'syncState', label: '拓扑同步', type: 'status', sortable: true, width: 115},
-                        {key: 'actionDisplay', label: 'Action', sortable: true, width: 110},
-                        {key: 'memoryTrend', label: 'Memory 趋势', type: 'sparkline', width: 110,
+                        {key: 'actionDisplay', label: 'Action', sortable: true, optional: true, width: 110},
+                        {key: 'memoryTrend', label: 'Memory 趋势', type: 'sparkline', optional: true, width: 110,
                             trend: function (row) { return ClusterStore.history(ctrl.product, 'group:' + row.id, 'memory'); }},
-                        {key: 'actions', label: '操作', type: 'actions', width: 190, actions: function (row) {
+                        {key: 'actions', label: '操作', type: 'actions', width: 155, actions: function (row) {
                             return [
                                 {name: 'quick', icon: 'eye', title: '快速详情'},
                                 {name: 'resync', icon: 'refresh', title: 'Resync Group'},
@@ -574,17 +568,17 @@
                         {key: 'status', label: '状态', type: 'status', sortable: true, width: 100},
                         {key: 'masters', label: 'Masters', type: 'number', sortable: true, width: 90},
                         {key: 'mastersDown', label: 'Down', type: 'number', sortable: true, width: 80},
-                        {key: 'averageSlaves', label: 'Avg Slaves', type: 'number', sortable: true, width: 105},
-                        {key: 'averageSentinels', label: 'Avg Sentinels', type: 'number', sortable: true, width: 120},
-                        {key: 'runidError', label: 'runidError', sortable: true, width: 190},
+                        {key: 'averageSlaves', label: 'Avg Slaves', type: 'number', sortable: true, optional: true, width: 105},
+                        {key: 'averageSentinels', label: 'Avg Sentinels', type: 'number', sortable: true, optional: true, width: 120},
+                        {key: 'runidError', label: 'runidError', sortable: true, optional: true, width: 190},
                         {key: 'syncState', label: 'out_of_sync', type: 'status', sortable: true, width: 120},
                         {key: 'actions', label: '操作', type: 'actions', width: 180, actions: function (row) {
                             var actions = [
                                 {name: 'quick', icon: 'eye', title: '快速详情'},
                                 {name: 'remove', icon: 'trash', title: ctrl.removeLabel(row), danger: true}
                             ];
-                            if (row.infoUrl) { actions.push({name: 'info-link', icon: 'link', title: '打开 Info'}); }
-                            if (row.monitoredUrl) { actions.push({name: 'monitored-link', icon: 'link', title: '打开 Monitored'}); }
+                            if (row.infoUrl) { actions.push({name: 'info-link', label: 'Info', title: '打开 Info'}); }
+                            if (row.monitoredUrl) { actions.push({name: 'monitored-link', label: '监控', title: '打开 Monitored'}); }
                             return actions;
                         }}
                     ];
@@ -613,11 +607,8 @@
                             row.statsUrl = ResourceActions.safeHttpUrl(resource.admin_addr, '/proxy/stats');
                             row.searchText = [row.token, row.proxy_addr, row.admin_addr, row.hostname, row.datacenter, row.proto_type].join(' ').toLowerCase();
                         } else if (kind === 'group') {
-                            var conflict = ResourceActions.haConflicts(ctrl.cluster, [resource]).length > 0 ||
-                                (resource.servers || []).some(function (server) { return server.haStatus === 'not-master'; }) || !!resource.haWarning;
                             row.masterDisplay = resource.servers && resource.servers.length ? resource.servers[0].server : '—';
                             row.serverCount = (resource.servers || []).length;
-                            row.haState = !ctrl.cluster.sentinels.length ? 'UNKNOWN' : (conflict ? 'CONFLICT' : 'OK');
                             row.syncState = resource.out_of_sync ? 'OUT_OF_SYNC' : 'IN_SYNC';
                             row.actionDisplay = resource.isPromoting ? 'PROMOTING:' + resource.promotingIndex :
                                 ((resource.servers || []).filter(function (server) { return server.actionState; }).map(function (server) {
@@ -637,7 +628,7 @@
                         }
                         return row;
                     });
-                    var existing = {};
+                    var existing = Object.create(null);
                     ctrl.rows.forEach(function (row) { existing[String(row.id)] = true; });
                     ctrl.selected = ctrl.selected.filter(function (id) { return existing[String(id)]; });
                     applyFilters(false);
@@ -651,6 +642,7 @@
                             (!ctrl.filters.status || row.status === ctrl.filters.status) &&
                             (!ctrl.filters.type || row.filterType === ctrl.filters.type);
                     });
+                    updateSelection();
                     if (resetPage) { ctrl.page = 1; }
                 }
 
@@ -659,9 +651,9 @@
                         ctrl.metrics = [
                             {key: 'total', title: 'Proxy 总数', value: ctrl.rows.length, caption: '当前集群注册实例', icon: 'proxy'},
                             {key: 'healthy', title: '健康实例', value: ctrl.rows.filter(function (row) { return row.status === 'HEALTHY'; }).length,
-                                caption: 'HEALTHY / 全部 Proxy', icon: 'check'},
-                            {key: 'qps', title: '总 QPS', value: ctrl.cluster.totals.qps, caption: '缺失指标不计入汇总', icon: 'activity', theme: 'primary'},
-                            {key: 'sessions', title: '活跃连接', value: ctrl.cluster.totals.sessions, caption: '全部 Proxy sessions.alive', icon: 'server'}
+                                caption: '已上线 Proxy', icon: 'check'},
+                            {key: 'qps', title: ctrl.rows.some(function (row) { return row.qps === null; }) ? 'QPS（部分）' : '总 QPS', value: ctrl.cluster.totals.qps, caption: ClusterStore.coverage(ctrl.cluster, 'qps'), icon: 'activity', theme: 'primary'},
+                            {key: 'sessions', title: '活跃连接', value: ctrl.cluster.totals.sessions, caption: ClusterStore.coverage(ctrl.cluster, 'sessions'), icon: 'server'}
                         ];
                     } else if (kind === 'group') {
                         var serverCount = ctrl.rows.reduce(function (sum, row) { return sum + row.serverCount; }, 0);
@@ -669,8 +661,8 @@
                             {key: 'total', title: 'Group 总数', value: ctrl.rows.length, caption: '包含空 Group', icon: 'database'},
                             {key: 'servers', title: 'Redis Server', value: serverCount, caption: '全部 Master 与 Replica', icon: 'server'},
                             {key: 'memory', title: 'Master Memory', value: present(ctrl.cluster.totals.memory) ? Format.bytes(ctrl.cluster.totals.memory) : '—',
-                                caption: '仅汇总可用 Master 指标', icon: 'analysis', theme: 'primary'},
-                            {key: 'keys', title: 'Master Keys', value: ctrl.cluster.totals.keys, caption: '全部 DB 的 keys 汇总', icon: 'grid'}
+                                caption: ClusterStore.coverage(ctrl.cluster, 'memory'), icon: 'analysis', theme: 'primary'},
+                            {key: 'keys', title: 'Master Keys', value: ctrl.cluster.totals.keys, caption: ClusterStore.coverage(ctrl.cluster, 'keys'), icon: 'grid'}
                         ];
                     } else {
                         var downValues = ctrl.rows.map(function (row) { return row.mastersDown; }).filter(present);
@@ -700,7 +692,10 @@
                     }
                 }
 
+                var renderedAt;
                 function sync(state) {
+                    if (state && state.updatedAt && renderedAt === state.updatedAt) { return; }
+                    renderedAt = state && state.updatedAt;
                     if (destroyed || (state && state.product !== ctrl.product)) { return; }
                     ctrl.cluster = state || ClusterStore.state(ctrl.product);
                     buildRows();
@@ -899,9 +894,9 @@
                     ResourceActions.confirmAndRun(ctrl, ctrl.product, {
                         title: 'Reinit and Start Proxy？',
                         message: conflicts.length ?
-                            '检测到 HA real master 与 logical master 冲突。继续 Reinit 可能按错误拓扑恢复 Proxy 流量，请先修复冲突；坚持继续即表示接受风险。' :
+                            '检测到 HA 主节点冲突或未知。继续 Reinit 可能按错误拓扑恢复 Proxy 流量，请先修复冲突；坚持继续即表示接受风险。' :
                             '将重新初始化并启动 Proxy ' + row.token + '，现有连接可能受到影响。',
-                        details: conflicts.length ? conflicts : 'Token: ' + row.token,
+                        details: ['Token: ' + row.token].concat(conflicts),
                         confirmText: conflicts.length ? '了解风险，仍要 Reinit' : '确认 Reinit', danger: conflicts.length > 0
                     }, {
                         path: '/api/topom/proxy/reinit/{xauth}/' + Api.segment(row.token),
@@ -915,7 +910,7 @@
                     ResourceActions.confirmAndRun(ctrl, ctrl.product, {
                         title: 'Resync Group-' + row.id + '？',
                         message: conflicts.length ?
-                            'HA real master 与 logical master 不一致。继续将按 Dashboard logical 拓扑重新同步，可能覆盖真实主从关系。' :
+                            'HA 主节点冲突或未知。继续将按 Dashboard logical 拓扑重新同步，可能覆盖真实主从关系。' :
                             '将按 Dashboard 中的 logical 拓扑重新同步 Group-' + row.id + '。',
                         details: conflicts.length ? conflicts : row.masterDisplay,
                         confirmText: conflicts.length ? '了解风险，仍要 Resync' : '确认 Resync', danger: conflicts.length > 0
@@ -930,7 +925,7 @@
                     var conflicts = ResourceActions.haConflicts(ctrl.cluster);
                     ResourceActions.confirmAndRun(ctrl, ctrl.product, {
                         title: 'Resync All Groups？',
-                        message: conflicts.length ? '至少一个 Group 的 HA real master 与 logical master 冲突；全量 Resync 可能覆盖真实主从关系。' : '将重新同步当前集群全部 Group 的 logical 拓扑。',
+                        message: conflicts.length ? '至少一个 Group 的 HA 主节点冲突或未知；全量 Resync 可能覆盖真实主从关系。' : '将重新同步当前集群全部 Group 的 logical 拓扑。',
                         details: conflicts.length ? conflicts : ctrl.rows.map(function (row) { return row.name; }).join(', '),
                         confirmText: conflicts.length ? '了解风险，仍要全部 Resync' : '确认全部 Resync', danger: conflicts.length > 0
                     }, {
@@ -944,8 +939,8 @@
                     var conflicts = ResourceActions.haConflicts(ctrl.cluster);
                     ResourceActions.confirmAndRun(ctrl, ctrl.product, {
                         title: 'Resync All Sentinels？',
-                        message: conflicts.length ? 'HA real master 与 logical master 冲突。继续全量同步可能把错误拓扑写入 Sentinel，请先修复冲突。' : '将按 Dashboard 当前拓扑重新同步全部 Sentinel。',
-                        details: conflicts.length ? conflicts : ctrl.rows.map(function (row) { return row.server; }).join('\n'),
+                        message: conflicts.length ? 'HA 主节点冲突或未知。继续全量同步可能把错误拓扑写入 Sentinel，请先修复冲突。' : '将按 Dashboard 当前拓扑重新同步全部 Sentinel。',
+                        details: ctrl.rows.map(function (row) { return row.server; }).concat(conflicts),
                         confirmText: conflicts.length ? '了解风险，仍要同步全部 Sentinel' : '确认全部同步', danger: conflicts.length > 0
                     }, {
                         path: '/api/topom/sentinels/resync-all/{xauth}', action: 'Resync All Sentinels', target: '全部 Sentinel',
@@ -1001,44 +996,37 @@
                     else if (action === 'monitored-link') { ResourceActions.openExternal(row.monitoredUrl); }
                 };
 
-                function batchConfirmation(action, row, index, total) {
-                    if (action === 'reinit') {
-                        var conflicts = ResourceActions.haConflicts(ctrl.cluster);
-                        return {
-                            title: '批量 Reinit（' + index + '/' + total + '）：' + row.token,
-                            message: conflicts.length ? '当前集群存在 HA real master 与 logical master 冲突；继续可能影响 Proxy 恢复后的流量拓扑。' : '确认重新初始化并启动这个 Proxy？',
-                            details: conflicts.length ? conflicts : row.token,
-                            confirmText: conflicts.length ? '了解风险，确认此项' : '确认此项', danger: conflicts.length > 0
-                        };
-                    }
-                    if (action === 'resync') {
-                        var groupConflicts = ResourceActions.haConflicts(ctrl.cluster, [row.resource]);
-                        return {
-                            title: '批量 Resync（' + index + '/' + total + '）：Group-' + row.id,
-                            message: groupConflicts.length ? '该 Group 的 HA real master 与 logical master 冲突，继续可能覆盖真实主从关系。' : '确认按 logical 拓扑重新同步这个 Group？',
-                            details: groupConflicts.length ? groupConflicts : row.masterDisplay,
-                            confirmText: groupConflicts.length ? '了解风险，确认此项' : '确认此项', danger: groupConflicts.length > 0
-                        };
-                    }
-                    var force = row.status === 'ERROR';
-                    return {
-                        title: '批量移除（' + index + '/' + total + '）：' + targetFor(row),
-                        message: kind === 'proxy' ? '将移除并 Shutdown 此 Proxy。' + (force ? '将使用 force=1。' : '') : '将移除此 Sentinel。' + (force ? '将使用 force=1。' : ''),
-                        confirmText: force ? '确认强制移除此项' : '确认移除此项', danger: true
-                    };
+                function visibleSelection() {
+                    var ids = new Set(ctrl.filteredRows.map(function (row) { return row.id; }));
+                    return ctrl.selected.filter(function (id) { return ids.has(id); });
                 }
+                function updateSelection() {
+                    var visible = new Set(ctrl.selected.length ? visibleSelection() : []);
+                    ctrl.hiddenIds = ctrl.selected.filter(function (id) { return !visible.has(id); });
+                    ctrl.hiddenCount = ctrl.hiddenIds.length;
+                }
+                $scope.$watchCollection(function () { return ctrl.selected; }, updateSelection);
+                ctrl.clearHidden = function () { ctrl.selected = visibleSelection(); };
 
                 ctrl.batchAction = function (action) {
-                    if (ctrl.busy()) { return; }
-                    var selected = {};
-                    ctrl.selected.forEach(function (id) { selected[String(id)] = true; });
-                    var rows = ctrl.rows.filter(function (row) { return selected[String(row.id)]; });
-                    if (!rows.length) { return; }
+                    if (ctrl.busy() || ctrl.hiddenCount) { return; }
+                    var selected = new Set(ctrl.selected);
+                    var confirmed = ctrl.filteredRows.filter(function (row) { return selected.has(row.id); });
+                    if (!confirmed.length || confirmed.length !== selected.size) { return; }
                     var product = ctrl.product;
-                    ResourceActions.confirmEach(ctrl, product, rows, function (row, index, total) {
-                        return batchConfirmation(action, row, index, total);
-                    }).then(function (confirmed) {
-                        if (!ctrl.resourceContext(product) || !confirmed.length) { return; }
+                    var removing = action === 'remove';
+                    var conflicts = removing ? [] : ResourceActions.haConflicts(ctrl.cluster, action === 'resync' ? confirmed : null);
+                    var targets = confirmed.map(function (row) {
+                        return targetFor(row) + (removing && row.status === 'ERROR' ? '（强制移除 force=1）' : '');
+                    });
+                    ResourceActions.confirmCurrent(ctrl, product, {
+                        title: '批量' + (removing ? '移除' : action === 'resync' ? ' Resync' : ' Reinit') + ' ' + confirmed.length + ' 项？',
+                        message: removing ? (kind === 'proxy' ? '将关闭所列 Proxy 并中断现有连接。' : '移除所列 Sentinel 会降低监控覆盖。') :
+                            (conflicts.length ? '存在 HA 冲突或主节点未知，继续可能覆盖真实主从关系。' : '请核对以下全部目标。'),
+                        details: targets.concat(conflicts), danger: removing || !!conflicts.length,
+                        cancelText: '取消整批', confirmText: '确认执行 ' + confirmed.length + ' 项'
+                    }).then(function (ok) {
+                        if (!ok || !ctrl.resourceContext(product)) { return; }
                         var jobs = confirmed.map(function (row) {
                             var path;
                             if (action === 'reinit') {
@@ -1069,6 +1057,7 @@
                 };
 
                 function activate() {
+                    renderedAt = null;
                     contextSequence++;
                     ctrl._mutationSequence = (ctrl._mutationSequence || 0) + 1;
                     ctrl.submitting = false;

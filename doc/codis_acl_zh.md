@@ -81,7 +81,7 @@ hot key cache 命中前同样先做 `ACL DRYRUN`，未授权用户不能从 prox
 | 接口 | 用途 |
 | --- | --- |
 | `GET /api/topom/acl/:xauth` | 读取 ACL view：revision、enabled、sync status 和 redacted 用户列表。 |
-| `PUT /api/topom/acl/:xauth` | 整量提交 enabled 和用户列表，触发同步并生成新 revision。 |
+| `PUT /api/topom/acl/:xauth` | 整量提交 enabled 和用户列表。可选字段 `expected_revision` 必须与当前版本一致，首次写入可传 0。省略时沿用旧行为。 |
 | `PUT /api/topom/acl/sync/:xauth` | 按 coordinator 中已保存的期望状态重新同步 Redis Server 和 online proxy。 |
 | `PUT /api/proxy/acl/:xauth` | topom 向单个 proxy 下发 ACL snapshot；不应由 FE 或业务客户端直接调用。 |
 
@@ -95,7 +95,9 @@ codis-admin --dashboard=ADDR --acl-sync
 
 `--acl-set` 不带 `--confirm` 时只打印 redacted 预览，密码和新密码字段会被清空；确认后再提交。`--acl-sync` 是幂等的重推操作，用于 Redis 重启、节点新增或 proxy 下发失败后的恢复。
 
-FE 入口位于 `安全与限流 / 访问控制` 页面，由 `cmd/fe/assets/index.html` 加载 `cmd/fe/assets/acl.js`。页面展示 revision、enabled、sync status 和用户表（用户名、状态、密码数量、规则、db 绑定），提交时整量提交用户列表；新密码只作为写入字段短暂存在，页面不会回显已保存的密码或完整 hash。ACL view 只包含 `revision`、`enabled`、`sync_status` 和每个用户的 `name`、`enabled`、`db`、`password_count`、`rules`、`last_error`（如有）。
+FE 入口位于 `安全与限流 / 访问控制` 页面，由 `cmd/fe/assets/index.html` 加载 `cmd/fe/assets/acl.js`。页面展示 revision、enabled、sync status 和用户表（用户名、状态、密码数量、规则、db 绑定），提交时整量提交用户列表；新密码只作为写入字段短暂存在，页面不会回显已保存的密码或完整 hash。ACL view 包含 `revision`、`enabled`、`sync_status`、`updated_at`（有记录时） 和每个用户的 `name`、`enabled`、`db`、`password_count`、`rules`、`last_error`（如有）。
+
+FE 会在打开编辑器时记录版本。提交时 Dashboard 在写锁内核对版本，发现冲突会在向 Redis 下发前拒绝请求。保存失败后 FE 会回读配置并保留草稿。若当前版本有 Proxy 下发失败，可用“重新同步当前版本”重推，版本号保持不变。回读无法验证每个 Redis 节点实际应用的状态。
 
 输入校验：
 

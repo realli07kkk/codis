@@ -8,20 +8,19 @@
     <link rel="icon" href="favicon.ico">
     <link rel="stylesheet" href="css/main.css">
 </head>
-<body ng-app="dashboard-fe" ng-strict-di>
-    <a class="skip-link" href="#workspace">跳转到主要内容</a>
+<body>
+    <button class="skip-link" type="button">跳转到主要内容</button>
     <app-shell></app-shell>
     <toast-stack></toast-stack>
     <confirm-dialog></confirm-dialog>
 
-    <script src="node_modules/angular/angular.js"></script>
+    <script src="node_modules/angular/angular.min.js"></script>
     <script src="node_modules/highcharts/highcharts.js"></script>
     <script src="node_modules/highcharts/highcharts-more.js"></script>
     <script src="node_modules/convert-string/convert-string.js"></script>
     <script src="node_modules/convert-hex/convert-hex.js"></script>
     <script src="node_modules/sha256/lib/sha256.js"></script>
     <script src="dashboard-fe.js"></script>
-    <script src="mock-api.js"></script>
     <script src="ui.js"></script>
     <script src="shell.js"></script>
     <script src="overview.js"></script>
@@ -33,5 +32,23 @@
     <script src="rdb-analysis.js"></script>
     <script src="pitr.js"></script>
     <script src="data-migration.js"></script>
+    <script>
+        document.querySelector('.skip-link').addEventListener('click', function () {
+            document.getElementById('workspace').focus();
+            window.scrollTo(0, 0);
+        });
+        function startConsole() {
+            angular.bootstrap(document.body, ['dashboard-fe'], {strictDi: true});
+        }
+        if (new URLSearchParams(location.search).get('mock') === '1') {
+            var mockScript = document.createElement('script');
+            mockScript.src = 'mock-api.js';
+            mockScript.onload = startConsole;
+            mockScript.onerror = function () { document.querySelector('app-shell').textContent = 'Mock 模块加载失败，请刷新页面'; };
+            document.head.appendChild(mockScript);
+        } else {
+            startConsole();
+        }
+    </script>
 </body>
 </html>

@@ -26,6 +26,39 @@ function genXAuth(name) {
     return sha256('Codis-XAuth-[' + name + ']').substring(0, 32);
 }
 
+function slotPlanDigest(plan) {
+    return sha256(Object.keys(plan).sort(function (a, b) { return a - b; })
+        .map(function (id) { return id + '=' + plan[id] + '\n'; }).join(''));
+}
+
+// 到期时若页面不可见，恢复可见后只补一次。销毁页面时同时取消待执行的回调。
+dashboard.factory('VisibleTimeout', ['$timeout', '$document', function ($timeout, $document) {
+    function schedule(callback, delay) {
+        var token = {};
+        function run() {
+            if ($document[0].hidden) {
+                $document.on('visibilitychange', resume);
+                return;
+            }
+            callback();
+        }
+        function resume() {
+            if ($document[0].hidden) { return; }
+            $document.off('visibilitychange', resume);
+            token.timer = $timeout(run, 0);
+        }
+        token.resume = resume;
+        token.timer = $timeout(run, delay);
+        return token;
+    }
+    schedule.cancel = function (token) {
+        if (!token) { return; }
+        $document.off('visibilitychange', token.resume);
+        $timeout.cancel(token.timer);
+    };
+    return schedule;
+}]);
+
 function isValidInput(value) {
     return value !== undefined && value !== null && String(value).trim() !== '' && value !== 'NA';
 }
@@ -92,7 +125,8 @@ dashboard.factory('Format', [function () {
 }]);
 
 dashboard.factory('Preferences', ['$window', function ($window) {
-    var prefix = 'codis.console.';
+    var prefix = new URLSearchParams($window.location.search).get('mock') === '1' ?
+        'codis.mock.console.' : 'codis.console.';
     function read(key, fallback) {
         try {
             var raw = $window.localStorage.getItem(prefix + key);
@@ -229,9 +263,18 @@ dashboard.factory('Router', ['$window', '$rootScope', '$timeout', function ($win
     };
 }]);
 
-dashboard.factory('Api', ['$http', '$window', '$injector', function ($http, $window, $injector) {
+dashboard.factory('Api', ['$http', '$window', '$injector', '$q', '$rootScope', function ($http, $window, $injector, $q, $rootScope) {
     var params = new URLSearchParams($window.location.search);
     var mock = params.get('mock') === '1';
+
+    var listing;
+    function list() {
+        if (!listing) {
+            var result = mock ? $injector.get('MockApi').list() : request('GET', '', '/list');
+            listing = result.finally(function () { listing = null; });
+        }
+        return listing;
+    }
 
     function request(method, product, path, data, config) {
         if (mock) {
@@ -249,6 +292,15 @@ dashboard.factory('Api', ['$http', '$window', '$injector', function ($http, $win
         });
         return $http(options).then(function (response) {
             return response.data;
+        }, function (response) {
+            if (!product || response.status !== 403) { return $q.reject(response); }
+            // FE 找不到转发目标时也返回 403，先核对最新发现列表。
+            return list().then(function (products) {
+                response.missingProduct = (products || []).indexOf(product) < 0;
+                $rootScope.$broadcast('products:updated', products || []);
+            }, function () { response.discoveryFailed = true; }).then(function () {
+                return $q.reject(response);
+            });
         });
     }
 
@@ -259,6 +311,8 @@ dashboard.factory('Api', ['$http', '$window', '$injector', function ($http, $win
         if (response.status === -1) {
             return '无法连接 Dashboard，请检查网络或服务状态';
         }
+        if (response.missingProduct) { return '集群已移除或尚未注册，请刷新集群列表'; }
+        if (response.discoveryFailed) { return '无法确认集群路由或访问权限，请刷新集群列表'; }
         if (response.status === 403) {
             return '当前账号没有访问此集群的权限';
         }
@@ -277,9 +331,7 @@ dashboard.factory('Api', ['$http', '$window', '$injector', function ($http, $win
 
     return {
         request: request,
-        list: function () {
-            return mock ? $injector.get('MockApi').list() : request('GET', '', '/list');
-        },
+        list: list,
         overview: function (product) {
             return request('GET', product, '/topom');
         },
@@ -290,15 +342,35 @@ dashboard.factory('Api', ['$http', '$window', '$injector', function ($http, $win
             return encodeURIComponent(value === undefined || value === null ? '' : String(value));
         },
         errorMessage: errorMessage,
-        isForbidden: function (response) { return response && response.status === 403; },
+        isForbidden: function (response) { return response && !response.missingProduct && !response.discoveryFailed && response.status === 403; },
         isMock: function () { return mock; },
         scenario: function () { return params.get('scenario') || 'normal'; }
     };
 }]);
 
 dashboard.factory('ClusterStore', ['Api', '$q', '$rootScope', function (Api, $q, $rootScope) {
-    var cache = {};
-    var sequences = {};
+    var cache = Object.create(null);
+    var sequences = Object.create(null);
+    var maxAge = 5000;
+    var severity = {HEALTHY: 0, PENDING: 1, WARNING: 2, TIMEOUT: 3, ERROR: 4};
+
+    function escalate(group, status) {
+        if (severity[status] > severity[group.status]) { group.status = status; }
+    }
+
+    function observation(wrapper) {
+        // 只展示故障分类，避免直接输出包含连接详情的后端错误。
+        var reason = '';
+        if (wrapper && wrapper.timeout) { reason = '采样超时，请检查节点负载和网络'; }
+        else if (wrapper && wrapper.error) {
+            var cause = String(wrapper.error.Cause || wrapper.error.cause || wrapper.error);
+            if (/refused/i.test(cause)) { reason = '连接被拒绝，请检查节点服务和端口'; }
+            else if (/timeout|deadline/i.test(cause)) { reason = '采样超时，请检查节点负载和网络'; }
+            else if (/auth|permission/i.test(cause)) { reason = '认证或权限检查失败，请核对节点配置'; }
+            else { reason = '采样失败，请检查 Dashboard 日志'; }
+        } else if (!wrapper || !wrapper.stats) { reason = '尚未收到采样'; }
+        return {reason: reason, sampledAt: wrapper && wrapper.unixtime > 0 ? new Date(wrapper.unixtime * 1000) : null};
+    }
 
     function emptyState(product) {
         return {
@@ -336,7 +408,7 @@ dashboard.factory('ClusterStore', ['Api', '$q', '$rootScope', function (Api, $q,
     function state(product) {
         if (!cache[product]) {
             cache[product] = emptyState(product);
-            sequences[product] = 0;
+            sequences[product] = sequences[product] || 0;
         }
         return cache[product];
     }
@@ -352,7 +424,7 @@ dashboard.factory('ClusterStore', ['Api', '$q', '$rootScope', function (Api, $q,
         if (!wrapper) { return 'PENDING'; }
         if (wrapper.timeout) { return 'TIMEOUT'; }
         if (wrapper.error) { return 'ERROR'; }
-        return 'HEALTHY';
+        return wrapper.stats ? 'HEALTHY' : 'PENDING';
     }
 
     function numeric(value) {
@@ -386,7 +458,7 @@ dashboard.factory('ClusterStore', ['Api', '$q', '$rootScope', function (Api, $q,
         var hasSessions = false;
         var proxies = models.map(function (model) {
             var wrapper = wrappers[model.token];
-            var stats = wrapper && wrapper.stats ? wrapper.stats : {};
+            var stats = wrapper && !wrapper.error && !wrapper.timeout && wrapper.stats ? wrapper.stats : {};
             var ops = stats.ops || {};
             var sessionStats = stats.sessions || {};
             var currentQps = numeric(ops.qps);
@@ -402,6 +474,7 @@ dashboard.factory('ClusterStore', ['Api', '$q', '$rootScope', function (Api, $q,
             return angular.extend({}, model, {
                 name: model.token || model.proxy_addr,
                 status: proxyStatus(wrapper),
+                observation: observation(wrapper),
                 qps: currentQps,
                 sessions: alive,
                 totalSessions: numeric(sessionStats.total),
@@ -444,7 +517,7 @@ dashboard.factory('ClusterStore', ['Api', '$q', '$rootScope', function (Api, $q,
             var hasGroupKeys = false;
             (model.servers || []).forEach(function (server, index) {
                 var wrapper = wrappers[server.server];
-                var stats = wrapper && wrapper.stats ? wrapper.stats : {};
+                var stats = wrapper && !wrapper.error && !wrapper.timeout && wrapper.stats ? wrapper.stats : {};
                 var usedMemory = numeric(stats.used_memory);
                 var maxMemory = numeric(stats.maxmemory);
                 var keyCount = dbKeys(stats);
@@ -456,6 +529,7 @@ dashboard.factory('ClusterStore', ['Api', '$q', '$rootScope', function (Api, $q,
                 var normalized = angular.extend({}, server, {
                     name: server.server,
                     status: serverStatus(wrapper),
+                    observation: observation(wrapper),
                     memory: usedMemory,
                     maxMemory: maxMemory,
                     keys: keyCount,
@@ -487,9 +561,11 @@ dashboard.factory('ClusterStore', ['Api', '$q', '$rootScope', function (Api, $q,
                         hasGroupKeys = true;
                     }
                 }
-                if (normalized.status !== 'HEALTHY' || !normalized.masterHealthy || model.out_of_sync) {
-                    group.status = normalized.status === 'HEALTHY' ? 'WARNING' : normalized.status;
+                if (normalized.status === 'HEALTHY' && !normalized.masterHealthy) {
+                    normalized.status = 'WARNING';
+                    normalized.observation.reason = '复制关系或主从连接异常';
                 }
+                escalate(group, normalized.status);
                 group.servers.push(normalized);
             });
             group.memory = hasGroupMemory ? groupMemory : null;
@@ -508,11 +584,12 @@ dashboard.factory('ClusterStore', ['Api', '$q', '$rootScope', function (Api, $q,
         var wrappers = ha.stats || {};
         var sentinels = (model.servers || []).map(function (address) {
             var wrapper = wrappers[address];
-            var stats = wrapper && wrapper.stats ? wrapper.stats : {};
+            var stats = wrapper && !wrapper.error && !wrapper.timeout && wrapper.stats ? wrapper.stats : {};
             var item = {
                 name: address,
                 server: address,
                 status: serverStatus(wrapper),
+                observation: observation(wrapper),
                 masters: null,
                 mastersDown: null,
                 slaves: null,
@@ -580,52 +657,65 @@ dashboard.factory('ClusterStore', ['Api', '$q', '$rootScope', function (Api, $q,
     }
 
     function applyHA(target) {
-        if (!target.sentinels.length) { return; }
         target.groups.forEach(function (group) {
-            var haMaster = target.sentinelMasters[group.id];
-            var found = false;
-            group.haWarning = '';
+            var master = target.sentinels.length && target.sentinelMasters[group.id] || '';
+            group.haMaster = master;
+            group.haState = !master ? 'UNKNOWN' :
+                (group.servers.length && group.servers[0].server === master ? 'OK' : 'CONFLICT');
+            group.haWarning = master && !group.servers.some(function (server) {
+                return server.server === master;
+            }) ? master : '';
             group.servers.forEach(function (server) {
-                if (haMaster === undefined) {
-                    server.haStatus = 'unknown';
-                } else if (server.server === haMaster) {
-                    server.haStatus = server.isPrimary ? 'master' : 'real-master';
-                    found = true;
-                    if (!server.isPrimary) { group.status = 'WARNING'; }
-                } else {
-                    server.haStatus = server.isPrimary ? 'not-master' : 'replica';
-                    if (server.isPrimary) { group.status = 'WARNING'; }
-                }
+                server.haStatus = !master ? 'unknown' : server.server === master ?
+                    (server.isPrimary ? 'master' : 'real-master') : (server.isPrimary ? 'not-master' : 'replica');
             });
-            if (haMaster !== undefined && !found) {
-                group.haWarning = haMaster;
-                group.status = 'WARNING';
+            if (!group.servers.length) { escalate(group, 'PENDING'); }
+            if (group.out_of_sync || (target.sentinels.length && group.haState !== 'OK')) {
+                escalate(group, 'WARNING');
             }
         });
     }
 
-    function appendHistory(target, key, metric, value, time) {
+    function appendHistory(previous, next, key, metric, value, time) {
         var id = key + ':' + metric;
-        if (!target.histories[id]) { target.histories[id] = []; }
-        var points = target.histories[id];
+        var points = (previous[id] || []).slice(-179);
         points.push([time, value === undefined ? null : value]);
-        if (points.length > 180) { points.shift(); }
+        next[id] = points;
+    }
+
+    function coverage(target, key) {
+        var isProxy = key === 'qps' || key === 'sessions';
+        var rows = isProxy ? target.proxies : target.groups;
+        var count = rows.filter(function (item) { return item[key] != null; }).length;
+        return (!count ? '尚未采集 ' : count < rows.length ? '部分采样 ' : '已采集 ') + count + '/' + rows.length +
+            (isProxy ? ' 个 Proxy' : ' 个 Group 的 Master');
     }
 
     function recordHistory(target) {
         var time = Date.now();
+        // 重建索引，已移除资源的历史随上一份快照释放。
+        var previous = target.histories;
+        var next = Object.create(null);
+        var sampled = target.proxies.filter(function (proxy) { return proxy.qps !== null; });
+        var members = JSON.stringify(sampled.map(function (proxy) { return proxy.token; }).sort());
+        target.comparableQps = sampled.length === target.proxies.length && members === target.qpsMembers &&
+            target.proxyCount === target.proxies.length;
+        if (members !== target.qpsMembers) { delete previous['cluster:qps']; }
+        target.proxyCount = target.proxies.length;
+        target.qpsMembers = members;
         ['qps', 'sessions', 'memory', 'keys'].forEach(function (metric) {
-            appendHistory(target, 'cluster', metric, target.totals[metric], time);
+            appendHistory(previous, next, 'cluster', metric, target.totals[metric], time);
         });
         target.proxies.forEach(function (proxy) {
-            appendHistory(target, 'proxy:' + proxy.token, 'qps', proxy.qps, time);
-            appendHistory(target, 'proxy:' + proxy.token, 'sessions', proxy.sessions, time);
-            appendHistory(target, 'proxy:' + proxy.token, 'fails', proxy.fails, time);
+            appendHistory(previous, next, 'proxy:' + proxy.token, 'qps', proxy.qps, time);
+            appendHistory(previous, next, 'proxy:' + proxy.token, 'sessions', proxy.sessions, time);
+            appendHistory(previous, next, 'proxy:' + proxy.token, 'fails', proxy.fails, time);
         });
         target.groups.forEach(function (group) {
-            appendHistory(target, 'group:' + group.id, 'memory', group.memory, time);
-            appendHistory(target, 'group:' + group.id, 'keys', group.keys, time);
+            appendHistory(previous, next, 'group:' + group.id, 'memory', group.memory, time);
+            appendHistory(previous, next, 'group:' + group.id, 'keys', group.keys, time);
         });
+        target.histories = next;
     }
 
     function normalize(product, raw, target) {
@@ -642,25 +732,37 @@ dashboard.factory('ClusterStore', ['Api', '$q', '$rootScope', function (Api, $q,
         target.issues = [];
         target.proxies.forEach(function (proxy) {
             if (proxy.status !== 'HEALTHY') {
-                target.issues.push({type: 'proxy', id: proxy.token, name: proxy.token, status: proxy.status, description: 'Proxy 状态需要检查'});
+                target.issues.push({type: 'proxy', id: proxy.token, name: proxy.token, status: proxy.status, description: proxy.observation.reason || 'Proxy 当前未上线'});
             }
         });
         target.groups.forEach(function (group) {
+            if (group.out_of_sync || (target.sentinels.length && group.haState !== 'OK')) {
+                var warnings = [];
+                if (group.out_of_sync) { warnings.push('拓扑未同步'); }
+                if (group.haState === 'CONFLICT') { warnings.push('HA 主节点冲突 · ' + group.haMaster); }
+                if (target.sentinels.length && !group.haMaster) { warnings.push('HA 主节点未知'); }
+                target.issues.push({type: 'group', id: group.id, name: group.name, status: 'WARNING', description: warnings.join(' · ')});
+            }
             group.servers.forEach(function (server) {
-                if (server.status !== 'HEALTHY' || !server.masterHealthy) {
-                    target.issues.push({type: 'group', id: group.id, name: server.server, status: server.status === 'HEALTHY' ? 'WARNING' : server.status, description: 'Group-' + group.id + ' 复制或连接状态异常'});
+                if (server.status !== 'HEALTHY') {
+                    target.issues.push({type: 'group', id: group.id, name: server.server, status: server.status, description: group.name + ' · ' + server.observation.reason});
                 }
             });
         });
         target.sentinels.forEach(function (sentinel) {
             if (sentinel.status !== 'HEALTHY') {
-                target.issues.push({type: 'sentinel', id: sentinel.server, name: sentinel.server, status: sentinel.status, description: sentinel.runidError || 'Sentinel 监控状态需要检查'});
+                target.issues.push({type: 'sentinel', id: sentinel.server, name: sentinel.server, status: sentinel.status, description: sentinel.observation.reason || sentinel.runidError || 'Sentinel 监控状态需要检查'});
             }
         });
+        if (target.sentinelOutOfSync) {
+            target.issues.push({type: 'sentinel', id: '', name: 'Sentinel', status: 'WARNING', description: 'HA 配置未同步'});
+        }
         var all = target.proxies.concat(target.sentinels);
         target.groups.forEach(function (group) { all = all.concat(group.servers); });
         target.totals.resources = all.length;
         target.totals.healthy = all.filter(function (item) { return item.status === 'HEALTHY'; }).length;
+        target.totals.unknown = all.filter(function (item) { return item.status === 'PENDING'; }).length;
+        target.totals.unhealthy = all.length - target.totals.healthy - target.totals.unknown;
         target.totals.issues = target.issues.length;
         recordHistory(target);
         target.updatedAt = new Date();
@@ -674,21 +776,26 @@ dashboard.factory('ClusterStore', ['Api', '$q', '$rootScope', function (Api, $q,
 
     function load(product, force) {
         var target = state(product);
-        if (target.updatedAt && !force) {
+        if (target.pending && !force) { return target.pending; }
+        if (target.updatedAt && !force && !target.error && Date.now() - target.updatedAt.getTime() < maxAge) {
             return $q.when(target);
         }
+        return fetchSnapshot(product, true);
+    }
+
+    function fetchSnapshot(product, full) {
+        var target = state(product);
         var sequence = ++sequences[product];
-        if (target.updatedAt) {
-            target.refreshing = true;
-        } else {
-            target.loading = true;
-        }
-        target.error = null;
-        return Api.overview(product).then(function (overview) {
+        target.refreshing = !!target.updatedAt;
+        target.loading = !target.updatedAt;
+        var request = full ? Api.overview(product) : Api.stats(product);
+        target.pending = request.then(function (data) {
             if (sequence !== sequences[product]) { return target; }
-            target.model = overview.model || {};
-            target.config = overview.config || {};
-            return normalize(product, overview.stats || {}, target);
+            if (full) {
+                target.model = data.model || {};
+                target.config = data.config || {};
+            }
+            return normalize(product, full ? data.stats || {} : data || {}, target);
         }).catch(function (response) {
             if (sequence === sequences[product]) {
                 target.loading = false;
@@ -697,30 +804,21 @@ dashboard.factory('ClusterStore', ['Api', '$q', '$rootScope', function (Api, $q,
                 target.forbidden = Api.isForbidden(response);
             }
             return $q.reject(response);
+        }).finally(function () {
+            if (sequence === sequences[product]) { target.pending = null; }
         });
+        return target.pending;
     }
 
     function refresh(product) {
-        var target = state(product);
-        var sequence = ++sequences[product];
-        target.refreshing = true;
-        target.error = null;
-        return Api.stats(product).then(function (raw) {
-            if (sequence !== sequences[product]) { return target; }
-            return normalize(product, raw, target);
-        }).catch(function (response) {
-            if (sequence === sequences[product]) {
-                target.refreshing = false;
-                target.error = Api.errorMessage(response);
-                target.forbidden = Api.isForbidden(response);
-            }
-            return $q.reject(response);
-        });
+        return fetchSnapshot(product, !state(product).updatedAt);
     }
 
+    // 资源刚被移除时旧行仍可能参与本轮脏检查，空序列也必须保持引用稳定。
+    var noSamples = Object.freeze([]);
     function history(product, key, metric) {
         var target = state(product);
-        return target.histories[key + ':' + metric] || [];
+        return target.histories[key + ':' + metric] || noSamples;
     }
 
     return {
@@ -728,6 +826,7 @@ dashboard.factory('ClusterStore', ['Api', '$q', '$rootScope', function (Api, $q,
         load: load,
         refresh: refresh,
         history: history,
-        clear: function (product) { delete cache[product]; }
+        coverage: coverage,
+        clear: function (product) { sequences[product]++; delete cache[product]; }
     };
 }]);

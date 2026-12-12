@@ -10,6 +10,14 @@
 make codis-fe
 ```
 
+Makefile 只发布运行所需的脚本、样式、图标与第三方许可信息。直接用 `--assets-dir` 指向源码树时，FE 仍会在启动时缓存该目录中的全部文件。增加运行时依赖后，请同步更新 Makefile 中的 `FE_RUNTIME_ASSETS`。
+
+建议先更新 Dashboard，再更新 FE。旧客户端可以省略下面的校验字段，旧 Dashboard 无法提供相应保护。
+
+- ACL 整量提交携带编辑时的 `expected_revision`。遇到冲突会保留草稿并回读最新版本。
+- Rebalance 执行携带 `expected_plan`。按 Slot ID 升序拼接十进制 `sid=gid\n`，每项以换行结束，计算 SHA-256 小写十六进制摘要。Dashboard 在写入锁内核对重新计算的计划。
+- 迁移使用当前 Codis 拓扑时，端点携带已确认的 `expected_groups`。Dashboard 解析分片时核对 Master 和 Slot 范围。
+
 沿用原有的 Dashboard 列表或 coordinator 配置启动，例如：
 
 ```bash
@@ -64,6 +72,17 @@ Mock 包含 `codis-demo`、`codis-order`、`codis-cache` 三个产品，以及 P
 - 抽屉详情和编辑不会改变原列表的筛选、分页或滚动上下文。
 - 真实模式的趋势图只使用当前浏览器会话从 Dashboard 采样得到的数据，不伪造历史监控；Sentinel 没有对应历史序列时显示空状态。
 - 页面切换和组件销毁时会清理定时器与图表实例，并忽略迟到请求；容器尺寸变化后图表自动调整。
+
+真实模式保留 `codis.console.` 前缀。Mock 偏好、操作记录和任务 ID 使用独立的 `codis.mock.console.` 前缀。拓扑快照在重新进入页面时最多复用 5 秒，浏览器切到后台时暂停定时采样。集群列表每 30 秒重新发现，首次为空或当前产品不在列表时先间隔 5 秒重试两次。
+
+## 本地回归
+
+已安装项目的浏览器测试依赖和 Chromium 时，可以从仓库根目录运行隔离测试。测试拦截全部网络请求，不需要集群。
+
+```bash
+cd scripts/validation/browser
+./node_modules/.bin/playwright test tests/console.spec.js --reporter=list
+```
 
 ## 代码结构
 

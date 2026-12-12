@@ -7,7 +7,7 @@ dashboard.component('recoveryPage', {
     template: `
         <div class="recovery-page">
             <page-header title="PITR 数据闪回"
-                description="按 Unix 时间点截断 Group Master 的 AOF，将数据闪回到指定时刻，并跟踪 shutdown、截断、恢复与副本重同步的完整过程。">
+                description="按 Unix 秒截断 Group Master 的 AOF，跟踪闪回和副本重同步进度。">
                 <button type="button" class="button button-primary" ng-click="$ctrl.newTask()"
                     ng-disabled="$ctrl.submitting || $ctrl.actionSubmitting || $ctrl.confirming">
                     <ui-icon name="plus" size="16"></ui-icon>
@@ -70,7 +70,6 @@ dashboard.component('recoveryPage', {
                             <ui-icon class="filter-select__leading" name="filter" size="15"></ui-icon>
                             <select ng-model="$ctrl.filters.status" ng-change="$ctrl.filtersChanged()"
                                 ng-options="option.value as option.label for option in $ctrl.statusOptions" aria-label="状态筛选">
-                                <option value="">全部状态</option>
                             </select>
                             <ui-icon class="filter-select__trailing" name="chevron-down" size="13"></ui-icon>
                         </label>
@@ -202,7 +201,9 @@ dashboard.component('recoveryPage', {
                             ng-model="$ctrl.editor.truncateTs" ng-change="$ctrl.clearEditorError('truncateTs')"
                             ng-disabled="$ctrl.submitting" placeholder="例如 1716000000" autocomplete="off" required>
                         <p class="form-hint">truncate_ts 必须是非负安全整数；当前后端要求大于 0，因此会拒绝 0（1970-01-01 00:00:00 UTC）。</p>
-                        <p class="form-hint">对应本地时间：{{$ctrl.draftLocalTime()}}</p>
+                        <p class="form-hint">对应本地时间（{{$ctrl.timezone}}）{{$ctrl.draftLocalTime()}}</p>
+                        <button type="button" class="text-button" ng-if="$ctrl.isMilliseconds()" ng-disabled="$ctrl.submitting"
+                            ng-click="$ctrl.convertTimestamp()">检测到毫秒，转换为 Unix 秒</button>
                         <p class="form-error" ng-if="$ctrl.fieldErrors.truncateTs" role="alert">{{$ctrl.fieldErrors.truncateTs}}</p>
                     </div>
                 </div>
@@ -221,12 +222,13 @@ dashboard.component('recoveryPage', {
             </resource-drawer>
         </div>
     `,
-    controller: ['Api', 'Activity', 'ClusterStore', 'Confirm', 'Format', 'Preferences', 'Toast', '$scope', '$timeout',
-        function (Api, Activity, ClusterStore, Confirm, Format, Preferences, Toast, $scope, $timeout) {
+    controller: ['Api', 'Activity', 'ClusterStore', 'Confirm', 'Format', 'Preferences', 'Toast', '$scope', 'VisibleTimeout',
+        function (Api, Activity, ClusterStore, Confirm, Format, Preferences, Toast, $scope, visibleTimeout) {
             var ctrl = this;
             var maxSafeInteger = Number.MAX_SAFE_INTEGER || 9007199254740991;
             var terminalStates = {succeeded: true, failed: true, cancelled: true};
             var baseStatusOptions = [
+                {value: '', label: '全部状态'},
                 {value: 'pending', label: '等待处理 · pending'},
                 {value: 'validating', label: '校验目标 · validating'},
                 {value: 'checking_prereq', label: '检查前置条件 · checking_prereq'},
@@ -400,13 +402,13 @@ dashboard.component('recoveryPage', {
 
             function buildColumns() {
                 return [
-                    {key: 'idDisplay', label: 'Job ID', type: 'link', sortable: true, width: 250},
-                    {key: 'server_addr', label: 'Server', sortable: true, width: 165},
+                    {key: 'idDisplay', label: 'Job ID', type: 'link', sortable: true, width: 170},
                     {key: 'stateDisplay', label: 'State', type: 'status', sortable: true, width: 145},
-                    {key: 'stepDisplay', label: '当前 / 最近步骤', sortable: true, width: 165},
-                    {key: 'truncate_ts', label: 'Truncate TS（Unix 秒）', type: 'number', sortable: true, width: 165},
                     {key: 'errorDisplay', label: 'Error', sortable: true, width: 220},
-                    {key: 'created_at', label: '创建时间 · created_at', type: 'date', sortable: true, width: 155},
+                    {key: 'server_addr', label: 'Server', sortable: true, width: 165},
+                    {key: 'stepDisplay', label: '当前 / 最近步骤', sortable: true, optional: true, width: 165},
+                    {key: 'truncate_ts', label: 'Truncate TS（Unix 秒）', type: 'number', sortable: true, optional: true, width: 165},
+                    {key: 'created_at', label: '创建时间 · created_at', type: 'date', sortable: true, optional: true, width: 155},
                     {key: 'actions', label: '操作', type: 'actions', width: 225, actions: rowActions}
                 ];
             }
@@ -427,8 +429,8 @@ dashboard.component('recoveryPage', {
                 ctrl.metrics = [
                     {key: 'total', title: '任务总数', value: ctrl.jobs.length, caption: '当前 product 的全部 PITR 任务', icon: 'history'},
                     {key: 'running', title: '运行中', value: running, caption: '所有非终态任务', icon: 'activity', theme: running ? 'primary' : 'neutral'},
-                    {key: 'succeeded', title: '成功', value: succeeded, caption: 'state = succeeded', icon: 'check'},
-                    {key: 'unsuccessful', title: '失败或取消', value: unsuccessful, caption: 'failed + cancelled', icon: 'alert', status: unsuccessful ? 'WARNING' : ''}
+                    {key: 'succeeded', title: '成功', value: succeeded, caption: '已完成闪回', icon: 'check'},
+                    {key: 'unsuccessful', title: '失败或取消', value: unsuccessful, caption: '包含失败与取消', icon: 'alert'}
                 ];
             }
 
@@ -533,15 +535,28 @@ dashboard.component('recoveryPage', {
                 return parsed;
             }
 
+            ctrl.timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+            ctrl.isMilliseconds = function () {
+                return /^\d{13}$/.test(String(ctrl.editor && ctrl.editor.truncateTs || '').trim());
+            };
+            ctrl.convertTimestamp = function () {
+                if (!ctrl.isMilliseconds()) { return; }
+                ctrl.editor.truncateTs = String(Math.floor(Number(ctrl.editor.truncateTs) / 1000));
+                ctrl.clearEditorError('truncateTs');
+            };
             ctrl.draftLocalTime = function () {
+                if (ctrl.isMilliseconds()) { return '请先转换为秒'; }
                 var value = parseTimestamp(ctrl.editor && ctrl.editor.truncateTs);
                 return value === null ? '—' : unixSecondsDate(value);
             };
 
+            var mastersAt;
             function updateMasterOptions(state) {
                 if (!state || state.product !== ctrl.product) {
                     return;
                 }
+                if (state.updatedAt && mastersAt === state.updatedAt) { return; }
+                mastersAt = state.updatedAt;
                 var options = [];
                 var seen = {};
                 (state.groups || []).forEach(function (group) {
@@ -578,7 +593,7 @@ dashboard.component('recoveryPage', {
 
             function stopPolling() {
                 if (pollTimer !== null) {
-                    $timeout.cancel(pollTimer);
+                    visibleTimeout.cancel(pollTimer);
                     pollTimer = null;
                 }
             }
@@ -596,7 +611,7 @@ dashboard.component('recoveryPage', {
                 if (destroyed || !ctrl.loaded || ctrl.requestInFlight || busy() || ctrl.forbidden || !hasActiveJobs()) {
                     return;
                 }
-                pollTimer = $timeout(function () {
+                pollTimer = visibleTimeout(function () {
                     pollTimer = null;
                     if (!destroyed && !busy()) {
                         loadJobs({background: true, poll: true});
@@ -930,6 +945,10 @@ dashboard.component('recoveryPage', {
                     ctrl.fieldErrors.truncateTs = '请输入 0 到 ' + Format.number(maxSafeInteger) + ' 之间的非负安全整数（Unix 秒）';
                 } else if (timestamp === 0) {
                     ctrl.fieldErrors.truncateTs = '当前后端明确拒绝 truncate_ts = 0，请输入大于 0 的 Unix 秒时间戳';
+                } else if (ctrl.isMilliseconds()) {
+                    ctrl.fieldErrors.truncateTs = '输入疑似毫秒时间戳，请先转换为 Unix 秒';
+                } else if (timestamp > Math.floor(Date.now() / 1000)) {
+                    ctrl.fieldErrors.truncateTs = '截断时间不能晚于当前时间，请核对本机时钟和时区';
                 }
                 if (ctrl.fieldErrors.serverAddr || ctrl.fieldErrors.truncateTs) {
                     ctrl.drawerError = '请修正表单中的错误后重试';
@@ -953,7 +972,7 @@ dashboard.component('recoveryPage', {
                     details: [
                         'server_addr: ' + value.serverAddr,
                         'truncate_ts: ' + value.truncateTs,
-                        '本地时间: ' + localTime,
+                        '本地时间（' + ctrl.timezone + '）' + localTime,
                         '将执行 SHUTDOWN、AOF 截断，并等待外部恢复与副本重同步。'
                     ],
                     confirmText: '确认 SHUTDOWN 并创建',
@@ -1130,6 +1149,7 @@ dashboard.component('recoveryPage', {
                 ctrl.forbidden = false;
                 ctrl.lastUpdated = null;
                 ctrl.masterOptions = [];
+                mastersAt = null;
                 ctrl.selectedMaster = '';
                 ctrl.editor = newEditor();
                 ctrl.editorOpen = false;

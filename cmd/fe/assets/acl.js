@@ -8,7 +8,7 @@ dashboard.component('securityPage', {
         <div class="security-page">
             <page-header title="安全与限流"
                 description="集中管理 Redis 访问控制、用户规则与每个 Proxy 的 QPS 上限。">
-                <status-tag status="$ctrl.acl.syncTone()" label="{{$ctrl.acl.syncLabel()}}"></status-tag>
+                <status-tag ng-if="$ctrl.activeTab === 'acl' && $ctrl.acl.loaded" status="$ctrl.acl.syncTone()" label="ACL · {{$ctrl.acl.syncLabel()}}"></status-tag>
             </page-header>
 
             <div class="tabs" role="tablist" aria-label="安全与限流功能">
@@ -55,13 +55,15 @@ dashboard.component('securityPage', {
                                 <p>所有修改都会整量提交用户列表；未修改用户的既有密码由 Dashboard 保留。</p>
                             </div>
                             <div class="card-actions">
+                                <button class="button button-secondary" type="button" ng-if="$ctrl.acl.needsSync"
+                                    ng-disabled="$ctrl.acl.blocked()" ng-click="$ctrl.acl.resync()">重新同步当前版本</button>
                                 <button class="button button-secondary" type="button"
                                     ng-click="$ctrl.acl.refresh()" ng-disabled="$ctrl.acl.refreshing || $ctrl.acl.submitting">
                                     <ui-icon name="refresh" size="16" ng-class="{'is-spinning': $ctrl.acl.refreshing}"></ui-icon>
                                     {{$ctrl.acl.refreshing ? '刷新中' : '刷新'}}
                                 </button>
                                 <button class="button button-primary" type="button"
-                                    ng-click="$ctrl.acl.newUser()" ng-disabled="$ctrl.acl.submitting || $ctrl.acl.confirming">
+                                    ng-click="$ctrl.acl.newUser()" ng-disabled="$ctrl.acl.blocked()">
                                     <ui-icon name="plus" size="16"></ui-icon>新增用户
                                 </button>
                             </div>
@@ -80,7 +82,7 @@ dashboard.component('securityPage', {
                                 <status-tag status="$ctrl.acl.enabledTone()" label="{{$ctrl.acl.enabledLabel()}}"></status-tag>
                                 <button class="button" ng-class="$ctrl.acl.model.enabled ? 'button-danger' : 'button-primary'"
                                     type="button" ng-click="$ctrl.acl.toggleGlobal()"
-                                    ng-disabled="$ctrl.acl.submitting || $ctrl.acl.confirming || $ctrl.acl.refreshing">
+                                    ng-disabled="$ctrl.acl.blocked()">
                                     {{$ctrl.acl.model.enabled ? '停用访问控制' : '启用访问控制'}}
                                 </button>
                             </div>
@@ -126,9 +128,15 @@ dashboard.component('securityPage', {
                     title="$ctrl.acl.editor.isNew ? '新增 ACL 用户' : '编辑 ACL 用户'"
                     subtitle="'用户列表将整量提交；留空新密码不会改变既有密码'"
                     width="720" submitting="$ctrl.acl.submitting"
-                    submit-disabled="$ctrl.acl.submitting || !$ctrl.acl.editor" submit-label="保存用户"
+                    submit-disabled="$ctrl.acl.blocked() || !$ctrl.acl.editor || $ctrl.acl.editorRevision !== $ctrl.acl.model.revision" submit-label="保存用户"
                     show-submit="true" error="$ctrl.acl.drawerError"
                     on-close="$ctrl.acl.closeEditor()" on-submit="$ctrl.acl.saveUser()">
+                    <div class="inline-alert inline-alert--warning" ng-if="$ctrl.acl.editorRevision !== $ctrl.acl.model.revision">
+                        <div>草稿基于版本 #{{$ctrl.acl.editorRevision}}，当前已是 #{{$ctrl.acl.model.revision}}。请保留所需输入，关闭后重新打开核对。
+                            <p>当前用户配置 · {{$ctrl.acl.currentRules()}}</p>
+                            <p>草稿规则 · {{$ctrl.acl.editor.rulesText || '无'}}</p>
+                        </div>
+                    </div>
                     <div class="form-grid">
                         <div class="form-group" ng-class="{'has-error': $ctrl.acl.editorErrors.name}">
                             <label class="form-label" for="acl-user-name">用户名</label>
@@ -286,14 +294,14 @@ dashboard.component('securityPage', {
                         name: 'edit',
                         label: '编辑',
                         icon: 'edit',
-                        disabled: function () { return acl.submitting || acl.confirming; }
+                        disabled: function () { return acl.blocked(); }
                     },
                     {
                         name: 'delete',
                         label: '删除',
                         icon: 'trash',
                         danger: true,
-                        disabled: function () { return acl.submitting || acl.confirming; }
+                        disabled: function () { return acl.blocked(); }
                     }
                 ];
             }
@@ -354,15 +362,15 @@ dashboard.component('securityPage', {
                         key: 'sync',
                         title: '同步状态',
                         value: acl.syncLabel(),
-                        caption: acl.model.syncStatus || '—',
+                        caption: acl.refreshError ? '当前为上次快照' : acl.syncUncertain ? '请核对 Redis 节点' : acl.model.syncStatus || '—',
                         icon: 'refresh',
                         theme: 'neutral'
                     },
                     {
                         key: 'updated',
-                        title: '更新时间',
-                        value: displayDate(acl.model.updatedAt),
-                        caption: 'updated_at',
+                        title: acl.model.updatedAt ? '更新时间' : '本次读取时间',
+                        value: displayDate(acl.model.updatedAt || acl.lastUpdated).slice(11),
+                        caption: displayDate(acl.model.updatedAt || acl.lastUpdated).slice(0, 10),
                         icon: 'clock',
                         theme: 'neutral'
                     }
@@ -380,6 +388,7 @@ dashboard.component('securityPage', {
             };
 
             acl.syncLabel = function () {
+                if (acl.refreshError || acl.syncUncertain) { return '同步状态未知'; }
                 var status = acl.model.syncStatus;
                 if (status === 'ready') { return '已同步'; }
                 if (status === 'not_configured') { return '未配置'; }
@@ -388,6 +397,7 @@ dashboard.component('securityPage', {
             };
 
             acl.syncTone = function () {
+                if (acl.refreshError || acl.syncUncertain) { return 'warning'; }
                 var status = acl.model.syncStatus;
                 if (status === 'ready') { return 'success'; }
                 if (status && status.indexOf('proxy_sync_failed:') === 0) { return 'error'; }
@@ -498,7 +508,6 @@ dashboard.component('securityPage', {
                 var hadData = acl.loaded;
                 acl.initialLoading = !hadData;
                 acl.refreshing = hadData;
-                acl.refreshError = '';
                 if (!hadData) {
                     acl.loadError = '';
                     acl.refreshFeedback = '';
@@ -509,7 +518,9 @@ dashboard.component('securityPage', {
                 return Api.request('GET', product, '/api/topom/acl/{xauth}').then(function (data) {
                     if (destroyed || sequence !== requestSequence || product !== ctrl.product) { return; }
                     data = data || {};
+                    if (acl.model.revision !== data.revision) { acl.syncUncertain = false; }
                     acl.model = normalizeModel(data);
+                    acl.needsSync = acl.model.syncStatus.indexOf('proxy_sync_failed:') === 0 || (acl.syncUncertain && acl.model.revision > 0);
                     acl.users = (angular.isArray(data.users) ? data.users : []).map(normalizeUser);
                     acl.loaded = true;
                     acl.lastUpdated = new Date();
@@ -525,6 +536,7 @@ dashboard.component('securityPage', {
                     var message = Api.errorMessage(response);
                     if (acl.loaded) {
                         acl.refreshError = message;
+                        updateMetrics();
                         acl.refreshFeedback = (options.manual ? '手动' : '后台') + '刷新失败，已保留原配置';
                         if (options.manual) { Toast.error(message); }
                     } else {
@@ -544,6 +556,7 @@ dashboard.component('securityPage', {
             };
 
             acl.retry = function () {
+                if (acl.submitting || acl.refreshing) { return; }
                 return loadACL({manual: true, background: acl.loaded});
             };
 
@@ -551,19 +564,29 @@ dashboard.component('securityPage', {
                 if (acl.editor) { acl.editor.newPassword = ''; }
             }
 
+            acl.currentRules = function () {
+                var user = acl.users.find(function (item) { return item.name === acl.editor.name; });
+                if (!user) { return '用户不存在'; }
+                return (user.enabled ? '启用' : '停用') + ' · DB ' + (hasDB(user) ? user.db : '未绑定') +
+                    ' · ' + user.rules.join(' ');
+            };
+            acl.blocked = function () {
+                return acl.submitting || acl.confirming || acl.refreshing || !!acl.refreshError;
+            };
             acl.newUser = function () {
-                if (acl.submitting || acl.confirming) { return; }
+                if (acl.blocked()) { return; }
                 scrubEditor();
                 acl.editor = newEditor();
                 acl.editorErrors = {};
                 acl.drawerError = '';
                 acl.operationError = '';
                 acl.moreOpen = false;
+                acl.editorRevision = acl.model.revision;
                 acl.editorOpen = true;
             };
 
             acl.editUser = function (row) {
-                if (acl.submitting || acl.confirming) { return; }
+                if (acl.blocked()) { return; }
                 var user = row && row.source ? row.source : null;
                 if (!user && row) {
                     for (var i = 0; i < acl.users.length; i++) {
@@ -592,6 +615,7 @@ dashboard.component('securityPage', {
                 acl.drawerError = '';
                 acl.operationError = '';
                 acl.moreOpen = hasDB(user);
+                acl.editorRevision = acl.model.revision;
                 acl.editorOpen = true;
             };
 
@@ -672,8 +696,30 @@ dashboard.component('securityPage', {
                 });
             }
 
+            acl.resync = function () {
+                if (acl.blocked() || !acl.needsSync) { return; }
+                var product = ctrl.product;
+                var revision = acl.model.revision;
+                acl.confirming = true;
+                Confirm.open({
+                    title: '重新同步 ACL？',
+                    message: '将已保存的配置重新下发到 Redis 与 Proxy，不会生成新版本。',
+                    details: '当前版本 #' + revision, confirmText: '确认重新同步'
+                }).then(function () {
+                    if (destroyed || product !== ctrl.product) { return; }
+                    acl.confirming = false;
+                    submitACL([], {kind: 'sync', revision: revision, successMessage: '已重新同步 ACL'});
+                }, function () {
+                    if (product === ctrl.product) { acl.confirming = false; }
+                });
+            };
+
             function submitACL(users, options) {
-                if (acl.submitting || destroyed) { return; }
+                if (acl.blocked() || destroyed) { return; }
+                if (options.revision == null || acl.model.revision !== options.revision) {
+                    acl.operationError = 'ACL 版本不可用或已变化，请刷新并重新核对。';
+                    return;
+                }
                 var product = ctrl.product;
                 if (!product) { return; }
                 var sequence = ++mutationSequence;
@@ -683,7 +729,10 @@ dashboard.component('securityPage', {
                 acl.operationError = '';
                 if (options.kind === 'user') { acl.drawerError = ''; }
 
-                Api.request('PUT', product, '/api/topom/acl/{xauth}', {
+                var sync = options.kind === 'sync';
+                var path = sync ? '/api/topom/acl/sync/{xauth}' : '/api/topom/acl/{xauth}';
+                return Api.request('PUT', product, path, sync ? undefined : {
+                    expected_revision: options.revision,
                     enabled: options.enabled === true,
                     users: usersForRequest
                 }).then(function () {
@@ -694,17 +743,31 @@ dashboard.component('securityPage', {
                         scrubEditor();
                     }
                     acl.drawerError = '';
+                    acl.syncUncertain = false;
                     Toast.success(options.successMessage);
-                    loadACL({background: true, afterSave: true});
+                    return loadACL({background: true, afterSave: true});
                 }).catch(function (response) {
                     if (destroyed || sequence !== mutationSequence || product !== ctrl.product) { return; }
                     var message = Api.errorMessage(response);
-                    if (options.kind === 'user') {
-                        acl.drawerError = message;
-                    } else {
-                        acl.operationError = message;
-                    }
-                    Toast.error(message);
+                    return loadACL({background: true}).then(function () {
+                        if (destroyed || sequence !== mutationSequence || product !== ctrl.product) { return; }
+                        var result;
+                        if (acl.refreshError) {
+                            result = '回读失败，保存和同步结果未知，请关闭后刷新。';
+                        } else if (/revision conflict/.test(message)) {
+                            result = '版本冲突，本次修改未写入。最新版本 #' + acl.model.revision + '。';
+                        } else if (acl.model.syncStatus.indexOf('proxy_sync_failed:') === 0) {
+                            result = '已保存的版本 #' + acl.model.revision + ' 尚未同步到全部 Proxy，可重新同步当前版本。';
+                        } else if (acl.model.revision !== options.revision) {
+                            result = '最新版本为 #' + acl.model.revision + '，请先核对实际用户配置。';
+                        } else {
+                            result = '配置版本未变化，部分 Redis 节点可能已应用变更，请核对后再操作。';
+                            acl.syncUncertain = true;
+                            acl.needsSync = acl.model.revision > 0;
+                            updateMetrics();
+                        }
+                        acl[options.kind === 'user' ? 'drawerError' : 'operationError'] = result + ' ' + message;
+                    });
                 }).finally(function () {
                     clearPayloadPasswords(usersForRequest);
                     if (destroyed || sequence !== mutationSequence || product !== ctrl.product) { return; }
@@ -777,7 +840,7 @@ dashboard.component('securityPage', {
                 }
 
                 submitACL(users, {
-                    kind: 'user',
+                    kind: 'user', revision: acl.editorRevision,
                     enabled: acl.model.enabled === true,
                     successMessage: editor.isNew ? 'ACL 用户已新增，正在刷新配置' : 'ACL 用户已保存，正在刷新配置'
                 });
@@ -788,8 +851,9 @@ dashboard.component('securityPage', {
             }
 
             acl.toggleGlobal = function () {
-                if (acl.submitting || acl.confirming || destroyed) { return; }
+                if (acl.blocked() || destroyed) { return; }
                 var product = confirmProduct();
+                var revision = acl.model.revision;
                 var nextEnabled = acl.model.enabled !== true;
                 acl.confirming = true;
                 acl.operationError = '';
@@ -804,7 +868,7 @@ dashboard.component('securityPage', {
                     if (destroyed || product !== ctrl.product) { return; }
                     acl.confirming = false;
                     submitACL(cloneCurrentUsers(), {
-                        kind: 'global',
+                        kind: 'global', revision: revision,
                         enabled: nextEnabled,
                         successMessage: nextEnabled ? '访问控制已启用，正在刷新配置' : '访问控制已停用，正在刷新配置'
                     });
@@ -814,11 +878,12 @@ dashboard.component('securityPage', {
             };
 
             acl.deleteUser = function (row) {
-                if (acl.submitting || acl.confirming || destroyed) { return; }
+                if (acl.blocked() || destroyed) { return; }
                 var user = row && row.source ? row.source : null;
                 var name = user ? user.name : row && row.name;
                 if (!name) { return; }
                 var product = confirmProduct();
+                var revision = acl.model.revision;
                 acl.confirming = true;
                 acl.operationError = '';
                 Confirm.open({
@@ -835,7 +900,7 @@ dashboard.component('securityPage', {
                         return;
                     }
                     submitACL(users, {
-                        kind: 'delete',
+                        kind: 'delete', revision: revision,
                         enabled: acl.model.enabled === true,
                         successMessage: 'ACL 用户已删除，正在刷新配置'
                     });
@@ -848,6 +913,7 @@ dashboard.component('securityPage', {
                 requestSequence++;
                 mutationSequence++;
                 scrubEditor();
+                acl.syncUncertain = false;
                 acl.model = emptyModel();
                 acl.users = [];
                 acl.filteredRows = [];
@@ -906,7 +972,7 @@ dashboard.component('securityPage', {
             ], persistState);
 
             $scope.$on('cluster:refreshRequested', function (event, payload) {
-                if (!destroyed && payload && payload.product === ctrl.product) {
+                if (!destroyed && !acl.submitting && !acl.refreshing && payload && payload.product === ctrl.product) {
                     loadACL({background: true});
                 }
             });

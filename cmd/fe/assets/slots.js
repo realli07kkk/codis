@@ -290,21 +290,20 @@ dashboard.component('slotsPage', {
                         <label>
                             <span class="form-label">Slot ID / Group 关键词</span>
                             <input class="form-control" type="search" ng-model="$ctrl.filters.search"
+                                ng-keydown="$ctrl.jumpToSlot($event)"
                                 ng-model-options="{debounce: 180}" ng-change="$ctrl.filtersChanged()"
-                                placeholder="例如：120、Slot-120、Group-2" autocomplete="off">
+                                placeholder="输入编号后按回车定位，或搜索 Group-2" autocomplete="off">
                         </label>
                         <label>
                             <span class="form-label">状态</span>
                             <select class="form-control" ng-model="$ctrl.filters.status" ng-change="$ctrl.filtersChanged()"
                                 ng-options="option.value as option.label for option in $ctrl.statusOptions" aria-label="Slot 状态筛选">
-                                <option value="">全部状态</option>
                             </select>
                         </label>
                         <label>
                             <span class="form-label">Group</span>
                             <select class="form-control" ng-model="$ctrl.filters.group" ng-change="$ctrl.filtersChanged()"
                                 ng-options="option.value as option.label for option in $ctrl.groupFilterOptions" aria-label="Slot Group 筛选">
-                                <option value="">全部 Group</option>
                             </select>
                         </label>
                         <label>
@@ -351,10 +350,10 @@ dashboard.component('slotsPage', {
                         action-label="清除筛选" on-action="$ctrl.clearFilters()"></empty-state>
 
                     <div class="slot-grid" ng-if="!$ctrl.hasSlotFilters() || $ctrl.filteredSlots.length"
-                        role="group" aria-label="1024 个 Slot，点击格子查看详情">
-                        <button type="button" ng-repeat="slot in $ctrl.visibleSlots track by slot.uid"
-                            class="slot-cell {{::slot.className}}" data-slot-id="{{::slot.id}}"
-                            aria-label="{{::slot.ariaLabel}}" title="{{::slot.title}}">
+                        role="group" aria-label="使用方向键定位 Slot，Home 和 End 跳至首尾，回车查看详情">
+                        <button type="button" ng-repeat="slot in $ctrl.visibleSlots track by slot.id"
+                            class="slot-cell {{slot.className}}" ng-attr-tabindex="{{slot.id === $ctrl.focusedSlot ? 0 : -1}}" data-slot-id="{{::slot.id}}"
+                            aria-label="{{slot.ariaLabel}}" title="{{slot.title}}">
                             <span aria-hidden="true">{{::slot.text}}</span>
                         </button>
                     </div>
@@ -506,7 +505,7 @@ dashboard.component('slotsPage', {
                     <input id="slots-action-interval" class="form-control" type="text" inputmode="numeric"
                         ng-model="$ctrl.intervalForm.interval" ng-disabled="$ctrl.submitting || $ctrl.confirming"
                         ng-change="$ctrl.clearFormError('interval', 'interval')" autocomplete="off" required>
-                    <p class="form-hint">必须是非负整数；0 表示不额外等待。失败时保留输入，不会关闭抽屉。</p>
+                    <p class="form-hint">范围 0–1,000,000 微秒（1 秒），0 表示不额外等待。</p>
                     <p class="form-error" ng-if="$ctrl.intervalErrors.interval" role="alert">{{$ctrl.intervalErrors.interval}}</p>
                 </div>
             </resource-drawer>
@@ -514,7 +513,7 @@ dashboard.component('slotsPage', {
             <resource-drawer open="$ctrl.rebalanceOpen" title="'自动 Rebalance 执行预览'"
                 subtitle="'预览由 confirm=0 生成；只有在此抽屉确认后才会调用 confirm=1'"
                 width="760" submitting="$ctrl.submitting" show-submit="true"
-                submit-disabled="$ctrl.submitting || $ctrl.confirming || !$ctrl.rebalancePreview || !$ctrl.rebalancePreview.total"
+                submit-disabled="$ctrl.submitting || $ctrl.confirming || !$ctrl.rebalancePreview || !$ctrl.rebalancePreview.total || !$ctrl.rebalancePreviewProduct"
                 submit-label="确认执行 Rebalance" error="$ctrl.rebalanceError"
                 on-close="$ctrl.closeRebalance()" on-submit="$ctrl.executeRebalance()">
                 <div ng-if="$ctrl.rebalancePreview">
@@ -547,8 +546,8 @@ dashboard.component('slotsPage', {
         </div>
     `,
     controller: ['Api', 'Activity', 'ClusterStore', 'Confirm', 'Format', 'Preferences', 'Toast',
-        '$element', '$scope', '$timeout',
-        function (Api, Activity, ClusterStore, Confirm, Format, Preferences, Toast, $element, $scope, $timeout) {
+        '$element', '$scope', 'VisibleTimeout',
+        function (Api, Activity, ClusterStore, Confirm, Format, Preferences, Toast, $element, $scope, visibleTimeout) {
             var ctrl = this;
             var SLOT_COUNT = 1024;
             var MAX_SLOT_ID = SLOT_COUNT - 1;
@@ -594,7 +593,6 @@ dashboard.component('slotsPage', {
             var loadPromise = null;
             var refreshPromise = null;
             var pollTimer = null;
-            var renderVersion = 0;
             var lastAppliedState = null;
             var lastAppliedAt = null;
             var activeConfirmation = null;
@@ -649,6 +647,7 @@ dashboard.component('slotsPage', {
             ctrl.intervalForm = {interval: ''};
 
             ctrl.statusOptions = [
+                {value: '', label: '全部状态'},
                 {value: 'assigned', label: 'Assigned · 已分配'},
                 {value: 'offline', label: 'Offline · Group 0'},
                 {value: 'pending', label: 'Pending · 等待执行'},
@@ -970,7 +969,7 @@ dashboard.component('slotsPage', {
                     return {value: String(id), label: groupName(id)};
                 });
                 options.push({value: 'unknown', label: 'Unknown · 未上报'});
-                ctrl.groupFilterOptions = options;
+                ctrl.groupFilterOptions = [{value: '', label: '全部 Group'}].concat(options);
             }
 
             function matchesFilters(slot) {
@@ -995,11 +994,12 @@ dashboard.component('slotsPage', {
             };
 
             function applyFilters(persist) {
+                if (ctrl.filters.group == null) { ctrl.filters.group = ''; }
+                if (ctrl.filters.status == null) { ctrl.filters.status = ''; }
                 var active = ctrl.hasSlotFilters();
                 var onlyMatches = ctrl.filters.display === 'filter';
                 var filtered = [];
                 var visible = [];
-                var version = ++renderVersion;
                 ctrl.slots.forEach(function (slot) {
                     var matches = matchesFilters(slot);
                     if (matches) {
@@ -1009,7 +1009,6 @@ dashboard.component('slotsPage', {
                         return;
                     }
                     visible.push({
-                        uid: version + '-' + slot.id,
                         id: slot.id,
                         className: slot.className + (active && !matches ? ' is-dimmed' : ''),
                         ariaLabel: slot.ariaLabel,
@@ -1019,6 +1018,9 @@ dashboard.component('slotsPage', {
                 });
                 ctrl.filteredSlots = filtered;
                 ctrl.visibleSlots = visible;
+                if (!visible.some(function (item) { return item.id === ctrl.focusedSlot; })) {
+                    ctrl.focusedSlot = visible.length ? visible[0].id : null;
+                }
                 if (persist) {
                     persistFilters();
                 }
@@ -1041,7 +1043,7 @@ dashboard.component('slotsPage', {
 
             function stopPolling() {
                 if (pollTimer) {
-                    $timeout.cancel(pollTimer);
+                    visibleTimeout.cancel(pollTimer);
                     pollTimer = null;
                 }
             }
@@ -1051,7 +1053,7 @@ dashboard.component('slotsPage', {
                 if (destroyed || !ctrl.loaded || !hasNonTerminalActions()) {
                     return;
                 }
-                pollTimer = $timeout(function () {
+                pollTimer = visibleTimeout(function () {
                     pollTimer = null;
                     if (destroyed) {
                         return;
@@ -1416,20 +1418,32 @@ dashboard.component('slotsPage', {
                     ctrl.submitting = true;
                     ctrl.activeMutation = config.kind;
                     setMutationError(config.kind, '');
-                    if (config.kind !== 'rebalance') {
-                        ctrl.operationError = '';
-                    }
-                    return Api.request(config.method || 'PUT', product, config.path).then(function () {
+                    ctrl.operationError = '';
+                    return Api.request(config.method || 'PUT', product, config.path).then(function (data) {
                         if (!currentProduct(product, sequence, 'mutation')) { return; }
+                        if (config.kind === 'rebalance') {
+                            var count = Object.keys(data || {}).length;
+                            config.activityTarget = count + ' Slots';
+                            if (slotPlanDigest(data || {}) !== ctrl.rebalancePreview.digest) {
+                                ctrl.operationError = '实际提交 ' + count + ' 个 Slot，计划与预览不符。请核对 Dashboard 版本与迁移队列。';
+                            }
+                            config.successMessage = '自动 Rebalance 已提交 ' + count + ' 个 Slot';
+                        }
                         if (config.onSuccess) {
                             config.onSuccess();
                         }
                         Activity.add(product, config.activity, config.activityTarget || 'Slots', 'success');
-                        Toast.success(config.successMessage);
+                        if (config.kind !== 'rebalance' || !ctrl.operationError) {
+                            Toast.success(config.successMessage);
+                        }
                         refreshCluster({background: true, afterMutation: true, force: true});
                     }, function (response) {
                         if (!currentProduct(product, sequence, 'mutation')) { return; }
                         var message = Api.errorMessage(response);
+                        if (config.kind === 'rebalance') {
+                            ctrl.rebalancePreviewProduct = '';
+                            message = '请重新生成预览并核对计划。' + message;
+                        }
                         setMutationError(config.kind, message);
                         Toast.error(message);
                     }).finally(function () {
@@ -1495,9 +1509,9 @@ dashboard.component('slotsPage', {
 
             ctrl.submitInterval = function () {
                 if (ctrl.submitting || ctrl.confirming) { return; }
-                var interval = parseInteger(ctrl.intervalForm.interval, 0, MAX_SAFE_INTEGER);
+                var interval = parseInteger(ctrl.intervalForm.interval, 0, 1000000);
                 if (interval === null) {
-                    ctrl.intervalErrors.interval = '执行间隔必须是非负安全整数（单位：微秒）';
+                    ctrl.intervalErrors.interval = '执行间隔必须是 0–1,000,000 之间的整数（微秒）';
                     ctrl.intervalError = '执行间隔未通过校验，请修改后重试';
                     return;
                 }
@@ -1505,7 +1519,7 @@ dashboard.component('slotsPage', {
                 confirmAndMutate({
                     kind: 'interval',
                     title: '修改 Action 执行间隔？',
-                    message: '将把 Slot 迁移执行间隔设置为 ' + interval + ' 微秒。',
+                    message: '将把 Slot 迁移执行间隔设置为 ' + interval + ' 微秒（' + interval / 1000 + ' 毫秒）。',
                     details: 'interval: ' + interval + ' µs',
                     confirmText: '确认保存',
                     danger: false,
@@ -1659,10 +1673,10 @@ dashboard.component('slotsPage', {
                         Toast.error(preview.error);
                         return;
                     }
+                    preview.digest = slotPlanDigest(data || {});
                     ctrl.rebalancePreview = preview;
                     ctrl.rebalancePreviewProduct = product;
                     ctrl.rebalanceOpen = true;
-                    Toast.info('Rebalance 预览已生成，确认后才会执行');
                 }, function (response) {
                     if (!currentProduct(product, sequence, 'preview')) { return; }
                     var message = Api.errorMessage(response);
@@ -1692,11 +1706,11 @@ dashboard.component('slotsPage', {
                 confirmAndMutate({
                     kind: 'rebalance',
                     title: '执行自动 Rebalance？',
-                    message: '将根据刚才的预览执行 Rebalance，共涉及 ' + ctrl.rebalancePreview.total + ' 个 Slot。此操作会创建迁移任务。',
-                    details: groupSummary + '\n\nconfirm=1 仅在 confirm=0 预览后提交。',
+                    message: '预览涉及 ' + ctrl.rebalancePreview.total + ' 个 Slot。Dashboard 将重新计算并核对计划，确认后创建迁移任务。',
+                    details: groupSummary,
                     confirmText: '确认执行 Rebalance',
                     danger: true,
-                    path: '/api/topom/slots/rebalance/{xauth}/1',
+                    path: '/api/topom/slots/rebalance/{xauth}/1?expected_plan=' + ctrl.rebalancePreview.digest,
                     activity: '执行自动 Slot Rebalance',
                     activityTarget: ctrl.rebalancePreview.total + ' Slots',
                     successMessage: '自动 Rebalance 已提交，正在刷新迁移 Action',
@@ -1777,9 +1791,8 @@ dashboard.component('slotsPage', {
                     applyCluster(state);
                     ctrl.initialLoading = false;
                     ctrl.refreshFeedback = '已恢复上次加载的数据，可手动刷新';
-                } else {
-                    loadInitial();
                 }
+                loadInitial();
             }
 
             ctrl.$onInit = function () {
@@ -1794,6 +1807,38 @@ dashboard.component('slotsPage', {
                 }
             };
 
+            ctrl.jumpToSlot = function (event) {
+                if (event.key !== 'Enter') { return; }
+                var slot = parseInteger(event.target.value, 0, MAX_SLOT_ID);
+                if (slot === null) { return; }
+                ctrl.filters.search = String(slot);
+                applyFilters(true);
+                ctrl.focusedSlot = slot;
+                requestAnimationFrame(function () {
+                    if (destroyed) { return; }
+                    var cell = $element[0].querySelector('[data-slot-id="' + slot + '"]');
+                    if (cell) { cell.focus(); }
+                });
+            };
+
+            function onGridKey(event) {
+                var cell = event.target;
+                if (!cell.hasAttribute('data-slot-id')) { return; }
+                var grid = cell.parentNode;
+                var cells = grid.children;
+                var index = Array.prototype.indexOf.call(cells, cell);
+                var columns = getComputedStyle(grid).gridTemplateColumns.split(' ').length;
+                var moves = {ArrowLeft: -1, ArrowRight: 1, ArrowDown: columns, ArrowUp: -columns,
+                    Home: -index, End: cells.length - 1 - index};
+                if (!Object.prototype.hasOwnProperty.call(moves, event.key)) { return; }
+                event.preventDefault();
+                var next = cells[index + moves[event.key]];
+                if (next) {
+                    next.focus();
+                    $scope.$evalAsync(function () { ctrl.focusedSlot = Number(next.getAttribute('data-slot-id')); });
+                }
+            }
+
             function onGridClick(event) {
                 var node = event.target;
                 var root = $element[0];
@@ -1801,7 +1846,7 @@ dashboard.component('slotsPage', {
                     if (node.getAttribute && node.hasAttribute('data-slot-id')) {
                         var sid = parseInteger(node.getAttribute('data-slot-id'), 0, MAX_SLOT_ID);
                         if (sid !== null) {
-                            $scope.$evalAsync(function () { ctrl.openSlot(sid); });
+                            $scope.$evalAsync(function () { ctrl.focusedSlot = sid; ctrl.openSlot(sid); });
                         }
                         return;
                     }
@@ -1811,6 +1856,7 @@ dashboard.component('slotsPage', {
 
             ctrl.$postLink = function () {
                 $element.on('click', onGridClick);
+                $element.on('keydown', onGridKey);
             };
 
             ctrl.$onDestroy = function () {
@@ -1824,6 +1870,7 @@ dashboard.component('slotsPage', {
                 listeners.forEach(function (unsubscribe) { unsubscribe(); });
                 listeners = [];
                 $element.off('click', onGridClick);
+                $element.off('keydown', onGridKey);
             };
 
             listeners.push($scope.$watchGroup([
