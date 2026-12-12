@@ -38,7 +38,7 @@
 | --- | --- | --- | --- | --- | --- |
 | Go 现代化改造 | `../go_modernization_zh.md` 所述改造（slog、flag、ServeMux、proxy 运行时、CLI 契约、etcd 3.7 单后端） | **已通过（功能，ENV-03）** | Linux 原生 `make build-all`（cgo/jemalloc、工作树零污染）、`build/run_build_contract.py` 7/7、全量功能回归套件 105 passed、FE 远端直连 10/10 | 性能压测；`linux/arm64` 发布构建；`TestACLDBUnboundUserSelectTakesEffect` 既有 Linux flaky | [functional_regression_zh.md](functional_regression_zh.md#67-linux-2026-12-04-env-03valkey-921--proxy-命令镜像一期全量回归4-轮收敛) |
 | 数据迁移控制台 | `pkg/shake`、`pkg/migration`、topom 任务管理与 HTTP API、FE 数据迁移页 | **已通过（ENV-03）** | Linux 真机 Valkey 9.2.1 下 `migration/run_migration.py` 8/8 通过（standalone / cluster / codis × scan / rdb / sync、生命周期与并发上限 2）；FE 迁移页远端冒烟通过 | 大数据量长时迁移、增量同步断连恢复；shake sentinel/cluster 读取器、`PreferReplica`、diskless EOF 帧 | [valkey9_codis_server_zh.md](valkey9_codis_server_zh.md) |
-| Proxy 命令镜像（Mirror）一期 | `pkg/proxy/mirror.go` 与接线、`mirror_*` 静态配置与统计 | **已通过（功能，ENV-03）** | Linux 真机 `scripts/validation/mirror/run_mirror.py` 6/6 全过：自回环拒绝与脱敏、DB 0/2 零丢失写入基线（243 命令、`dropped=0`/`lost=0`）与 `ResetStats`、过滤/触发模式与热 key 缓存、`SIGKILL`/`SIGSTOP` 故障隔离与恢复、`codis_acl_enabled` 下 `NOPERM` 不镜像与 `ForcedDB` 路由 | 主路径 P50/P99 延迟对比压测（本轮按要求跳过）；Proxy→Proxy 镜像与跨机抖动；二期动态开关 | [proxy_mirror_zh.md](proxy_mirror_zh.md) |
+| Proxy 命令镜像（Mirror）一期 | `pkg/proxy/mirror.go` 与接线、`mirror_*` 静态配置与统计 | **已通过（功能，ENV-03）** | Linux 真机 `scripts/validation/mirror/run_mirror.py` 6/6 全过：自回环拒绝与脱敏、DB 0/2 零丢失写入基线（243 命令、`dropped=0`/`lost=0`）与 `ResetStats`、过滤/触发模式与热 key 缓存、`SIGKILL`/`SIGSTOP` 故障隔离与恢复、`codis_acl_enabled` 下 `NOPERM` 不镜像与 `ForcedDB` 路由 | 主路径 P50/P99 对照及跨机抖动。本次镜像修订及 Proxy→Proxy 多 DB 已在本地 macOS 验证，Linux 真机待复验。二期动态开关 | [proxy_mirror_zh.md](proxy_mirror_zh.md) |
 
 ### ENV-01 历史结果（`c99592b1`）
 

@@ -161,12 +161,14 @@ mirror_enabled = false
 # host:port of the mirror target: standalone Valkey/Redis, or another Codis proxy.
 mirror_addr = ""
 # Optional credentials for AUTH on the mirror connection (password-only AUTH if username is empty).
+# Authenticated connections verify their effective DB with CLIENT INFO (requires +client|info).
 mirror_username = ""
 mirror_password = ""
 # "write": mirror only commands that may write (OpFlag Write|MayWrite); "all": every routed command.
 mirror_mode = "write"
-# "success": mirror after primary returns a non-error reply (zero client latency, ACL-safe);
-# "dispatch": mirror immediately when forwarded to primary (Envoy parity, strict arrival order).
+# "success": submit when a non-error primary reply is processed, before client socket I/O.
+# "dispatch": submit on forwarding. Incompatible with codis_acl_enabled.
+# Each DB sends in mirror enqueue order. Concurrent sessions can differ from primary execution order.
 mirror_trigger = "success"
 # Bounded queue capacity per database and process-wide byte budget across all DB queues.
 # Overflow is dropped without blocking clients and counted in stats.
@@ -174,7 +176,7 @@ mirror_queue_size = 1024
 mirror_queue_max_bytes = "64mb"
 # Max in-flight pipelined commands per mirror DB connection.
 mirror_max_pipeline = 4096
-# Dedicated mirror connection dial/IO timeouts and idle PING keepalive (0 disables idle PING).
+# Dedicated dial/IO timeouts. Zero disables idle PING. Recovery after a long outage requires PING.
 mirror_dial_timeout = "2s"
 mirror_io_timeout = "5s"
 mirror_ping_period = "5s"

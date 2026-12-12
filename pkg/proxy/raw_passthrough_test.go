@@ -411,8 +411,7 @@ func TestRawPassthroughFallbacks(t *testing.T) {
 		t.Fatal("the disabled switch must fall back")
 	}
 
-	// The hot key cache and the mirror each forbid the raw path, because they
-	// need the argv the raw path does not build.
+	// 缓存和实际要投递的镜像命令需要 argv。
 	cacheConfig := newProxyConfig()
 	cacheConfig.BackendNumberDatabases = 1
 	cacheConfig.HotKeyCacheEnabled = true
@@ -437,6 +436,13 @@ func TestRawPassthroughFallbacks(t *testing.T) {
 	t.Cleanup(mirrorRouter.mirror.Close)
 	if _, _, ok := (&Session{config: mirrorConfig}).rawFrameInfo(mirrorRouter, frame("GET")); ok {
 		t.Fatal("the mirror must force the AST path")
+	}
+	mirrorRouter.mirror.mode = MirrorModeWrite
+	if _, _, ok := (&Session{config: mirrorConfig}).rawFrameInfo(mirrorRouter, frame("GET")); !ok {
+		t.Fatal("write mirroring should keep raw GET")
+	}
+	if _, _, ok := (&Session{config: mirrorConfig}).rawFrameInfo(mirrorRouter, frame("SET")); ok {
+		t.Fatal("write mirroring requires SET arguments")
 	}
 }
 

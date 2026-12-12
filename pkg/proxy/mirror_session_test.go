@@ -48,7 +48,7 @@ func newMirrorSessionConfig(mirror string) *Config {
 
 // mirrorSessionCall runs one command through handleRequest and then plays the
 // loopWriter role: the reply is resolved first and only then handed to the
-// mirror, exactly like Session.loopWriter does after flushing to the client.
+// mirror, exactly like Session.loopWriter does before writing to the client.
 func mirrorSessionCall(t *testing.T, session *Session, router *Router, args ...string) (*Request, *redis.Resp, error) {
 	t.Helper()
 	r := &Request{
@@ -358,6 +358,7 @@ func TestMirrorConfigValidate(t *testing.T) {
 		{"bad mode", func(c *Config) { c.MirrorMode = "reads" }},
 		{"empty mode", func(c *Config) { c.MirrorMode = "" }},
 		{"bad trigger", func(c *Config) { c.MirrorTrigger = "before" }},
+		{"ACL with dispatch", func(c *Config) { c.CodisACLEnabled = true; c.MirrorTrigger = MirrorTriggerDispatch }},
 		{"username without password", func(c *Config) { c.MirrorUsername = "u" }},
 		{"zero queue size", func(c *Config) { c.MirrorQueueSize = 0 }},
 		{"huge queue size", func(c *Config) { c.MirrorQueueSize = MaxMirrorQueueSize + 1 }},
@@ -536,32 +537,18 @@ func TestMirrorSessionACLBoundDB(t *testing.T) {
 	}
 }
 
-// TestMirrorSameAddrBackendWarning pins D11.2: a slot whose backend address
-// equals mirror_addr is recorded (for the once-per-address warning) only while
-// the mirror is enabled.
-func TestMirrorSameAddrBackendWarning(t *testing.T) {
+func TestMirrorSkipsSourceBackend(t *testing.T) {
 	primary := redistest.NewServer(t, nil)
-
 	config := newMirrorSessionConfig(primary.Addr())
 	router := newMirrorSessionRouter(t, config, primary.Addr(), primary.Addr())
-	m := router.mirror
-	m.addrMu.Lock()
-	seen := len(m.seenAddr)
-	recorded := m.seenAddr[primary.Addr()]
-	m.addrMu.Unlock()
-	if seen != 1 || !recorded {
-		t.Fatalf("seenAddr has %d entries (addr recorded=%v), want exactly the backend address", seen, recorded)
+	if _, resp, err := mirrorSessionCall(t, &Session{config: config}, router, "SET", "k", "v"); err != nil || resp.IsError() {
+		t.Fatalf("primary reply=%v error=%v", resp, err)
 	}
-
-	disabled := newMirrorSessionConfig(primary.Addr())
-	disabled.MirrorEnabled = false
-	router2 := newMirrorSessionRouter(t, disabled, primary.Addr(), primary.Addr())
-	m2 := router2.mirror
-	m2.addrMu.Lock()
-	seen = len(m2.seenAddr)
-	m2.addrMu.Unlock()
-	if seen != 0 {
-		t.Fatalf("disabled mirror recorded %d backend addresses, want 0", seen)
+	waitMirror(t, "overlap refused and queue drained", func() bool {
+		return router.mirror.Stats(false).Dropped == 1
+	})
+	if primary.CountCommand("SET") != 1 || router.mirror.Stats(false).Written != 0 {
+		t.Fatal("primary should receive exactly its original command")
 	}
 }
 

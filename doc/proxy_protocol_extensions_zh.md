@@ -4,12 +4,13 @@ Codis Proxy 以普通 Redis 协议面向客户端，除常规 key 路由外还�
 
 ## CLIENT LIST
 
-`CLIENT LIST` 返回当前 proxy 进程的活动客户端连接快照，语义是“这个 proxy 实例接入的 Redis 连接”。它在 `pkg/proxy/client_list.go` 的 `clientSessionRegistry.handleRequestClient` 中本地处理：`Session.handleRequest` 的 `CLIENT` 分支位于默认后端转发之前，`LIST` 之外的同族子命令也在这个分支里被拒绝，不会被路由到后端 slot。
+`CLIENT LIST` 返回当前 proxy 进程的活动客户端连接快照，语义是“这个 proxy 实例接入的 Redis 连接”。它在 `pkg/proxy/client_list.go` 的 `clientSessionRegistry.handleRequestClient` 中本地处理：`Session.handleRequest` 的 `CLIENT` 分支位于默认后端转发之前，`LIST` 和 `INFO` 之外的同族子命令也在这个分支里被拒绝，不会被路由到后端 slot。
 
 参数形态：
 
 | 请求 | 行为 |
 | --- | --- |
+| `CLIENT INFO` | 返回当前 session 的一行信息，包括实际的 `db`。镜像握手用它验证目标 DB |
 | `CLIENT LIST` | 返回全部活动 session，按 `id` 升序 |
 | `CLIENT LIST TYPE normal` | 等价于 `CLIENT LIST` |
 | `CLIENT LIST TYPE master` / `replica` / `pubsub` | 返回空 bulk string：proxy 不把这些角色暴露为客户端 session |
@@ -17,7 +18,7 @@ Codis Proxy 以普通 Redis 协议面向客户端，除常规 key 路由外还�
 | `CLIENT LIST ID <id> [id ...]` | 只返回 id 命中的 session，不存在的 id 被忽略；非数字返回 `ERR Invalid client ID` |
 | 其他参数组合 | `ERR syntax error` |
 
-其他 `CLIENT` 子命令（`CLIENT KILL`、`CLIENT SETNAME`、`CLIENT INFO`、`CLIENT TRACKING` 等）返回 `ERR unsupported CLIENT subcommand '<subcommand>'`，不进入后端路由。
+其他 `CLIENT` 子命令（`CLIENT KILL`、`CLIENT SETNAME`、`CLIENT TRACKING` 等）返回 `ERR unsupported CLIENT subcommand '<subcommand>'`，不进入后端路由。
 
 字段子集（`formatClientList` 固定输出，空格分隔、行尾 `\n`）：
 
@@ -138,7 +139,7 @@ Stream 缺口已修复：Stream 命令不再走未知命令 fallback，而由上
 
 ## 真机验证脚本
 
-[`../scripts/validation/proxy/run_proxy_functions.py`](../scripts/validation/proxy/run_proxy_functions.py) 在验证集群的两个 proxy 上跑本页的协议面行为，共 7 个 case，其中 5 个属本页：`proxy-cluster-nodes-all`（`compat=all` 列出全部已注册 proxy、`0-16383` 与一个 myself）、`proxy-cluster-nodes-modes`（`compat=self` 只列本 proxy、`compat=disabled` 拒绝 `CLUSTER NODES`）、`proxy-cluster-unsupported`（`CLUSTER SLOTS` / `INFO` / `KEYSLOT` / `SHARDS` 被拒）、`proxy-client-list`（`CLIENT LIST` 返回本 proxy 活跃 session、`CLIENT INFO` 等其它 CLIENT 子命令被拒）、`proxy-stream-routing`（Stream 单 key 读写，同 tag 多 key `XREAD`，跨 tag `CROSSSLOT`，`BLOCK` 拒绝）；另 2 个 case 属热 key 缓存与 AUTH 防暴破，见各自文档。在线注册本身与 `compat=all` 的多节点视图另由 [`../scripts/validation/cluster/run_cluster_functions.py`](../scripts/validation/cluster/run_cluster_functions.py) 的 `cluster-proxy-online-registry` 覆盖（每个 proxy 都有在线记录，`CLUSTER NODES` all 列出它们）。不覆盖 ACL、QPS 限流与 slot 路由（各自脚本覆盖）。
+[`../scripts/validation/proxy/run_proxy_functions.py`](../scripts/validation/proxy/run_proxy_functions.py) 在验证集群的两个 proxy 上跑本页的协议面行为，共 7 个 case，其中 5 个属本页：`proxy-cluster-nodes-all`（`compat=all` 列出全部已注册 proxy、`0-16383` 与一个 myself）、`proxy-cluster-nodes-modes`（`compat=self` 只列本 proxy、`compat=disabled` 拒绝 `CLUSTER NODES`）、`proxy-cluster-unsupported`（`CLUSTER SLOTS` / `INFO` / `KEYSLOT` / `SHARDS` 被拒）、`proxy-client-list`（`CLIENT LIST` 返回本 proxy 活跃 session、`CLIENT INFO` 返回本连接，未实现的子命令被拒）、`proxy-stream-routing`（Stream 单 key 读写，同 tag 多 key `XREAD`，跨 tag `CROSSSLOT`，`BLOCK` 拒绝）；另 2 个 case 属热 key 缓存与 AUTH 防暴破，见各自文档。在线注册本身与 `compat=all` 的多节点视图另由 [`../scripts/validation/cluster/run_cluster_functions.py`](../scripts/validation/cluster/run_cluster_functions.py) 的 `cluster-proxy-online-registry` 覆盖（每个 proxy 都有在线记录，`CLUSTER NODES` all 列出它们）。不覆盖 ACL、QPS 限流与 slot 路由（各自脚本覆盖）。
 
 实测约束：compat 模式通过改 proxy TOML（`cluster_nodes_compat`）+ `vlib.restart_proxy` 切换，case 内改完即还原原文件；2 个节点时逻辑 slot 均分 `0-8191` / `8192-16383`，不要断言字面 `0-16383`；CLUSTER NODES 视图按 `cluster_nodes_refresh_period` 刷新（验证集群 1s），断言前需轮询。
 

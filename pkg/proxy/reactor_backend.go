@@ -58,8 +58,9 @@ type reactorBackend struct {
 	key backendKey
 	bc  *BackendConn
 
-	conn *reactorConn
-	enc  *redis.Encoder
+	conn              *reactorConn
+	enc               *redis.Encoder
+	releaseMirrorPeer func()
 
 	dialing   bool
 	dialFails int
@@ -252,6 +253,7 @@ func (rt *reactor) onDial(addr string, db int32, rc *reactorConn, err error) {
 		return
 	}
 	be.conn = rc
+	be.releaseMirrorPeer = rt.router.mirror.protectBackendPeer(rc.nc.RemoteAddr())
 	be.interest.read = true
 	be.dialFails = 0
 	be.lastActivity = rt.now
@@ -270,6 +272,10 @@ func (rt *reactor) disconnectBackend(be *reactorBackend, cause error, fail bool)
 		delete(rt.byFD, be.conn.fd)
 		be.conn.Close()
 		be.conn = nil
+		if be.releaseMirrorPeer != nil {
+			be.releaseMirrorPeer()
+			be.releaseMirrorPeer = nil
+		}
 	}
 	be.interest.read, be.interest.write = false, false
 	be.dirty = false

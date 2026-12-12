@@ -192,6 +192,13 @@ func (r *clientSessionRegistry) handleRequestClient(caller *Session, req *Reques
 	}
 	subcmd := strings.ToUpper(string(req.Multi[1].Value))
 	switch subcmd {
+	case "INFO":
+		if len(req.Multi) != 2 {
+			req.Resp = redis.NewErrorf("ERR wrong number of arguments for 'client|info' command")
+		} else {
+			req.Resp = redis.NewBulkBytes(formatClientList([]clientListEntry{caller.clientListEntry(time.Now())}))
+		}
+		return nil
 	case "LIST":
 		return r.handleRequestClientList(caller, req)
 	default:

@@ -58,6 +58,14 @@ func waitMirror(t *testing.T, what string, fn func() bool) {
 	}
 }
 
+func waitMirrorDB0Connected(t *testing.T, m *mirrorSink) {
+	t.Helper()
+	waitMirror(t, "DB 0 ready", func() bool {
+		conns := m.Stats(false).Conns
+		return len(conns) > 0 && conns[0].State == "connected"
+	})
+}
+
 func mirrorCmdCalls(s *MirrorStats, op string) int64 {
 	for _, c := range s.Cmd {
 		if c.OpStr == op {
@@ -87,6 +95,7 @@ type mirrorTestServer struct {
 	conns    map[net.Conn]struct{}
 	commands [][]string
 	handler  func([]string) *redis.Resp
+	observe  func(db string, args []string)
 
 	mode       atomic.Int32
 	closeAfter atomic.Int32
@@ -111,7 +120,11 @@ func newMirrorTestServer(t *testing.T) *mirrorTestServer {
 
 func (s *mirrorTestServer) Addr() string { return s.addr }
 
-func (s *mirrorTestServer) setHandler(h func([]string) *redis.Resp) { s.handler = h }
+func (s *mirrorTestServer) setHandler(h func([]string) *redis.Resp) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.handler = h
+}
 
 func (s *mirrorTestServer) acceptLoop(ln net.Listener) {
 	for {
@@ -149,6 +162,7 @@ func (s *mirrorTestServer) serve(c net.Conn) {
 	dec := redis.NewDecoder(c)
 	enc := redis.NewEncoder(c)
 	var n int
+	db := "0"
 	for {
 		r, err := dec.Decode()
 		if err != nil {
@@ -167,6 +181,7 @@ func (s *mirrorTestServer) serve(c net.Conn) {
 		n++
 		s.mu.Lock()
 		s.commands = append(s.commands, append([]string(nil), args...))
+		handler, observe := s.handler, s.observe
 		s.mu.Unlock()
 
 		if ca := int(s.closeAfter.Load()); ca > 0 {
@@ -176,11 +191,24 @@ func (s *mirrorTestServer) serve(c net.Conn) {
 			continue // never reply: keeps the reader blocked
 		}
 		var resp *redis.Resp
-		if s.handler != nil {
-			resp = s.handler(args)
+		if observe != nil {
+			observe(db, args)
+		}
+		if handler != nil {
+			resp = handler(args)
 		}
 		if resp == nil {
-			resp = redis.NewString([]byte("OK"))
+			switch {
+			case args[0] == "SELECT" && len(args) == 2:
+				db = args[1]
+				resp = RespOK
+			case len(args) == 2 && args[0] == "CLIENT" && args[1] == "INFO":
+				resp = redis.NewBulkBytes([]byte("id=1 db=" + db + "\n"))
+			case args[0] == "PING":
+				resp = redis.NewString([]byte("PONG"))
+			default:
+				resp = RespOK
+			}
 		}
 		if err := enc.Encode(resp, true); err != nil {
 			return
@@ -605,6 +633,7 @@ func TestMirrorConnectErrorsAndReconnects(t *testing.T) {
 	}
 
 	target.startAccepting()
+	waitMirrorDB0Connected(t, m)
 	m.Submit(mirrorTestRequest("SET", FlagWrite, 0, "b", "2"))
 	waitMirror(t, "reconnected SET", func() bool {
 		return target.CountCommand("SET") == 2 && m.Stats(false).Replies >= 2
@@ -713,8 +742,9 @@ func TestMirrorStaleQueueDrainAfterFailures(t *testing.T) {
 	if s := m.Stats(false); s.Queued != 0 || s.QueuedBytes != 0 {
 		t.Fatalf("stale entry still queued: queued=%d bytes=%d", s.Queued, s.QueuedBytes)
 	}
-
+	m.Submit(mirrorTestRequest("SET", FlagWrite, 0, "during-backoff", "old"))
 	target.startAccepting()
+	waitMirrorDB0Connected(t, m)
 	m.Submit(mirrorTestRequest("SET", FlagWrite, 0, "fresh", "new"))
 	waitMirror(t, "fresh SET", func() bool { return target.CountCommand("SET") == 1 })
 	cmd := target.CommandsNamed("SET")[0]
@@ -723,8 +753,8 @@ func TestMirrorStaleQueueDrainAfterFailures(t *testing.T) {
 	}
 	waitMirror(t, "fresh reply", func() bool { return m.Stats(false).Replies == 1 })
 	s := m.Stats(false)
-	if s.Commands != 2 || s.Written != 1 || s.Dropped != 1 || s.Lost != 0 {
-		t.Fatalf("commands=%d written=%d dropped=%d lost=%d, want 2/1/1/0",
+	if s.Commands != 2 || s.Written != 1 || s.Dropped != 2 || s.Lost != 0 {
+		t.Fatalf("commands=%d written=%d dropped=%d lost=%d, want 2/1/2/0",
 			s.Commands, s.Written, s.Dropped, s.Lost)
 	}
 }
@@ -960,7 +990,7 @@ func TestMirrorHandshakeAuthAndSelectAreSeparateCommands(t *testing.T) {
 			config.MirrorPassword = tc.password
 			m := newMirrorSink(config)
 			// Do not Start(): only the db-2 connection is dialed, so the
-			// target sees exactly AUTH, SELECT 2, SET in that order.
+			// target sees AUTH, SELECT 2, CLIENT INFO and then SET.
 			defer m.Close()
 
 			m.Submit(mirrorTestRequest("SET", FlagWrite, 2, "k", "v"))
@@ -969,8 +999,8 @@ func TestMirrorHandshakeAuthAndSelectAreSeparateCommands(t *testing.T) {
 			})
 
 			cmds := target.Commands()
-			if len(cmds) != 3 {
-				t.Fatalf("target commands = %v, want AUTH, SELECT 2, SET", cmds)
+			if len(cmds) != 4 {
+				t.Fatalf("target commands = %v, want AUTH, SELECT 2, CLIENT INFO, SET", cmds)
 			}
 			if !strings.EqualFold(cmds[0][0], "AUTH") || len(cmds[0]) != tc.authLen {
 				t.Fatalf("first command = %v, want AUTH with %d arguments", cmds[0], tc.authLen)
@@ -985,8 +1015,8 @@ func TestMirrorHandshakeAuthAndSelectAreSeparateCommands(t *testing.T) {
 			if !strings.EqualFold(cmds[1][0], "SELECT") || len(cmds[1]) != 2 || cmds[1][1] != "2" {
 				t.Fatalf("second command = %v, want SELECT 2", cmds[1])
 			}
-			if got := stringList(cmds[2]); got != "SET k v" {
-				t.Fatalf("third command = %q, want %q", got, "SET k v")
+			if stringList(cmds[2]) != "CLIENT INFO" || stringList(cmds[3]) != "SET k v" {
+				t.Fatalf("commands after SELECT = %v", cmds[2:])
 			}
 			if n := target.CountCommand("HELLO"); n != 0 {
 				t.Fatalf("HELLO must never be sent: %d", n)
@@ -1109,8 +1139,8 @@ func TestMirrorCloseOnAcceptBackoffAndStaleDrain(t *testing.T) {
 		return m.Stats(false).Reconnects >= 2
 	})
 	before := time.Now()
-	waitMirror(t, "third zero-progress reconnect", func() bool {
-		return m.Stats(false).Reconnects >= 3
+	waitMirror(t, "failed recovery probe after third round", func() bool {
+		return m.Stats(false).ConnectErrors >= 1
 	})
 	if elapsed := time.Since(before); elapsed < 120*time.Millisecond {
 		t.Fatalf("close-on-accept backoff did not grow: third reconnect after %s", elapsed)
@@ -1137,6 +1167,7 @@ func TestMirrorCloseOnAcceptBackoffAndStaleDrain(t *testing.T) {
 	// (c) A healthy target at the same address receives only the fresh write.
 	target.mode.Store(int32(mirrorTestNormal))
 	target.startAccepting()
+	waitMirrorDB0Connected(t, m)
 	m.Submit(mirrorTestRequest("SET", FlagWrite, 0, "fresh", "v"))
 	waitMirror(t, "fresh SET after recovery", func() bool {
 		return target.CountCommand("SET") == 1
@@ -1173,7 +1204,8 @@ func TestMirrorCloseOnAcceptWithQueuedTrafficDrainsStaleQueue(t *testing.T) {
 	}
 
 	waitMirror(t, "stale queue drained without a refused dial", func() bool {
-		return m.Stats(false).Dropped > 0
+		s := m.Stats(false)
+		return s.Dropped > 0 && s.QueuedBytes == 0
 	})
 	if s := m.Stats(false); s.Queued != 0 || s.QueuedBytes != 0 {
 		t.Fatalf("stale queue not drained: queued=%d bytes=%d", s.Queued, s.QueuedBytes)
@@ -1184,6 +1216,7 @@ func TestMirrorCloseOnAcceptWithQueuedTrafficDrainsStaleQueue(t *testing.T) {
 
 	// Recovery must not replay anything that was queued before the outage.
 	target.mode.Store(int32(mirrorTestNormal))
+	waitMirrorDB0Connected(t, m)
 	m.Submit(mirrorTestRequest("SET", FlagWrite, 0, "fresh", "v"))
 	waitMirror(t, "fresh SET after recovery", func() bool {
 		return target.CountCommand("SET") >= 1

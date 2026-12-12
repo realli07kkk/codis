@@ -74,6 +74,8 @@ func NewRouter(config *Config) *Router {
 	// The mirror sink is constructed without dialing; Router.Start brings the
 	// db-0 connection up so unit tests and unmanaged proxies never connect.
 	s.mirror = newMirrorSink(config)
+	s.pool.primary.mirror = s.mirror
+	s.pool.replica.mirror = s.mirror
 	for i := range s.slots {
 		s.slots[i].router = s
 		s.slots[i].id = i
@@ -403,6 +405,7 @@ func (s *Router) userBackendPool(replica bool, identity *SessionACLIdentity) *sh
 		Password: string(identity.Password),
 	}
 	pool := newSharedBackendConnPool(s.config, parallel, auth)
+	pool.mirror = s.mirror
 
 	next := make(map[userBackendPoolKey]*sharedBackendConnPool, len(pools)+1)
 	for k, v := range pools {
@@ -722,6 +725,7 @@ func (s *Router) fillSlot(m *models.Slot, switched bool, method forwardMethod) {
 	// could still be running under the previous snapshot. Only after this
 	// returns may the backend connections below be released.
 	slot.blockAndWait()
+	s.mirror.protectSlot(m)
 	// Bump the slot version here, while the slot is still locked and before
 	// the unblock below publishes the new backend. Every cached hot key entry
 	// that recorded the previous version stops matching at this instant, so an
@@ -749,25 +753,16 @@ func (s *Router) fillSlot(m *models.Slot, switched bool, method forwardMethod) {
 	if addr := m.BackendAddr; len(addr) != 0 {
 		next.backendBC = s.pool.primary.Retain(addr)
 		next.backendID = m.BackendAddrGroupId
-		if s.mirror != nil {
-			s.mirror.noteBackendAddr(addr)
-		}
 	}
 	if from := m.MigrateFrom; len(from) != 0 {
 		next.migrateBC = s.pool.primary.Retain(from)
 		next.migrateID = m.MigrateFromGroupId
-		if s.mirror != nil {
-			s.mirror.noteBackendAddr(from)
-		}
 	}
 	if !s.config.BackendPrimaryOnly {
 		for i := range m.ReplicaGroups {
 			var group []*sharedBackendConn
 			for _, addr := range m.ReplicaGroups[i] {
 				group = append(group, s.pool.replica.Retain(addr))
-				if s.mirror != nil {
-					s.mirror.noteBackendAddr(addr)
-				}
 			}
 			if len(group) == 0 {
 				continue

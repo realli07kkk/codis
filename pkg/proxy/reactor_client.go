@@ -381,7 +381,11 @@ func (rt *reactor) flushReady(c *reactorClient) {
 		c.head++
 		c.count--
 		if r != nil {
-			stat := deferredStat{req: r, typ: typ, resp: resp}
+			// 此处按 session 回复顺序处理，各 socket 的实际写出时机可以不同。
+			if rt.router != nil {
+				rt.router.mirrorResponded(r, resp)
+			}
+			stat := deferredStat{req: r, typ: typ}
 			if c.slowInFlight {
 				// A slow-path worker is mutating the session; defer the
 				// session accounting until the job completed.
@@ -396,21 +400,17 @@ func (rt *reactor) flushReady(c *reactorClient) {
 	rt.updateInterest(c)
 }
 
-// deferredStat is the per-reply accounting that touches session (and mirror)
+// deferredStat is the per-reply accounting that touches session
 // state. It is kept out of the reactor's reply path while a slow-path worker owns
 // the session.
 type deferredStat struct {
-	req  *Request
-	typ  redis.RespType
-	resp *redis.Resp
+	req *Request
+	typ redis.RespType
 }
 
 func (rt *reactor) applyStat(c *reactorClient, stat deferredStat) {
 	sess := c.session
 	sess.incrOpStats(stat.req, stat.typ)
-	if d := rt.router; d != nil {
-		d.mirrorResponded(stat.req, stat.resp)
-	}
 	sess.flushOpStats(false)
 }
 

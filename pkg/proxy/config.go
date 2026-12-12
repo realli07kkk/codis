@@ -197,12 +197,14 @@ mirror_enabled = false
 # host:port of the mirror target: standalone Valkey/Redis, or another Codis proxy.
 mirror_addr = ""
 # Optional credentials for AUTH on the mirror connection (password-only AUTH if username is empty).
+# Authenticated connections verify their effective DB with CLIENT INFO (requires +client|info).
 mirror_username = ""
 mirror_password = ""
 # "write": mirror only commands that may write (OpFlag Write|MayWrite); "all": every routed command.
 mirror_mode = "write"
-# "success": mirror after primary returns a non-error reply (zero client latency, ACL-safe);
-# "dispatch": mirror immediately when forwarded to primary (Envoy parity, strict arrival order).
+# "success": submit when a non-error primary reply is processed, before client socket I/O.
+# "dispatch": submit on forwarding. Incompatible with codis_acl_enabled.
+# Each DB sends in mirror enqueue order. Concurrent sessions can differ from primary execution order.
 mirror_trigger = "success"
 # Bounded queue capacity per database and process-wide byte budget across all DB queues.
 # Overflow is dropped without blocking clients and counted in stats.
@@ -210,7 +212,7 @@ mirror_queue_size = 1024
 mirror_queue_max_bytes = "64mb"
 # Max in-flight pipelined commands per mirror DB connection.
 mirror_max_pipeline = 4096
-# Dedicated mirror connection dial/IO timeouts and idle PING keepalive (0 disables idle PING).
+# Dedicated dial/IO timeouts. Zero disables idle PING. Recovery after a long outage requires PING.
 mirror_dial_timeout = "2s"
 mirror_io_timeout = "5s"
 mirror_ping_period = "5s"
@@ -368,7 +370,7 @@ const (
 	MirrorModeAll = "all"
 
 	// MirrorTriggerSuccess mirrors after the primary returned a non-error
-	// reply and it was written back to the client.
+	// reply is processed in session order.
 	MirrorTriggerSuccess = "success"
 	// MirrorTriggerDispatch mirrors as soon as the command was forwarded to
 	// the primary, without waiting for its reply.
@@ -620,8 +622,8 @@ func (c *Config) Validate() error {
 
 // validateMirror checks the mirror_* options. The enums and ranges are
 // validated even when the mirror is disabled, so a broken option cannot lie
-// dormant in a config file until the mirror is switched on; only the
-// requirement of a target address depends on mirror_enabled.
+// dormant in a config file until the mirror is switched on. The target
+// requirement and the ACL/dispatch exclusion apply when mirroring is enabled.
 func (c *Config) validateMirror() error {
 	if c.MirrorAddr == "" {
 		if c.MirrorEnabled {
@@ -645,6 +647,9 @@ func (c *Config) validateMirror() error {
 	case MirrorTriggerSuccess, MirrorTriggerDispatch:
 	default:
 		return errors.New("invalid mirror_trigger")
+	}
+	if c.MirrorEnabled && c.CodisACLEnabled && c.MirrorTrigger == MirrorTriggerDispatch {
+		return errors.New("codis_acl_enabled requires mirror_trigger=success when mirror_enabled")
 	}
 	if c.MirrorUsername != "" && c.MirrorPassword == "" {
 		return errors.New("invalid mirror_password")

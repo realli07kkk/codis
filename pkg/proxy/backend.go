@@ -142,9 +142,10 @@ func (q *backendQueue) full() bool {
 }
 
 type BackendConn struct {
-	stop sync.Once
-	done chan struct{}
-	addr string
+	stop   sync.Once
+	done   chan struct{}
+	addr   string
+	mirror *mirrorSink
 
 	// queue is the MPSC input ring. queueMu serializes the single consumer
 	// (loopWriter) with the retry/close drains; notify is a 1-buffered wakeup
@@ -191,8 +192,12 @@ func NewBackendConn(addr string, database int, config *Config) *BackendConn {
 }
 
 func NewBackendConnWithAuth(addr string, database int, config *Config, auth RedisAuthIdentity) *BackendConn {
+	return newBackendConn(addr, database, config, auth, nil)
+}
+
+func newBackendConn(addr string, database int, config *Config, auth RedisAuthIdentity, mirror *mirrorSink) *BackendConn {
 	bc := &BackendConn{
-		addr: addr, config: config, auth: auth, database: database,
+		addr: addr, config: config, auth: auth, database: database, mirror: mirror,
 	}
 	bc.initQueue()
 	bc.retry.delay = &DelayExp2{
@@ -532,7 +537,8 @@ func (bc *BackendConn) newBackendReader(round int, config *Config) (*redis.Conn,
 	c.BeginWriter()
 
 	tasks := make(chan *Request, config.BackendMaxPipeline)
-	go bc.loopReader(tasks, c, round)
+	releasePeer := bc.mirror.protectBackendPeer(c.Sock.RemoteAddr())
+	go bc.loopReader(tasks, c, round, releasePeer)
 
 	return c, tasks, nil
 }
@@ -700,7 +706,10 @@ func (bc *BackendConn) observeErrorFrame(value []byte) {
 	}
 }
 
-func (bc *BackendConn) loopReader(tasks <-chan *Request, c *redis.Conn, round int) (err error) {
+func (bc *BackendConn) loopReader(tasks <-chan *Request, c *redis.Conn, round int, releasePeer func()) (err error) {
+	if releasePeer != nil {
+		defer releasePeer()
+	}
 	defer func() {
 		c.Close()
 		c.ReleaseReader()
@@ -922,7 +931,7 @@ func (s *sharedBackendConn) initDB(database int32) []*BackendConn {
 	}
 	parallel := make([]*BackendConn, s.owner.parallel)
 	for i := range parallel {
-		parallel[i] = NewBackendConnWithAuth(s.addr, int(database), s.owner.config, s.auth)
+		parallel[i] = newBackendConn(s.addr, int(database), s.owner.config, s.auth, s.owner.mirror)
 	}
 	s.conns[database].Store(&parallel)
 	return parallel
@@ -1027,6 +1036,7 @@ func (s *sharedBackendConn) BackendConn(database int32, seed uint, must bool) *B
 type sharedBackendConnPool struct {
 	mu       sync.Mutex
 	config   *Config
+	mirror   *mirrorSink
 	parallel int
 	auth     RedisAuthIdentity
 

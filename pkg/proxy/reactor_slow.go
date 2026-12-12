@@ -176,9 +176,7 @@ func (j *slowJob) execute() {
 	} else {
 		res.resp, res.typ, res.out, res.quit = j.reply(sess, r)
 	}
-	// The per-reply accounting (incrOpStats + mirror) runs exactly once, on the
-	// reactor goroutine, when the slot is flushed by applyStat. Counting it
-	// here as well double-counted every slow-path command.
+	// 回复交回 reactor 按序投递镜像并记账，慢路径不重复执行。
 	rt.post(reactorMsg{kind: msgSlow, slow: res})
 }
 

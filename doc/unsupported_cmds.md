@@ -29,6 +29,8 @@ Codis Proxy returns a Redis error for rejected commands. With the default
 |                  | PUBLISH          |
 |                  | PUNSUBSCRIBE     |
 |                  | SUBSCRIBE        |
+|                  | SSUBSCRIBE       |
+|                  | SUNSUBSCRIBE     |
 |                  | UNSUBSCRIBE      |
 |                  |                  |
 |   Transactions   | DISCARD          |
@@ -43,7 +45,8 @@ Codis Proxy returns a Redis error for rejected commands. With the default
 |   Server         | BGREWRITEAOF     |
 |                  | BGSAVE           |
 |                  | ACL (except ACL WHOAMI when Codis ACL is active) |
-|                  | CLIENT (except CLIENT LIST) |
+|                  | RESET            |
+|                  | CLIENT (except CLIENT LIST and CLIENT INFO) |
 |                  | CLUSTER (except CLUSTER NODES when explicitly enabled) |
 |                  | CONFIG           |
 |                  | DBSIZE           |
@@ -107,6 +110,8 @@ straight into the slots of the given keys and is the write path used by
 migration tooling. The proxy routes the request by its first key, so every key
 in one `SLOTSRESTORE` request must belong to the same slot. Plain `RESTORE`
 stays rejected because it carries no slot for the proxy to route on.
+
+`CLIENT INFO` returns the current session and its effective database.
 
 `CLIENT LIST` is supported by codis proxy and returns the client connections
 attached to the current proxy instance. Other `CLIENT` subcommands are still

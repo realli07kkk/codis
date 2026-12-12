@@ -55,7 +55,7 @@ Codis 的目标是让业务像用单机 Redis 一样使用可扩缩容的 Redis 
 | --- | --- | --- |
 | 普通 Redis 命令 | 常用命令按 key 所在 slot 路由，普通客户端无需改造 | 不保证支持所有 Redis 命令，边界以 [unsupported_cmds.md](unsupported_cmds.md) 和 proxy 命令处理逻辑为准 |
 | `CLUSTER NODES` | 默认关闭；`cluster_nodes_compat = "self"` 只返回当前 proxy，`"all"` 从 etcd 的 `/codis3/{product}/online-proxies` 轮询已注册在线 proxy（需 `etcd_register_online = true`）并均分逻辑 slot `0-16383` | 只服务 cluster-mode SDK bootstrap；不实现真实 Redis Cluster 路由、重定向、failover 或 bus；不是 Jodis 协议，也不做 proxy 间探活；`CLUSTER SLOTS`、`CLUSTER INFO`、`CLUSTER KEYSLOT`、`CLUSTER SHARDS` 仍不支持；`0-16383` 不改变 1024 slot 的真实路由 |
-| `CLIENT` 命令族 | 只支持 `CLIENT LIST`，返回当前 proxy 实例的活动客户端连接快照 | 不聚合多个 proxy、不下探后端 server、不承诺 Valkey 9.2 全字段；其余 `CLIENT` 子命令不支持 |
+| `CLIENT` 命令族 | `CLIENT LIST` 返回当前 Proxy 实例的活动连接，`CLIENT INFO` 返回当前 session 的单行信息及实际 DB | 其余子命令在 Proxy 本地拒绝 |
 | Stream | 单 key Stream 命令、`XGROUP`/`XINFO` 容器命令、非阻塞 `XREAD`/`XREADGROUP`（所有 stream key 共享同一 hash tag 或同一个 key） | 不是完整 Stream 支持：`XGROUP HELP`/`XINFO HELP`、带 `BLOCK` 的读、跨 hash tag multi-stream、未知 subcommand 由 proxy 拒绝；不含 Vector Set、Hash field expiration 与 RedisJSON/RedisBloom/RedisTimeSeries/RediSearch 等模块能力 |
 
 ## 热 key 缓存
@@ -70,11 +70,11 @@ Codis 的目标是让业务像用单机 Redis 一样使用可扩缩容的 Redis 
 | 能力 | 支持 | 明确不支持或限制 |
 | --- | --- | --- |
 | 命令级镜像 | 默认关闭；`mirror_enabled = true` 时把**已真正转发到后端**的命令按 `mirror_mode` 过滤后 fire-and-forget 投递给 `mirror_addr`（另一台 Codis Proxy 或单机 Valkey/Redis），保留原始 argv（多 key 命令不拆片），每个 DB 一条独立流水线连接 | **不是复制**：无全量快照、无 ACK、无断点续传、不保证主/镜像最终一致；至多投递一次（at-most-once） |
-| 触发时机 | `mirror_trigger = "success"`（默认）：主库返回非 error 并写回客户端后才镜像，客户端零延迟增量，且主库 `NOPERM`/`WRONGTYPE`/`OOM` 拒绝的命令不会被镜像；`"dispatch"`：转发成功即镜像（Envoy 语义），适合只读/压测影子流量 | `dispatch` 模式在 `codis_acl_enabled = true` 下有越权写风险：主库 `NOPERM` 拒绝的写请求仍可能以镜像连接账号在目标端执行，启用 Codis ACL 时应坚持默认的 `success` |
+| 触发时机 | `success` 在按 session 顺序处理主端非错误响应时投递，客户端回写不参与判定。前置转发模式 `dispatch` 可用于影子压测 | 同时启用镜像和 Codis ACL 时，配置校验拒绝 `dispatch` |
 | 过滤 | `mirror_mode = "write"`（默认）镜像 `!OpFlag.IsReadOnly()`（含未知命令的 `FlagMayWrite`）；`"all"` 镜像全部已路由命令；两模式都叠加显式 denylist（会话/控制、Codis 专属、内部调试与未入 `opTable` 的阻塞命令） | 本地拒绝或本地应答的命令（错参、`XREADGROUP BLOCK`、未就绪 slot、`SELECT`、`SLOTSMAPPING`、hot key cache 命中读）**绝不镜像**；镜像端是原生 Redis Cluster 时不支持多 DB，跨 slot 多 key 命令会得到 `CROSSSLOT` |
-| 背压与故障隔离 | 每 DB 队列上限 `mirror_queue_size` + 进程级全局字节预算 `mirror_queue_max_bytes` 双重有界，镜像入队全程非阻塞；镜像端不可达、慢响应、RESP error、队列满、断连重连都不改变客户端响应 | 超预算或队列满时**丢弃**命令（`dropped` / `lost` 可观测）；连续建连失败 ≥ 3 次后主动排空陈旧队列，长时故障恢复后不会重放旧写入 |
-| 顺序与一致性 | 单 proxy 内同一 DB 严格 FIFO（单连接流水线） | **跨 proxy 无序**：两台 proxy 并发写同一 key 时主库与镜像端落盘顺序可能相反并永久分歧；`XADD *`、`SPOP`、脚本内 `TIME`/随机数等非确定性命令天然漂移；相对 TTL 在积压窗口内会晚于主库 |
-| 运维与安全 | 一期为 `proxy.toml` 静态配置（重启生效），凭据只留在 `proxy.toml`（`json:"-"` + `Redacted()` 脱敏，不入 coordinator）；启动时拒绝 `mirror_addr` 指向自身 | 一期不做 dashboard/coordinator/FE 动态开关、多目标、采样、TLS、Redis Cluster 目标路由；集群内多台 proxy 须由配置管理统一同步，单台漏配会造成镜像流量缺口；禁止 A ↔ B 双向互配镜像；与 RedisShake 同目标混跑会让非幂等命令重放两次 |
+| 背压与故障隔离 | 每 DB 的队列条数和在途数有上限，所有 DB 共享请求载荷字节预算。读完应答才释放在途名额 | 连续三轮失败排空队列，恢复握手及探测成功前拒绝新镜像。镜像故障只影响镜像交付 |
+| 顺序与一致性 | 每个 DB 按镜像入队顺序发送 | 并发 session 或多个 Proxy 的镜像顺序可能与主库执行顺序不同。非确定性操作、条件写和相对 TTL 也会造成差异 |
+| 运维与安全 | 静态配置，凭据保留在本地。认证连接通过 `CLIENT INFO` 核对实际 DB，TCP 对端与本机监听及源后端拓扑重叠时禁止投递 | 目标账号需具备相应权限。代理转发、NAT 及双集群循环需由部署方排除。一期使用单一明文 TCP 目标 |
 
 ## RDB 分析与导出
 

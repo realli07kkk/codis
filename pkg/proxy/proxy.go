@@ -263,21 +263,12 @@ func (s *Proxy) setupEngine() {
 
 // validateMirrorTarget refuses a mirror target that is this proxy itself: the
 // proxy would mirror its own traffic back into itself and amplify every write
-// until the queues saturate. It also warns once about the ACL implication of
-// mirror_trigger = "dispatch".
+// until the queues saturate.
 func (s *Proxy) validateMirrorTarget(config *Config) error {
 	if !config.MirrorEnabled {
 		return nil
 	}
-	for _, self := range []string{config.ProxyAddr, config.HostProxy, s.model.ProxyAddr} {
-		if self != "" && self == config.MirrorAddr {
-			return errors.Errorf("invalid mirror_addr %q: it points at this proxy, mirroring to itself would amplify traffic", config.MirrorAddr)
-		}
-	}
-	if config.CodisACLEnabled && config.MirrorTrigger == MirrorTriggerDispatch {
-		log.Warnf("[%p] mirror_trigger=dispatch with codis_acl_enabled: commands the primary rejects with NOPERM may still be mirrored; prefer mirror_trigger=success", s)
-	}
-	return nil
+	return s.router.mirror.protectListener(s.lproxy.Addr().String(), config.ProxyAddr, config.HostProxy, s.model.ProxyAddr)
 }
 
 func (s *Proxy) Start() error {

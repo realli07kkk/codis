@@ -64,6 +64,21 @@ func (b *Reader) buffered() int {
 	return b.wpos - b.rpos
 }
 
+// Discard 使用现有的读缓冲跳过 n 字节，不按载荷大小申请内存。
+func (b *Reader) Discard(n int) error {
+	for n > 0 {
+		if b.buffered() == 0 {
+			if err := b.fill(); err != nil {
+				return err
+			}
+		}
+		k := min(n, b.buffered())
+		b.rpos += k
+		n -= k
+	}
+	return nil
+}
+
 func (b *Reader) Read(p []byte) (int, error) {
 	if b.err != nil || len(p) == 0 {
 		return 0, b.err

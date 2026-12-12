@@ -420,7 +420,7 @@ func (s *Session) writeResponse(r *Request, d *Router, p *redis.FlushEncoder, ta
 	if r.rawReplyPending.Load() {
 		// A raw request was handed to a backend: its reply arrives as frame
 		// bytes that can go straight to the client.
-		return s.writeRawResponse(r, d, p, tasks, isLast, breakOnFailure)
+		return s.writeRawResponse(r, p, tasks, isLast, breakOnFailure)
 	}
 	// A locally answered request never handed its scanned frame to a backend.
 	r.releaseRawReq()
@@ -431,6 +431,10 @@ func (s *Session) writeResponse(r *Request, d *Router, p *redis.FlushEncoder, ta
 			s.Conn.Encode(resp, true)
 			return s.incrOpFails(r, err)
 		}
+	}
+	// 主端结果已完成合并。镜像提交不依赖客户端 socket 可写或本批次 flush。
+	if d != nil {
+		d.mirrorResponded(r, resp)
 	}
 	fflush := isLast && tasks.IsEmpty()
 	if raw := d.slotsMappingCachedRaw(resp); raw != nil {
@@ -454,11 +458,6 @@ func (s *Session) writeResponse(r *Request, d *Router, p *redis.FlushEncoder, ta
 		}
 	}
 	s.incrOpStats(r, resp.Type)
-	// Mirror after the reply reached the client: the client never waits
-	// for the mirror, and only a non-error reply is submitted.
-	if d != nil {
-		d.mirrorResponded(r, resp)
-	}
 	if fflush {
 		s.flushOpStats(false)
 	}
@@ -468,7 +467,7 @@ func (s *Session) writeResponse(r *Request, d *Router, p *redis.FlushEncoder, ta
 // writeRawResponse writes one backend reply frame to the client verbatim. Any
 // reply the connection framed non-canonically is decoded and re-encoded so the
 // client-visible bytes match the AST path exactly.
-func (s *Session) writeRawResponse(r *Request, d *Router, p *redis.FlushEncoder, tasks *RequestChan, isLast, breakOnFailure bool) error {
+func (s *Session) writeRawResponse(r *Request, p *redis.FlushEncoder, tasks *RequestChan, isLast, breakOnFailure bool) error {
 	r.Batch.Wait()
 	if err := r.Err; err != nil {
 		resp := redis.NewErrorf("ERR handle response, %s", err)
@@ -484,9 +483,6 @@ func (s *Session) writeRawResponse(r *Request, d *Router, p *redis.FlushEncoder,
 			return s.incrOpFails(r, err)
 		}
 		s.incrOpStats(r, resp.Type)
-		if d != nil {
-			d.mirrorResponded(r, resp)
-		}
 		if fflush {
 			s.flushOpStats(false)
 		}
@@ -518,9 +514,6 @@ func (s *Session) writeRawResponse(r *Request, d *Router, p *redis.FlushEncoder,
 			return s.incrOpFails(r, err)
 		}
 		s.incrOpStats(r, resp.Type)
-		if d != nil {
-			d.mirrorResponded(r, resp)
-		}
 		if fflush {
 			s.flushOpStats(false)
 		}
@@ -542,11 +535,6 @@ func (s *Session) writeRawResponse(r *Request, d *Router, p *redis.FlushEncoder,
 		return s.incrOpFails(r, err)
 	}
 	s.incrOpStats(r, typ)
-	// Raw requests are only taken when the mirror is disabled, and this hook
-	// is a no-op otherwise.
-	if d != nil {
-		d.mirrorResponded(r, nil)
-	}
 	if fflush {
 		s.flushOpStats(false)
 	}
@@ -754,7 +742,7 @@ func (s *Session) rawFrameInfo(d *Router, frame redis.ScannedFrame) (string, OpF
 	if d.hotKeyCacheEnabled() {
 		return "", 0, false
 	}
-	if d.mirror != nil && d.mirror.Enabled() {
+	if d.mirror.Enabled() && d.mirror.acceptsKnown(flag) {
 		return "", 0, false
 	}
 	if rawStats.enabled.Load() {

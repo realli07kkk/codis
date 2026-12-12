@@ -58,7 +58,7 @@ const (
 // errMirrorRoundWithoutProgress marks a round that died without the target
 // ever answering, e.g. a target that closes right after accept or a black
 // hole that accepts bytes and never replies.
-var errMirrorRoundWithoutProgress = stderrors.New("mirror connection closed before any command was written")
+var errMirrorUnsafePeer = stderrors.New("mirror peer overlaps the source")
 
 // mirrorDeniedOps are never mirrored, regardless of mode. Session/control
 // commands, Codis-only commands and internal debug commands would either
@@ -66,7 +66,7 @@ var errMirrorRoundWithoutProgress = stderrors.New("mirror connection closed befo
 // commands kept out of opTable (blocking commands such as BLMOVE), whose
 // blocking semantics would stall a mirror connection until the read timeout.
 var mirrorDeniedOps = []string{
-	"QUIT", "AUTH", "ACL", "SELECT", "CLIENT", "CLUSTER", "PING", "INFO",
+	"QUIT", "AUTH", "ACL", "SELECT", "RESET", "SSUBSCRIBE", "SUNSUBSCRIBE", "CLIENT", "CLUSTER", "PING", "INFO",
 	"ECHO", "COMMAND", "ROLE", "PUBSUB",
 	"SLOTSMAPPING", "SLOTSINFO", "SLOTSSCAN", "SLOTSHASHKEY", "SLOTSRESTORE",
 	"PFDEBUG", "PFSELFTEST",
@@ -269,8 +269,7 @@ type mirrorSink struct {
 	lastErr   string
 	lastErrAt time.Time
 
-	addrMu   sync.Mutex
-	seenAddr map[string]bool
+	target mirrorTargetGuard
 }
 
 // newMirrorSink builds the sink without dialing anything. The connection for
@@ -305,6 +304,9 @@ func newMirrorSink(config *Config) *mirrorSink {
 		return m
 	}
 	m.enabled = true
+	_, m.target.port = mirrorHostPort(m.addr)
+	m.target.refs = make(map[string]int)
+	m.target.slots = make(map[int][]string)
 
 	if m.queueSize < 1 {
 		m.queueSize = 1
@@ -333,6 +335,11 @@ func newMirrorSink(config *Config) *mirrorSink {
 
 func (m *mirrorSink) Enabled() bool {
 	return m != nil && m.enabled
+}
+
+// 已知命令的拒绝标记在初始化时固化，可以直接用于 raw 路径判定。
+func (m *mirrorSink) acceptsKnown(flag OpFlag) bool {
+	return flag&FlagMirrorDeny == 0 && (m.mode == MirrorModeAll || !flag.IsReadOnly())
 }
 
 // Start begins the db-0 connection loop. It is a no-op when disabled or after
@@ -385,21 +392,18 @@ func (m *mirrorSink) Submit(r *Request) {
 	if denied {
 		return
 	}
-	if m.mode != MirrorModeAll && r.OpFlag.IsReadOnly() {
+	if !m.acceptsKnown(r.OpFlag) {
 		return
 	}
 	multi := r.Multi
 	if len(multi) == 0 {
 		return
 	}
-	for _, x := range multi {
-		if x == nil {
-			m.dropped.Add(1)
-			return
-		}
-	}
 
-	m.lifeMu.RLock()
+	if !m.lifeMu.TryRLock() {
+		m.dropped.Add(1)
+		return
+	}
 	defer m.lifeMu.RUnlock()
 	if m.closed.Load() {
 		m.dropped.Add(1)
@@ -411,45 +415,69 @@ func (m *mirrorSink) Submit(r *Request) {
 		m.dropped.Add(1)
 		return
 	}
+	mc := m.conns[db].Load()
+	var est int64
+	if mc == nil {
+		// 冷 DB 的第一条请求也可能超预算，无需为它分配队列或启动拨号。
+		est = mirrorEstimateSize(multi)
+		if est > m.maxBytes-m.queuedBytes.Load() {
+			m.dropped.Add(1)
+			return
+		}
+		mc = m.getConn(db)
+	}
+	if !mc.queueMu.TryRLock() {
+		// 暂停、排空或恢复正在切换，不让 session 等待后台排空。
+		m.dropped.Add(1)
+		return
+	}
+	defer mc.queueMu.RUnlock()
+	if mc.paused || len(mc.queue) == cap(mc.queue) {
+		m.dropped.Add(1)
+		return
+	}
+	for _, arg := range multi {
+		if arg == nil {
+			m.dropped.Add(1)
+			return
+		}
+	}
 
-	est := mirrorEstimateSize(multi)
+	if est == 0 {
+		est = mirrorEstimateSize(multi)
+	}
 	if est <= 0 {
 		m.dropped.Add(1)
 		return
 	}
 	// Pre-check against the budget so an oversized command is rejected before
 	// even the small pre-encoding allocation happens.
-	if est > m.maxBytes || m.queuedBytes.Load()+est > m.maxBytes {
-		m.dropped.Add(1)
-		return
+	for {
+		used := m.queuedBytes.Load()
+		if est > m.maxBytes-used {
+			m.dropped.Add(1)
+			return
+		}
+		if m.queuedBytes.CompareAndSwap(used, used+est) {
+			break
+		}
 	}
 
 	var entry *mirrorEntry
 	if est <= mirrorPreEncodeThreshold {
 		raw, err := mirrorEncodeSmall(multi, est)
 		if err != nil {
+			m.queuedBytes.Add(-est)
 			m.dropped.Add(1)
 			return
 		}
-		entry = &mirrorEntry{opstr: r.OpStr, raw: raw, size: int64(len(raw))}
+		entry = &mirrorEntry{opstr: r.OpStr, raw: raw, size: est}
 	} else {
 		entry = &mirrorEntry{
 			opstr: r.OpStr,
 			multi: append([]*redis.Resp(nil), multi...),
 			size:  est,
 		}
-	}
-	if m.queuedBytes.Add(entry.size) > m.maxBytes {
-		m.queuedBytes.Add(-entry.size)
-		m.dropped.Add(1)
-		return
-	}
-
-	mc := m.getConn(db)
-	if mc == nil {
-		m.queuedBytes.Add(-entry.size)
-		m.dropped.Add(1)
-		return
 	}
 	select {
 	case mc.queue <- entry:
@@ -507,12 +535,6 @@ func (m *mirrorSink) snapshotConns() []*mirrorConn {
 }
 
 func (m *mirrorSink) drainQueue(mc *mirrorConn) {
-	if p := mc.pending.Swap(nil); p != nil {
-		// A parked entry still holds its byte budget: the pump only releases
-		// it once the command is written or dropped.
-		m.queuedBytes.Add(-p.size)
-		m.dropped.Add(1)
-	}
 	for {
 		select {
 		case e := <-mc.queue:
@@ -585,25 +607,6 @@ func (m *mirrorSink) noteError(mc *mirrorConn, err error) {
 	}
 }
 
-// noteBackendAddr logs a warning once per backend address that equals
-// MirrorAddr, so a misconfigured slot pointing at the mirror target is visible
-// without flooding the log on every slot update.
-func (m *mirrorSink) noteBackendAddr(addr string) {
-	if m == nil || !m.enabled || addr == "" || m.addr == "" || addr != m.addr {
-		return
-	}
-	m.addrMu.Lock()
-	if m.seenAddr == nil {
-		m.seenAddr = make(map[string]bool)
-	}
-	first := !m.seenAddr[addr]
-	m.seenAddr[addr] = true
-	m.addrMu.Unlock()
-	if first {
-		log.Warnf("mirror target %s is also a backend address; mirroring to it will amplify writes", addr)
-	}
-}
-
 // Stats snapshots the mirror counters. Cmd is filled only when includeCmds is
 // true, to keep the 1s metrics payload small.
 func (m *mirrorSink) Stats(includeCmds bool) *MirrorStats {
@@ -634,9 +637,6 @@ func (m *mirrorSink) Stats(includeCmds bool) *MirrorStats {
 
 	for _, mc := range m.snapshotConns() {
 		queued := int64(len(mc.queue))
-		if mc.pending.Load() != nil {
-			queued++
-		}
 		inflight := mc.inflight.Load()
 		s.Queued += queued
 		s.Inflight += inflight
@@ -689,27 +689,21 @@ func (m *mirrorSink) ResetStats() {
 
 // mirrorConn owns one pipelined connection for one database.
 type mirrorConn struct {
-	sink  *mirrorSink
-	db    int32
-	queue chan *mirrorEntry
+	sink    *mirrorSink
+	db      int32
+	queue   chan *mirrorEntry
+	queueMu sync.RWMutex
+	paused  bool // 长故障窗口内，与入队和排空在同一把锁下切换。
 
 	state    atomic.Int32
 	inflight atomic.Int64
 
-	connMu sync.Mutex
-	sock   net.Conn
+	connMu   sync.Mutex
+	sock     net.Conn
+	sockDone chan struct{}
 
-	// progress records whether the target ever answered on the current
-	// connection (a handshake reply or any command/keepalive reply). A round
-	// that dies without a single reply is not a real session: buffered writes
-	// into a socket the peer already closed still "succeed" locally, so
-	// "something was written" is not evidence that the target is alive.
+	// 只有收到业务应答才证明该轮业务流水线有进展。
 	progress atomic.Bool
-
-	// pending holds the entry that was dequeued but could not get an
-	// in-flight token before the round died. Only the pump goroutine changes
-	// it; it is replayed as the head of the next round to preserve FIFO order.
-	pending atomic.Pointer[mirrorEntry]
 
 	// readDeadline/writeDeadline are the lazy deadlines of the current socket,
 	// one state per side. connect replaces them for every new socket (the
@@ -725,16 +719,21 @@ type mirrorConn struct {
 func (mc *mirrorConn) bindSock(sock net.Conn) {
 	mc.connMu.Lock()
 	mc.sock = sock
+	mc.sockDone = make(chan struct{})
 	mc.connMu.Unlock()
 }
 
 func (mc *mirrorConn) closeConn() {
 	mc.connMu.Lock()
-	sock := mc.sock
-	mc.sock = nil
-	mc.connMu.Unlock()
-	if sock != nil {
-		_ = sock.Close()
+	defer mc.connMu.Unlock()
+	mc.closeConnLocked()
+}
+
+func (mc *mirrorConn) closeConnLocked() {
+	if mc.sock != nil {
+		_ = mc.sock.Close()
+		mc.sock = nil
+		close(mc.sockDone)
 	}
 }
 
@@ -770,10 +769,10 @@ func (mc *mirrorConn) pump() {
 			m.connectErrors.Add(1)
 			m.noteError(mc, err)
 			consecutive++
-			if consecutive >= mirrorMaxConsecutiveFailures {
+			if consecutive >= mirrorMaxConsecutiveFailures || stderrors.Is(err, errMirrorUnsafePeer) {
 				// Long outage: never replay stale writes once the target
 				// recovers, and release their byte budget immediately.
-				m.drainQueue(mc)
+				mc.pauseQueue()
 			}
 			if !mc.sleep(backoff) {
 				return
@@ -788,6 +787,11 @@ func (mc *mirrorConn) pump() {
 			m.reconnects.Add(1)
 		}
 		connectedOnce = true
+		if mc.paused {
+			mc.queueMu.Lock()
+			mc.paused = false
+			mc.queueMu.Unlock()
+		}
 		mc.state.Store(mirrorStateConnected)
 
 		graceful := mc.round(sock, bw, enc, dec)
@@ -811,16 +815,23 @@ func (mc *mirrorConn) pump() {
 			// The precise cause (read timeout, EOF, flush error) was already
 			// recorded by whoever ended the round; do not overwrite last_error
 			// with this coarse classification.
-			log.Debugf("mirror db %d: %s", mc.db, errMirrorRoundWithoutProgress)
+			log.Debugf("mirror db %d: connection closed without a business reply", mc.db)
 			consecutive++
 			if consecutive >= mirrorMaxConsecutiveFailures {
-				m.drainQueue(mc)
+				mc.pauseQueue()
 			}
 		}
 		if !mc.sleep(backoff) {
 			return
 		}
 	}
+}
+
+func (mc *mirrorConn) pauseQueue() {
+	mc.queueMu.Lock()
+	defer mc.queueMu.Unlock()
+	mc.paused = true
+	mc.sink.drainQueue(mc)
 }
 
 func (mc *mirrorConn) sleep(backoff *DelayExp2) bool {
@@ -854,6 +865,15 @@ func (mc *mirrorConn) connect() (net.Conn, *bufio2.Writer, *redis.Encoder, *redi
 		return nil, nil, nil, nil, err
 	}
 	mc.bindSock(sock)
+	if m.isDone() {
+		mc.closeConn()
+		return nil, nil, nil, nil, nil
+	}
+	if err := m.checkPeer(sock); err != nil {
+		mc.closeConn()
+		mc.state.Store(mirrorStateDisconnected)
+		return nil, nil, nil, nil, err
+	}
 	// A deadline state belongs to one socket: replace both sides before the
 	// handshake installs the first deadline.
 	mc.readDeadline = redis.NewSocketReadDeadline(m.ioTimeout)
@@ -863,12 +883,12 @@ func (mc *mirrorConn) connect() (net.Conn, *bufio2.Writer, *redis.Encoder, *redi
 	enc := redis.NewEncoderBuffer(bw)
 	dec := redis.NewDecoderSize(sock, mirrorConnReadBuffer)
 	if err := mc.handshake(sock, enc, bw, dec); err != nil {
-		sock.Close()
+		mc.closeConn()
 		mc.state.Store(mirrorStateDisconnected)
 		return nil, nil, nil, nil, err
 	}
 	if m.isDone() {
-		sock.Close()
+		mc.closeConn()
 		mc.state.Store(mirrorStateDisconnected)
 		return nil, nil, nil, nil, nil
 	}
@@ -903,6 +923,15 @@ func (mc *mirrorConn) handshake(sock net.Conn, enc *redis.Encoder, bw *bufio2.Wr
 			redis.NewBulkBytes(strconv.AppendInt(nil, int64(mc.db), 10)),
 		})
 	}
+	// Codis 绑定用户在 AUTH 时切库，后续 SELECT 也会返回 OK。包括 DB 0
+	// 在内的所有认证连接都核实实际 DB，未获准查看时禁止发送业务数据。
+	if m.password != "" {
+		commands = append(commands, mirrorClientInfoMulti)
+	}
+	// 长故障后探测目标已能处理命令，避免一次 TCP accept 就重新放开入队。
+	if mc.paused {
+		commands = append(commands, mirrorPingMulti)
+	}
 	if len(commands) == 0 {
 		return nil
 	}
@@ -919,7 +948,7 @@ func (mc *mirrorConn) handshake(sock net.Conn, enc *redis.Encoder, bw *bufio2.Wr
 	if err := bw.Flush(); err != nil {
 		return err
 	}
-	for range commands {
+	for _, cmd := range commands {
 		if err := mc.readDeadline.Refresh(sock); err != nil {
 			return err
 		}
@@ -927,26 +956,64 @@ func (mc *mirrorConn) handshake(sock net.Conn, enc *redis.Encoder, bw *bufio2.Wr
 		if err != nil {
 			return err
 		}
-		mc.progress.Store(true)
 		if r.IsError() {
-			return fmt.Errorf("mirror handshake rejected: %s", mirrorTruncate(string(r.Value)))
+			if string(cmd[0].Value) == "AUTH" {
+				return fmt.Errorf("mirror AUTH rejected")
+			}
+			return fmt.Errorf("mirror %s rejected: %s", cmd[0].Value, mirrorTruncate(string(r.Value)))
+		}
+		switch string(cmd[0].Value) {
+		case "CLIENT":
+			if !mirrorConfirmsDB(r, mc.db) {
+				return fmt.Errorf("mirror CLIENT INFO did not confirm db=%d; check target user DB binding", mc.db)
+			}
+		case "PING":
+			if !r.IsString() || string(r.Value) != "PONG" {
+				return fmt.Errorf("unexpected mirror recovery PING response")
+			}
+		default:
+			if !r.IsString() || string(r.Value) != "OK" {
+				return fmt.Errorf("unexpected mirror %s response", cmd[0].Value)
+			}
 		}
 	}
 	return nil
 }
 
+func mirrorConfirmsDB(r *redis.Resp, db int32) bool {
+	if !r.IsBulkBytes() {
+		return false
+	}
+	line := strings.TrimRight(string(r.Value), "\r\n")
+	if strings.ContainsAny(line, "\r\n") {
+		return false
+	}
+	want := strconv.FormatInt(int64(db), 10)
+	found := false
+	for field := range strings.FieldsSeq(line) {
+		if value, ok := strings.CutPrefix(field, "db="); ok {
+			if found || value != want {
+				return false
+			}
+			found = true
+		}
+	}
+	return found
+}
+
 // round runs one connected session. It returns true when the sink is closing
 // (graceful); whether the round made progress is reported through
-// mc.progress, which the reader and the handshake set when the target answers.
+// mc.progress, which the reader sets when a business reply arrives.
 // Every exit path closes the socket, waits for the reader and drains the token
 // channel, so the pump and reader can never deadlock each other.
 func (mc *mirrorConn) round(sock net.Conn, bw *bufio2.Writer, enc *redis.Encoder, dec *redis.Decoder) (graceful bool) {
 	m := mc.sink
-	defer mc.closeConn()
-
 	tokens := make(chan bool, m.maxPipeline)
-	roundDone := make(chan struct{})
-	readerDone := make(chan struct{})
+	window := make(chan struct{}, m.maxPipeline)
+	// 每轮唯一的取消信号。无业务、无空闲 PING 时也能立即撤销拓扑冲突。
+	mc.connMu.Lock()
+	roundDone := mc.sockDone
+	mc.connMu.Unlock()
 
 	// Mirror sockets follow the same lazy deadline discipline as the session
 	// and backend connections (M3-P1): a deadline is installed at most once
@@ -957,14 +1024,9 @@ func (mc *mirrorConn) round(sock net.Conn, bw *bufio2.Writer, enc *redis.Encoder
 	// ioTimeout == 0 still installs no deadline.
 	readDeadline, writeDeadline := mc.readDeadline, mc.writeDeadline
 
-	var roundOnce sync.Once
-	signalRoundDone := func() {
-		roundOnce.Do(func() { close(roundDone) })
-	}
-
 	var readerWG sync.WaitGroup
 	readerWG.Add(1)
-	go mc.reader(sock, dec, readDeadline, tokens, roundDone, readerDone, &readerWG)
+	go mc.reader(sock, dec, readDeadline, tokens, window, roundDone, &readerWG)
 
 	maxBuffered := m.maxPipeline / 2
 	if maxBuffered < 1 {
@@ -1026,7 +1088,6 @@ func (mc *mirrorConn) round(sock net.Conn, bw *bufio2.Writer, enc *redis.Encoder
 	}
 
 	end := func(graceful bool) bool {
-		signalRoundDone()
 		mc.closeConn()
 		readerWG.Wait()
 		mc.drainTokens(tokens)
@@ -1034,64 +1095,48 @@ func (mc *mirrorConn) round(sock net.Conn, bw *bufio2.Writer, enc *redis.Encoder
 	}
 
 	for {
+		// 窗口满时让下一条命令留在队列中，跨轮重连无需移回队首或回滚计数。
+		if !mc.acquireWindow(window, roundDone) {
+			return end(m.isDone())
+		}
 		var e *mirrorEntry
-		if p := mc.pending.Load(); p != nil {
-			mc.pending.Store(nil)
-			e = p
-		}
-		if e == nil {
-			select {
-			case <-m.done:
-				return end(true)
-			case <-readerDone:
+		select {
+		case <-m.done:
+			return end(true)
+		case <-roundDone:
+			return end(false)
+		case <-flushC:
+			<-window // 本次只 flush，没有占用新的回复名额。
+			flushC = nil
+			if !flush() {
 				return end(false)
-			case <-flushC:
-				flushC = nil
-				if !flush() {
-					return end(false)
-				}
-				continue
-			case <-pingC:
-				if !mc.acquireToken(tokens, false, roundDone, readerDone, m.done) {
-					return end(false)
-				}
-				if err := armWriteDeadline(); err != nil {
-					m.noteError(mc, err)
-					return end(false)
-				}
-				if err := enc.EncodeMultiBulk(mirrorPingMulti, false); err != nil {
-					m.noteError(mc, err)
-					return end(false)
-				}
-				nBuffered++
-				if !flush() {
-					return end(false)
-				}
-				resetMirrorTimer(pingTimer, m.pingPeriod)
-				continue
-			case e = <-mc.queue:
 			}
+			continue
+		case <-pingC:
+			tokens <- false
+			if err := armWriteDeadline(); err != nil {
+				m.noteError(mc, err)
+				return end(false)
+			}
+			if err := enc.EncodeMultiBulk(mirrorPingMulti, false); err != nil {
+				m.noteError(mc, err)
+				return end(false)
+			}
+			nBuffered++
+			if !flush() {
+				return end(false)
+			}
+			resetMirrorTimer(pingTimer, m.pingPeriod)
+			continue
+		case e = <-mc.queue:
 		}
-
-		// Reserve the counters before the token is handed to the reader: the
-		// reader may consume the token and fail immediately, and it must never
-		// decrement an in-flight count that was not incremented yet.
 		m.written.Add(1)
 		mc.inflight.Add(1)
-		if !mc.acquireToken(tokens, true, roundDone, readerDone, m.done) {
-			// The round is ending before the command reached the wire. Roll
-			// the reservation back and keep the entry as the head of the next
-			// round: its byte budget stays charged, so queued and queued_bytes
-			// never disagree while the pump backs off.
-			m.written.Add(-1)
-			mc.inflight.Add(-1)
-			mc.pending.Store(e)
-			return end(false)
-		}
-		m.queuedBytes.Add(-e.size)
+		tokens <- true // 持有窗口名额，回复通知队列必有空间。
 
 		if bufferedBytes+int(e.size) > mirrorConnWriteBuffer {
 			if err := armWriteDeadline(); err != nil {
+				m.queuedBytes.Add(-e.size)
 				m.noteError(mc, err)
 				return end(false)
 			}
@@ -1102,36 +1147,33 @@ func (mc *mirrorConn) round(sock net.Conn, bw *bufio2.Writer, enc *redis.Encoder
 		} else {
 			err = enc.EncodeMultiBulk(e.multi, false)
 		}
+		m.queuedBytes.Add(-e.size)
 		if err != nil {
 			m.noteError(mc, err)
 			return end(false)
 		}
 		nBuffered++
 		bufferedBytes += int(e.size)
-		if nBuffered >= maxBuffered || len(mc.queue) == 0 {
+		if nBuffered >= maxBuffered || len(mc.queue) == 0 || len(window) == cap(window) {
 			if !flush() {
 				return end(false)
 			}
 			flushC = nil
-		} else {
+		} else if flushC == nil {
 			armFlushTimer()
 		}
 		resetMirrorTimer(pingTimer, m.pingPeriod)
 	}
 }
 
-// acquireToken reserves one in-flight slot. Every blocking send in the pump
-// also waits on the reader-done and sink-done signals, so a dead reader can
-// never wedge the pump.
-func (mc *mirrorConn) acquireToken(tokens chan bool, isCmd bool, roundDone, readerDone <-chan struct{}, sinkDone <-chan struct{}) bool {
+// window 约束尚未读完的回复数；tokens 只传递对应的回复类型。
+func (mc *mirrorConn) acquireWindow(window chan<- struct{}, roundDone <-chan struct{}) bool {
 	select {
-	case tokens <- isCmd:
+	case window <- struct{}{}:
 		return true
 	case <-roundDone:
 		return false
-	case <-readerDone:
-		return false
-	case <-sinkDone:
+	case <-mc.sink.done:
 		return false
 	}
 }
@@ -1139,10 +1181,9 @@ func (mc *mirrorConn) acquireToken(tokens chan bool, isCmd bool, roundDone, read
 // reader decodes and discards replies in FIFO order. The token stream tells it
 // whether the next reply belongs to a mirrored command or to an idle keepalive
 // PING, so PING replies never pollute Commands/Written/Replies.
-func (mc *mirrorConn) reader(sock net.Conn, dec *redis.Decoder, readDeadline *redis.SocketDeadline, tokens chan bool, roundDone, readerDone chan struct{}, wg *sync.WaitGroup) {
+func (mc *mirrorConn) reader(sock net.Conn, dec *redis.Decoder, readDeadline *redis.SocketDeadline, tokens <-chan bool, window <-chan struct{}, roundDone <-chan struct{}, wg *sync.WaitGroup) {
 	m := mc.sink
 	defer wg.Done()
-	defer close(readerDone)
 	defer mc.closeConn()
 
 	for {
@@ -1156,7 +1197,7 @@ func (mc *mirrorConn) reader(sock net.Conn, dec *redis.Decoder, readDeadline *re
 				m.noteError(mc, err)
 				return
 			}
-			reply, err := dec.Decode()
+			typ, summary, err := dec.DiscardReply(mirrorMaxLastError)
 			if err != nil {
 				if isCmd {
 					m.lost.Add(1)
@@ -1165,15 +1206,16 @@ func (mc *mirrorConn) reader(sock net.Conn, dec *redis.Decoder, readDeadline *re
 				m.noteError(mc, err)
 				return
 			}
-			mc.progress.Store(true)
 			if isCmd {
+				mc.progress.Store(true)
 				m.replies.Add(1)
 				mc.inflight.Add(-1)
-				if reply.IsError() {
+				if typ == redis.TypeError {
 					m.redisErrors.Add(1)
-					m.noteError(mc, fmt.Errorf("mirror redis error: %s", mirrorTruncate(string(reply.Value))))
+					m.noteError(mc, fmt.Errorf("mirror redis error: %s", summary))
 				}
 			}
+			<-window
 		case <-roundDone:
 			return
 		case <-m.done:
@@ -1198,6 +1240,7 @@ func (mc *mirrorConn) drainTokens(tokens chan bool) {
 }
 
 var mirrorPingMulti = []*redis.Resp{redis.NewBulkBytes([]byte("PING"))}
+var mirrorClientInfoMulti = []*redis.Resp{redis.NewBulkBytes([]byte("CLIENT")), redis.NewBulkBytes([]byte("INFO"))}
 
 func resetMirrorTimer(t *time.Timer, d time.Duration) {
 	if t == nil {
@@ -1240,6 +1283,9 @@ func mirrorRespSize(r *redis.Resp) int64 {
 		}
 		return int64(1 + mirrorDigits(len(r.Value)) + 2 + len(r.Value) + 2)
 	case redis.TypeArray:
+		if r.Array == nil {
+			return 5
+		}
 		n := int64(1 + mirrorDigits(len(r.Array)) + 2)
 		for _, x := range r.Array {
 			n += mirrorRespSize(x)
@@ -1336,9 +1382,9 @@ func mirrorTruncate(s string) string {
 // rejected commands (bad arity, blocked stream reads, slots that are not
 // ready) are never mirrored. With mirror_trigger = "dispatch" the command is
 // submitted right away; with "success" it is only marked, and
-// mirrorResponded submits it after the client got its reply.
+// mirrorResponded submits it when the session processes the primary reply.
 func (s *Router) mirrorForwarded(r *Request) {
-	if s == nil || s.mirror == nil || !s.mirror.Enabled() || r == nil {
+	if s == nil || !s.mirror.Enabled() || r == nil || r.rawRequest || !s.mirror.acceptsKnown(r.OpFlag) {
 		return
 	}
 	switch s.config.MirrorTrigger {
@@ -1349,10 +1395,7 @@ func (s *Router) mirrorForwarded(r *Request) {
 	}
 }
 
-// mirrorResponded is called by Session.loopWriter after the reply was encoded
-// and flushed to the client. Only a non-error reply is mirrored, so a command
-// the primary rejected (NOPERM, WRONGTYPE, OOM, ...) never reaches the mirror
-// target and the client observes no added latency.
+// 两种引擎在按 session 顺序处理完主响应时调用；不依赖客户端 socket 写出。
 func (s *Router) mirrorResponded(r *Request, resp *redis.Resp) {
 	if s == nil || s.mirror == nil || r == nil || !r.mirrorEligible {
 		return

@@ -979,8 +979,7 @@ type reactorClient struct {
 	closePending bool
 	closeCause   error
 
-	// deferred holds the per-reply accounting (session stats and the mirror
-	// hook) that could not run while a slow-path job was mutating the session.
+	// deferred holds session accounting that must wait for a slow-path job.
 	deferred []deferredStat
 
 	readyBytes   int

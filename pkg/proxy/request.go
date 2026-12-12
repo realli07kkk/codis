@@ -55,8 +55,8 @@ type Request struct {
 	mirrorRouted bool
 
 	// mirrorEligible marks a request that was forwarded to a backend and is
-	// therefore a mirror candidate once its reply was written back to the
-	// client (mirror_trigger = "success"). It is only ever touched by the
+	// therefore a mirror candidate when its primary reply is processed
+	// (mirror_trigger = "success"). It is only ever touched by the
 	// session goroutines that own this request.
 	mirrorEligible bool
 

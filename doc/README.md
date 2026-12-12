@@ -32,7 +32,7 @@ Codis 是基于代理的高性能 Redis 集群方案。本目录是项目的全�
 
 ## Proxy 能力
 
-- [proxy_protocol_extensions_zh.md](proxy_protocol_extensions_zh.md)：协议扩展（CLIENT LIST、CLUSTER NODES 兼容、Stream 命令路由、已知路由缺口）
+- [proxy_protocol_extensions_zh.md](proxy_protocol_extensions_zh.md)：协议扩展（CLIENT LIST / INFO、CLUSTER NODES 兼容、Stream 命令路由、已知路由缺口）
 - [proxy_hot_key_cache_zh.md](proxy_hot_key_cache_zh.md)：热 key 缓存
 - [proxy_qps_rate_limit_zh.md](proxy_qps_rate_limit_zh.md)：QPS 限流
 - [proxy_session_auth_bruteforce_zh.md](proxy_session_auth_bruteforce_zh.md)：AUTH 防暴力破解

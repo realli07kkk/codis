@@ -182,12 +182,13 @@ def case_cluster_unsupported(evidence, ctx):
 
 
 def case_client_list(evidence, ctx):
-    with evidence.case("proxy-client-list", "CLIENT LIST returns the live sessions of this proxy; other CLIENT subcommands are rejected") as case:
+    with evidence.case("proxy-client-list", "CLIENT LIST and CLIENT INFO report the current proxy sessions") as case:
         cluster = ctx["cluster"]
         with connect(cluster, 0) as client:
             local = client.sock.getsockname()
             listing = str(client.cmd("CLIENT", "LIST"))
-            info_error = expect_error(case, client, ["CLIENT", "INFO"], label="CLIENT INFO")
+            info = str(client.cmd("CLIENT", "INFO")).strip()
+            expect_error(case, client, ["CLIENT", "GETNAME"], label="CLIENT GETNAME")
         lines = [line for line in listing.splitlines() if line.strip()]
         if not lines:
             raise vlib.ValidationError("CLIENT LIST returned no rows")
@@ -198,7 +199,9 @@ def case_client_list(evidence, ctx):
             for field in ("addr=", "id="):
                 if field not in line:
                     raise vlib.ValidationError("CLIENT LIST row lacks {}: {!r}".format(field, line))
-        case.set(rows=len(lines), own=mine[0][:200], client_info_error=info_error)
+        if len(info.splitlines()) != 1 or info.split()[0] != mine[0].split()[0] or "db=0" not in info.split():
+            raise vlib.ValidationError("CLIENT INFO did not identify the current session and DB")
+        case.set(rows=len(lines), own=mine[0][:200], client_info=info[:200])
 
 
 def case_stream(evidence, ctx):
