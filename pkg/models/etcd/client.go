@@ -454,10 +454,14 @@ func (c *Client) Delete(path string) error {
 }
 
 func (c *Client) Read(path string, must bool) ([]byte, error) {
+	return c.ReadContext(context.Background(), path, must)
+}
+
+func (c *Client) ReadContext(parent context.Context, path string, must bool) ([]byte, error) {
 	if err := c.checkOpen(); err != nil {
 		return nil, err
 	}
-	ctx, cancel := c.newContext()
+	ctx, cancel := context.WithTimeout(parent, c.requestTimeout)
 	defer cancel()
 	resp, err := c.client.Get(ctx, path)
 	if err != nil {
@@ -502,10 +506,14 @@ func (c *Client) List(path string, must bool) ([]string, error) {
 // ChangedDashboards 只传输游标之后有变化的键名。etcd 可在服务端扫描
 // 整个前缀；删除事件由调用方复查已知的 topom 键来发现。
 func (c *Client) ChangedDashboards(after int64) ([]string, int64, error) {
+	return c.ChangedDashboardsContext(context.Background(), after)
+}
+
+func (c *Client) ChangedDashboardsContext(parent context.Context, after int64) ([]string, int64, error) {
 	if err := c.checkOpen(); err != nil {
 		return nil, 0, err
 	}
-	ctx, cancel := c.newContext()
+	ctx, cancel := context.WithTimeout(parent, c.requestTimeout)
 	defer cancel()
 	prefix := models.CodisDir + "/"
 	for {
@@ -623,6 +631,10 @@ func directChildren(path string, keys []string) []string {
 // remaining chunks, and the error names the first key of the failed chunk.
 // Reads are side-effect free, so a caller may retry.
 func (c *Client) ReadBatch(paths []string) (map[string][]byte, error) {
+	return c.ReadBatchContext(context.Background(), paths)
+}
+
+func (c *Client) ReadBatchContext(parent context.Context, paths []string) (map[string][]byte, error) {
 	if err := c.checkOpen(); err != nil {
 		return nil, err
 	}
@@ -632,7 +644,7 @@ func (c *Client) ReadBatch(paths []string) (map[string][]byte, error) {
 		for _, key := range chunk {
 			ops = append(ops, clientv3.OpGet(key))
 		}
-		ctx, cancel := c.newContext()
+		ctx, cancel := context.WithTimeout(parent, c.requestTimeout)
 		resp, err := c.client.Txn(ctx).Then(ops...).Commit()
 		cancel()
 		if err != nil {

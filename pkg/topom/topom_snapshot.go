@@ -24,6 +24,7 @@ import (
 // The snapshot is derived state. The cache it is copied from stays guarded by
 // Topom.mu; see the lock-ordering comment on the Topom type.
 type topoSnapshot struct {
+	members       map[string]*statsMember
 	publishedUnix int64
 	slots         []*models.SlotMapping
 	group         map[int]*models.Group
@@ -126,9 +127,48 @@ func (s *Topom) publishTopoSnapshot() {
 		proxy[token] = cloneProxy(p)
 	}
 
+	// 地址离开后再次加入应视作新成员，不能沿用上次借出的连接或采样。
+	members := make(map[string]*statsMember)
+	old := s.topo.Load()
+	for gid, g := range group {
+		for _, server := range g.Servers {
+			if server == nil {
+				continue
+			}
+			if old != nil {
+				if prev := old.members[server.Addr]; prev != nil && prev.gid == gid {
+					members[server.Addr] = prev
+					continue
+				}
+			}
+			members[server.Addr] = &statsMember{gid: gid}
+		}
+	}
+	s.stats.poolMu.Lock()
+	s.stats.live = members
+	s.stats.poolMu.Unlock()
+	if old != nil {
+		pruned := false
+		for addr, prev := range old.members {
+			if members[addr] != prev {
+				s.retireStats(addr)
+				pruned = true
+			}
+		}
+		for token, p := range old.proxy {
+			if cur := proxy[token]; cur == nil || cur.AdminAddr != p.AdminAddr {
+				delete(s.stats.proxies, token)
+				pruned = true
+			}
+		}
+		if pruned {
+			s.publishStatsView()
+		}
+	}
 	method, _ := models.ParseForwardMethod(s.config.MigrationMethod)
 	s.topo.Store(&topoSnapshot{
 		publishedUnix:   time.Now().Unix(),
+		members:         members,
 		slots:           slots,
 		group:           group,
 		proxy:           proxy,
@@ -179,6 +219,9 @@ func (s *Topom) readTopoSnapshot() (*topoSnapshot, error) {
 	defer s.mu.Unlock()
 	if s.closed {
 		return nil, ErrClosedTopom
+	}
+	if snap := s.topo.Load(); snap != nil && s.online {
+		return snap, nil
 	}
 	if _, err := s.newContext(); err != nil {
 		return nil, err

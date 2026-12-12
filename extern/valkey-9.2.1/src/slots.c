@@ -110,6 +110,40 @@ void codisTagIndexDelete(serverDb *db, sds key) {
     if (item) orderedIndexDelete(db->codis_tagged_keys, item);
 }
 
+/* 待确认记录可比原键活得久，不能在 DEL 或过期时丢掉整个 tag 的归属。 */
+void codisIndexPendingTag(serverDb *db, robj *key, int add) {
+    sds name = objectGetVal(key);
+    codisHashInfo info = codisHashInfoForKey(name, sdslen(name));
+    if (!info.has_tag) return;
+    if (add) {
+        if (!db->codis_pending_tags) db->codis_pending_tags = orderedIndexCreate();
+        orderedIndexInsert(db->codis_pending_tags, (double)info.crc, name, sdslen(name));
+    } else {
+        OrderedIndexItem *item = codisTagIndexFind(db->codis_pending_tags, name, info.crc);
+        if (item) orderedIndexDelete(db->codis_pending_tags, item);
+    }
+}
+
+static int codisTagPresent(OrderedIndex *index, uint32_t crc) {
+    if (!index) return 0;
+    OrderedIndexIterator it;
+    orderedIndexInitIterator(&it, index);
+    orderedIndexSeekToScoreRange(&it, (double)crc, (double)crc, false, false, 0);
+    OrderedIndexItem *item = orderedIndexNext(&it);
+    int found = item && orderedIndexItemGetScore(item) == (double)crc;
+    orderedIndexResetIterator(&it);
+    return found;
+}
+
+/* 与迁移批次使用相同的 tag 分组，首键缺失不能证明整组已迁走。 */
+static int codisOwnsRoute(serverDb *db, robj *key) {
+    if (lookupKeyWrite(db, key) || codisMigrationPending(db, key)) return 1;
+    sds name = objectGetVal(key);
+    codisHashInfo info = codisHashInfoForKey(name, sdslen(name));
+    return info.has_tag && (codisTagPresent(db->codis_tagged_keys, info.crc) ||
+                            codisTagPresent(db->codis_pending_tags, info.crc));
+}
+
 void codisTagIndexRebuild(serverDb *db) {
     if (!server.codis_enabled || !db) return;
 
@@ -1388,7 +1422,7 @@ void slotsmgrtExecWrapperCommand(client *c) {
         return;
     }
     /* 上次恢复的 ACK 丢失时，即使本地已删除，缺失也以源端为准。 */
-    if (lookupKeyWrite(c->db, route_key) == NULL && !codisMigrationPending(c->db, route_key)) {
+    if (!codisOwnsRoute(c->db, route_key)) {
         addReplyLongLong(c, 0);
         addReplyError(c, "the specified key doesn't exist");
         decrRefCount(route_key);

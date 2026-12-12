@@ -341,7 +341,7 @@ func (s *Session) loopReader(tasks *RequestChan, d *Router) (err error) {
 		}
 
 		if err != nil {
-			r.Resp = redis.NewErrorf("ERR handle request, %s", err)
+			r.Resp = requestErrorResponse(err)
 			// A local reply: the scanned frame was never handed to a backend.
 			r.releaseRawReq()
 			r.rawRequest = false
@@ -641,6 +641,13 @@ func (s *Session) handleResponse(r *Request) (*redis.Resp, error) {
 	return r.Resp, nil
 }
 
+func requestErrorResponse(err error) *redis.Resp {
+	if err == errSlotLocked {
+		return redis.NewErrorf("%s", err)
+	}
+	return redis.NewErrorf("ERR handle request, %s", err)
+}
+
 func (s *Session) handleRequest(r *Request, d *Router) error {
 	opstr, flag, err := getOpInfo(r.Multi)
 	if err != nil {
@@ -878,6 +885,9 @@ func (s *Session) dispatchRaw(r *Request, d *Router) error {
 	hkey := r.RawKey
 	slot := &d.slots[int(Hash(hkey)%MaxSlotNum)]
 	st, stripe := slot.acquireRoutingSnapshot(r)
+	if st == nil {
+		return errSlotLocked
+	}
 	if st.method.GetId() != models.ForwardSync {
 		multi, err := s.rawMulti(r)
 		if err != nil {

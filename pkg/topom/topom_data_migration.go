@@ -340,6 +340,7 @@ type codisTopologySnapshot struct {
 	groups        []DataMigrationTopologyGroup
 	byGroup       map[int][]int
 	unassigned    int
+	unstable      bool
 	actions       int
 	missingMaster []int
 }
@@ -376,7 +377,7 @@ func (s *Topom) codisTopologySnapshot() (*codisTopologySnapshot, error) {
 		return nil, err
 	}
 	ctx := snap.newContext()
-	snap2 := &codisTopologySnapshot{byGroup: make(map[int][]int)}
+	snap2 := &codisTopologySnapshot{byGroup: make(map[int][]int), unstable: s.pendingSlotCount.Load() != 0 || ctx.checkProxyRouting() != nil}
 	for _, slot := range ctx.slots {
 		if slot.Action.State != models.ActionNothing {
 			snap2.actions++
@@ -393,6 +394,9 @@ func (s *Topom) codisTopologySnapshot() (*codisTopologySnapshot, error) {
 	}
 	sort.Ints(gids)
 	for _, gid := range gids {
+		if ctx.isGroupPromoting(gid) || ctx.isGroupLocked(gid) {
+			snap2.unstable = true
+		}
 		slots := snap2.byGroup[gid]
 		sort.Ints(slots)
 		master := ctx.getGroupMaster(gid)
@@ -414,12 +418,15 @@ func (s *codisTopologySnapshot) topology() *DataMigrationTopology {
 		Groups:          append([]DataMigrationTopologyGroup{}, s.groups...),
 		UnassignedSlots: s.unassigned,
 		SlotActions:     s.actions,
-		Complete:        s.unassigned == 0 && s.actions == 0 && len(s.missingMaster) == 0 && len(s.groups) > 0,
+		Complete:        !s.unstable && s.unassigned == 0 && s.actions == 0 && len(s.missingMaster) == 0 && len(s.groups) > 0,
 		Online:          true,
 	}
 }
 
 func (s *codisTopologySnapshot) shards(isTarget bool) ([]migration.Shard, error) {
+	if s.unstable {
+		return nil, errors.New("Codis topology is locked for promotion, recovery or pending slot dispatch")
+	}
 	if s.actions > 0 {
 		return nil, errors.Errorf("%d slot migration action(s) in progress; wait for them to finish before migrating data to or from Codis", s.actions)
 	}

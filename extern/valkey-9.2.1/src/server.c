@@ -3069,6 +3069,7 @@ serverDb *createDatabase(int id) {
     db->keys_with_volatile_items = kvstoreCreate(&kvstoreExpiresHashtableType, slot_count_bits, flags);
     /* Codis: per-DB tag index, NULL unless codis mode is enabled. */
     db->codis_tagged_keys = codisTagIndexCreate();
+    db->codis_pending_tags = NULL;
     db->codis_pending = NULL;
     if (clusterIsAnySlotImporting()) {
         clusterMarkImportingSlotsInDb(db);

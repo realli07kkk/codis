@@ -299,15 +299,26 @@ type DynamicLoader struct {
 	last      map[string]string
 	revision  int64
 	refreshed time.Time
+	retryAt   time.Time
+	backoff   time.Duration
 }
 
 // etcd 只返回变更过的 Dashboard 名称。已发布的地址每轮都复查，
 // 以发现锁被删除的情况。普通客户端仍可使用 List。
-func (l *DynamicLoader) products() ([]string, int64, error) {
+func (l *DynamicLoader) products(ctx context.Context) ([]string, int64, error) {
 	if c, ok := l.client.(interface {
 		ChangedDashboards(int64) ([]string, int64, error)
 	}); ok {
-		names, rev, err := c.ChangedDashboards(l.revision)
+		var names []string
+		var rev int64
+		var err error
+		if cc, ok := c.(interface {
+			ChangedDashboardsContext(context.Context, int64) ([]string, int64, error)
+		}); ok {
+			names, rev, err = cc.ChangedDashboardsContext(ctx, l.revision)
+		} else {
+			names, rev, err = c.ChangedDashboards(l.revision)
+		}
 		if err != nil {
 			return nil, 0, err
 		}
@@ -328,10 +339,29 @@ func (l *DynamicLoader) products() ([]string, int64, error) {
 	return names, 0, nil
 }
 
-func (l *DynamicLoader) Reload() (map[string]string, error) {
+const discoveryFallbackLimit = 4
+
+func (l *DynamicLoader) Reload() (routes map[string]string, retErr error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	start := time.Now()
+	if l.last != nil && start.Before(l.retryAt) {
+		return l.last, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	defer func() {
+		if retErr == nil {
+			l.backoff = 0
+			return
+		}
+		if l.last == nil {
+			return
+		}
+		l.backoff = min(30*time.Second, max(2*l.backoff, refreshInterval))
+		l.retryAt = time.Now().Add(l.backoff)
+		log.WarnErrorf(retErr, "discovery paused for %s, last complete snapshot age %s", l.backoff, time.Since(l.refreshed))
+	}()
 	if l.client == nil {
 		c, err := l.connect()
 		if err != nil {
@@ -339,7 +369,7 @@ func (l *DynamicLoader) Reload() (map[string]string, error) {
 		}
 		l.client = c
 	}
-	products, rev, err := l.products()
+	products, rev, err := l.products(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -350,10 +380,16 @@ func (l *DynamicLoader) Reload() (map[string]string, error) {
 		for i, p := range products {
 			paths[i] = models.LockPath(p)
 		}
-		values, err = br.ReadBatch(paths)
+		if c, ok := br.(interface {
+			ReadBatchContext(context.Context, []string) (map[string][]byte, error)
+		}); ok {
+			values, err = c.ReadBatchContext(ctx, paths)
+		} else {
+			values, err = br.ReadBatch(paths)
+		}
 		if err != nil {
-			// 启动时没有可沿用的快照。交给上层按错误类型做有限重试。
-			if l.last == nil {
+			// 全局故障保留上次快照，不把一次超时放大成每个产品一次。
+			if l.last == nil || ctx.Err() != nil || isRejected(err) || etcdclient.Classify(err) == etcdclient.KindUnknown || len(products) > discoveryFallbackLimit {
 				return nil, err
 			}
 			log.WarnErrorf(err, "read topom batch failed, falling back to one read per product")
@@ -366,7 +402,22 @@ func (l *DynamicLoader) Reload() (map[string]string, error) {
 		b, found := values[path]
 		var readErr error
 		if values == nil {
-			b, readErr = l.client.Read(path, false)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if c, ok := l.client.(interface {
+				ReadContext(context.Context, string, bool) ([]byte, error)
+			}); ok {
+				b, readErr = c.ReadContext(ctx, path, false)
+			} else {
+				b, readErr = l.client.Read(path, false)
+			}
+			if ctx.Err() != nil || etcdclient.Classify(readErr) == etcdclient.KindUnknown {
+				if readErr == nil {
+					readErr = ctx.Err()
+				}
+				return nil, readErr
+			}
 			found = b != nil
 		}
 		if readErr == nil && !found {

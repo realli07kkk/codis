@@ -282,17 +282,15 @@ func TestProxyAPIJSONBodyBinding(t *testing.T) {
 		t.Fatalf("qps limit = %+v, want revision 11 limit 25 enabled", qps)
 	}
 
-	// binding.Json does not install an error handler: malformed JSON is
-	// silently bound as the zero value and the handler still runs. Pin this
-	// so a ServeMux migration either preserves it or changes it deliberately.
+	// 非法 JSON 即使绑定成零值也不能覆盖已经生效的版本。
 	rec = serveAPIRequest(t, h, apiContractRequest{
 		method: "PUT", path: "/api/proxy/qps-limit/" + xauth, body: `{"revision":`,
 		headers: map[string]string{"Content-Type": "application/json"},
 	})
-	requireAPIStatus(t, rec, http.StatusOK)
+	requireAPIStatus(t, rec, 800)
 	qps = s.router.qpsLimiter.Stats()
-	if qps.Revision != 0 || qps.Limit != 0 {
-		t.Fatalf("qps limit after malformed JSON = %+v, want zero value", qps)
+	if qps.Revision != 11 || qps.Limit != 25 {
+		t.Fatalf("qps limit after malformed JSON = %+v, want unchanged revision 11", qps)
 	}
 }
 

@@ -25,7 +25,8 @@ hot_key_cache_broadcast_queue_size = 1024
 - `hot_key_cache_max_value_size`：单个 string value 的最大缓存大小，超过后直通返回但不缓存。
 - `hot_key_cache_keys`：允许缓存的 exact key 列表，不支持通配符、prefix 或正则。
 - `hot_key_cache_broadcast_enabled`：是否启用跨 proxy 写后失效广播，默认 `false`。
-- `hot_key_cache_broadcast_timeout`：source proxy 上报 dashboard/topom 以及 dashboard/topom 通知目标 proxy 的单次超时预算。
+- `hot_key_cache_broadcast_timeout` 控制来源 Proxy 上报的超时。Dashboard 将请求预算限制在 10 毫秒至 1 秒之间，使用其中 80% 向下游发送。按目标和 DB 在 1 毫秒内合并去重，单批最多 1024 个 key、64 KiB 原始键名，最多 256 批待处理或在途，最多 16 个并发 HTTP 请求。过载记录失败并依靠 TTL 收敛。
+- 手动纳管、自动上线和重新初始化都会设置回调地址。广播开启时 Proxy 统计字段 `broadcast_dashboard` 显示当前地址，空值表示尚未设置。Dashboard 在周期采样发现地址不一致时补发。
 - `hot_key_cache_broadcast_queue_size`：source proxy 内部异步广播队列大小；队列满时丢弃本次广播事件，写命令响应不受影响。
 
 ## 行为边界

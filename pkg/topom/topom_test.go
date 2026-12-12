@@ -54,7 +54,7 @@ func openTopom(x *testing.T) *Topom {
 func openProxy(t *testing.T) (*models.Proxy, *proxy.ApiClient) {
 	config := proxy.NewDefaultConfig()
 	config.AdminAddr = "127.0.0.1:0"
-	config.ProxyAddr = "0.0.0.0:0"
+	config.ProxyAddr = "127.0.0.1:0"
 	config.ProductName = "topom_test"
 	config.ProductAuth = "topom_auth"
 	config.ProxyHeapPlaceholder = 0

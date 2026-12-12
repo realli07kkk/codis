@@ -167,7 +167,7 @@ func (j *slowJob) execute() {
 	res := &slowResult{client: c, idx: j.idx, req: r}
 	if err != nil {
 		// Same frame the legacy loopReader writes when handleRequest fails.
-		r.Resp = redis.NewErrorf("ERR handle request, %s", err)
+		r.Resp = requestErrorResponse(err)
 		r.releaseRawReq()
 		r.rawRequest = false
 		res.resp = r.Resp

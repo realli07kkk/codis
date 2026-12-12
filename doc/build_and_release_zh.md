@@ -116,6 +116,7 @@ make build-no-redis-platform TARGET_OS=darwin TARGET_ARCH=arm64
 ## 测试约定
 
 - 常规入口是 `make gotest`，它执行 `go test ./cmd/... ./pkg/...`。项目只用 Go 内置 `testing`，不引入额外测试框架。
+- 运行跨组件回归前用当前源码构建 `codis-server`，再执行 `CODIS_TEST_CODIS_SERVER="$PWD/bin/codis-server" make gotest`。相关用例使用临时目录和本机回环端口启动独立主从和 Sentinel 进程。未设置该环境变量时只跳过需要真实进程的用例。
 - 改代理、拓扑、store 等核心包时先跑目标包缩小反馈，例如 `go test ./pkg/proxy -run TestName`，确认通过后再按风险扩大范围。
 - 涉及外部 binary 的 `os/exec` 测试不要硬编码 `/bin/xxx`：darwin 上 `/bin/true`、`/bin/false` 常落在 `/usr/bin/`。用 `exec.LookPath` 或多路径 fallback helper 取可执行文件位置。
 - 需要模拟 Redis 协议时优先复用 `pkg/proxy/redis/redistest` 的共享 fake server：它负责 TCP 监听、RESP 编解码、命令 deep copy 与 `CountCommand`，默认返回 `OK`；`redistest.Array` / `Bulk` / `Int` / `String` / `Error` / `OK` 统一构造测试响应。

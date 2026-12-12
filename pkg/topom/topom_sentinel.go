@@ -23,6 +23,11 @@ func (s *Topom) AddSentinel(addr string) error {
 		return err
 	}
 
+	for _, g := range ctx.group {
+		if g.PitrJobID != "" {
+			return errors.New("PITR maintenance in progress")
+		}
+	}
 	if addr == "" {
 		return errors.Errorf("invalid sentinel address")
 	}
@@ -34,7 +39,7 @@ func (s *Topom) AddSentinel(addr string) error {
 		}
 	}
 
-	sentinel := redis.NewSentinel(s.config.ProductName, s.config.ProductAuth)
+	sentinel := redis.NewSentinelWithAuthIdentity(s.config.ProductName, s.config.BackendAuthIdentity())
 	if err := sentinel.FlushConfig(addr, s.config.SentinelClientTimeout.Duration()); err != nil {
 		return err
 	}
@@ -76,7 +81,7 @@ func (s *Topom) DelSentinel(addr string, force bool) error {
 		return err
 	}
 
-	sentinel := redis.NewSentinel(s.config.ProductName, s.config.ProductAuth)
+	sentinel := redis.NewSentinelWithAuthIdentity(s.config.ProductName, s.config.BackendAuthIdentity())
 	if err := sentinel.RemoveGroupsAll([]string{addr}, s.config.SentinelClientTimeout.Duration()); err != nil {
 		log.WarnErrorf(err, "remove sentinel %s failed", addr)
 		if !force {
@@ -101,13 +106,18 @@ func (s *Topom) SwitchMasters(masters map[int]string) error {
 
 	if len(masters) != 0 {
 		cache := &redis.InfoCache{
-			Auth: s.config.ProductAuth, Timeout: time.Millisecond * 100,
+			AuthIdentity: s.config.BackendAuthIdentity(), Timeout: time.Millisecond * 100,
 		}
+		var first error
 		for gid, master := range masters {
 			if err := s.trySwitchGroupMaster(gid, master, cache); err != nil {
 				log.WarnErrorf(err, "sentinel switch group master failed")
+				if first == nil {
+					first = err
+				}
 			}
 		}
+		return first
 	}
 	return nil
 }
@@ -121,7 +131,7 @@ func (s *Topom) rewatchSentinels(servers []string) {
 		s.ha.masters = nil
 		s.publishStatsView()
 	} else {
-		s.ha.monitor = redis.NewSentinel(s.config.ProductName, s.config.ProductAuth)
+		s.ha.monitor = redis.NewSentinelWithAuthIdentity(s.config.ProductName, s.config.BackendAuthIdentity())
 		s.ha.monitor.LogFunc = log.Warnf
 		s.ha.monitor.ErrFunc = log.WarnErrorf
 		go func(p *redis.Sentinel) {
@@ -202,7 +212,7 @@ func (s *Topom) ResyncSentinels() error {
 		ClientReconfigScript: s.config.SentinelClientReconfigScript,
 	}
 
-	sentinel := redis.NewSentinel(s.config.ProductName, s.config.ProductAuth)
+	sentinel := redis.NewSentinelWithAuthIdentity(s.config.ProductName, s.config.BackendAuthIdentity())
 	if err := sentinel.RemoveGroupsAll(p.Servers, s.config.SentinelClientTimeout.Duration()); err != nil {
 		log.WarnErrorf(err, "remove sentinels failed")
 	}

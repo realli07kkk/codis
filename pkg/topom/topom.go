@@ -53,6 +53,21 @@ import (
 type Topom struct {
 	// topoWriteMu serializes topology writes; see the lock ordering above.
 	topoWriteMu sync.Mutex
+	// 登记与检查均持有 mu，迁移批次退出时可无锁归还计数。
+	groupOps [models.MaxGroupId + 1]struct {
+		migrating atomic.Int32
+		syncing   bool
+		version   uint64
+	}
+	broadcast  broadcastQueue
+	qpsWriteMu sync.Mutex
+	aclWriteMu sync.Mutex
+	qpsProbe   struct {
+		sync.Mutex
+		snap   *topoSnapshot
+		at     time.Time
+		status string
+	}
 
 	mu sync.Mutex
 
@@ -134,14 +149,17 @@ type Topom struct {
 	}
 
 	stats struct {
-		redisp *redis.Pool
+		poolMu  sync.Mutex
+		live    map[string]*statsMember
+		retired map[string]bool
+		redisp  *redis.Pool
 
 		servers map[string]*RedisStats
 		proxies map[string]*ProxyStats
 
 		// maxmemory caches the CONFIG GET maxmemory value of every server so
 		// the periodic refresh pays that second round trip at most once per
-		// statsMaxmemoryPeriod. Guarded by mu.
+		// statsMaxmemoryPeriod. Guarded by stats.poolMu.
 		maxmemory struct {
 			at  map[string]time.Time
 			val map[string]string
@@ -149,11 +167,11 @@ type Topom struct {
 
 		// collecting marks the servers whose collection from an earlier cycle
 		// is still running, so a hung node cannot stack one goroutine per
-		// refresh cycle. Guarded by mu.
+		// refresh cycle. Guarded by stats.poolMu.
 		collecting map[string]bool
 
 		// clients keeps the warm per-server connection used by the periodic
-		// collection; see collectRedisStats. Guarded by mu.
+		// collection; see collectRedisStats. Guarded by stats.poolMu.
 		clients map[string]*redis.Client
 	}
 
@@ -211,12 +229,14 @@ func New(client models.Client, config *Config) (*Topom, error) {
 	s.stats.maxmemory.at = make(map[string]time.Time)
 	s.stats.maxmemory.val = make(map[string]string)
 	s.stats.collecting = make(map[string]bool)
+	s.stats.retired = make(map[string]bool)
 	s.stats.clients = make(map[string]*redis.Client)
 	// Publish the empty stats view so Stats() never has to fall back to a nil
 	// view (its JSON shape must stay "{}" instead of "null").
 	s.publishStatsView()
 	s.rdbAnalysis = NewRDBAnalysisManager(config)
 	s.pitr = NewPitrManager(config)
+	s.pitr.topom = s
 	s.dataMigration = newDataMigrationManager(config, s)
 
 	if err := s.setup(config); err != nil {
@@ -293,10 +313,12 @@ func (s *Topom) Close() error {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.stats.poolMu.Lock()
 	for addr, c := range s.stats.clients {
 		c.Close()
 		delete(s.stats.clients, addr)
 	}
+	s.stats.poolMu.Unlock()
 	for _, p := range []*redis.Pool{
 		s.action.redisp, s.stats.redisp, s.ha.redisp,
 	} {
@@ -381,6 +403,7 @@ func (s *Topom) Start(routines bool) error {
 		return nil
 	}
 	s.rewatchSentinels(ctx.sentinel.Servers)
+	s.startPeriodic("resume promotions", 5*time.Second, s.resumePromotions)
 	s.startPeriodic("reconcile slot assignments", time.Second, s.retryPendingSlots)
 
 	period := s.statsRefreshPeriod()
@@ -679,7 +702,35 @@ func (s *Topom) GetSlotActionDisabled() bool {
 	return s.action.disabled.Bool()
 }
 
+// 老版本源端未提供原目标地址。运维核对完成并显式重新启用时，只允许再试一次，
+// 是否可以继续仍由源端的待确认记录裁决。
+func (s *Topom) recheckLegacyMigrations() error {
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ctx, err := s.newContext()
+	if err != nil {
+		return err
+	}
+	var changed []*models.SlotMapping
+	for _, m := range ctx.slots {
+		if m.Action.State != models.ActionMigrating || m.Action.Blocked == "" || m.Action.OriginalTarget != "" {
+			continue
+		}
+		cp := *m
+		cp.Action.Blocked = ""
+		changed = append(changed, &cp)
+	}
+	return s.storeUpdateSlotMappings(changed)
+}
+
 func (s *Topom) SetSlotActionDisabled(value bool) {
+	if !value && s.action.disabled.IsTrue() {
+		if err := s.recheckLegacyMigrations(); err != nil {
+			log.WarnErrorf(err, "recheck legacy migrations failed")
+		}
+	}
 	s.action.disabled.Set(value)
 	log.Warnf("set action disabled = %t", value)
 }

@@ -322,7 +322,7 @@ func errCommandNotAllowed(opstr string) error {
 // finishLocalError answers one command with the same error frame the legacy
 // loopReader writes when handleRequest returns an error.
 func (rt *reactor) finishLocalError(c *reactorClient, r *Request, idx int, err error) {
-	r.Resp = redis.NewErrorf("ERR handle request, %s", err)
+	r.Resp = requestErrorResponse(err)
 	r.releaseRawReq()
 	r.rawRequest = false
 	rt.completeLocal(c, r, idx)

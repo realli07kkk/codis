@@ -313,7 +313,7 @@ TOML 新增 `etcd_register_online`（默认 `false`）：proxy 被 Dashboard 纳
 ./bin/codis-admin --etcd-config=etcd.toml --product=codis-demo --remove-lock --expected-revision=417 --confirm
 ```
 
-如果 proxy 已异常退出并且无法正常移除，确认进程已退出后再强制从 dashboard 移除。
+如果 Proxy 已异常退出，先从进程管理器确认它已退出并隔离旧连接，再执行强制移除。关停命令失败时，`--force` 还要求管理端口和业务端口都明确拒绝连接。无法确认时 Dashboard 保留该实例并标记 `reinit_required`，暂停冲突的路由变更。管理接口恢复后，Dashboard 重新下发完整路由和配置，成功后清除标记。
 
 ```bash
 ./bin/codis-admin --dashboard=127.0.0.1:18080 --remove-proxy --addr=127.0.0.1:11080 --force
@@ -351,7 +351,13 @@ Jodis 是旧线的 proxy 发现机制：客户端通过 ZooKeeper（或在 Consu
 
 ### 3.4 Redis 后端高可用
 
-Redis 后端可使用 Sentinel 完成故障转移，dashboard 和 proxy 根据监控结果更新所使用的 master。`codis-ha` 是另一个通过 dashboard API 巡检和 promote 的运维入口。手动 promote 或 `codis-ha` promote 后，检查组内其它实例的复制指向和同步进度，必要时创建 sync action。
+配置 Sentinel 时，由 Sentinel 负责选举。Dashboard 使用后端认证配置向 Sentinel 设置 `auth-user` 和 `auth-pass`。请确认监控账号能读取复制信息并执行故障转移。`codis-ha` 不会同时选主，也不需要从 Dashboard 获取后端密码。
+
+使用 `codis-ha` 时，缺样只触发复探。自动升主要求目标为旧主的副本，断链时长不超过 10 个巡检周期（最少 1 秒），并且未在加载或全量同步。其他副本仍与旧主连通、复制历史无法比较、复探失败或组处于维护状态时，停止本轮切换。旧主和暂时不可达的实例仍留在拓扑中，需要人工确认隔离、修复或下线。
+
+自动切主后，Dashboard 为其余副本安排同步任务。下发前再次核实新主身份、旧上游和复制历史。旧主保留给人工核对，不自动挂到新主。请检查同步结果及偏移量，确认追平后再开启副本读。手动切主时仍需检查其它实例并按需创建 sync action。
+
+升级前先暂停迁槽、自动升主和 PITR，确认没有待确认的批次。更新所有 codis-server 和 Proxy，再更新 Dashboard、FE 和 codis-ha 后恢复操作。旧 HA 仍会发起删除，新 HA 不会使用旧 Dashboard 缺少复探标记的样本。存在维护或受阻迁移标记时不要降级到不识别它们的版本。
 
 ## 4. 从Codis 2.x 升级（仅旧线）
 

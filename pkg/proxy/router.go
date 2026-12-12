@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -55,6 +56,7 @@ type Router struct {
 	qpsLimiter           *QPSLimiter
 	mirror               *mirrorSink
 	acl                  struct {
+		mu        sync.Mutex
 		snapshot  atomic.Pointer[ACLSnapshot]
 		nextProbe atomic.Uint32
 	}
@@ -128,6 +130,10 @@ func (s *Router) Close() {
 	for i := range s.slots {
 		s.fillSlot(&models.Slot{Id: i}, false, nil)
 	}
+	s.acl.mu.Lock()
+	s.acl.snapshot.Store(nil)
+	s.closeUserBackendPools()
+	s.acl.mu.Unlock()
 }
 
 func (s *Router) GetSlots() []*models.Slot {
@@ -231,7 +237,19 @@ func (s *Router) SetACL(acl *models.ACL) error {
 	// with one atomic swap. Readers keep using the previous snapshot until the
 	// swap and never block.
 	next := NewACLSnapshot(acl)
-	old := s.acl.snapshot.Swap(next)
+	s.acl.mu.Lock()
+	defer s.acl.mu.Unlock()
+	old := s.acl.snapshot.Load()
+	if next.Revision < 0 || old != nil && next.Revision < old.Revision {
+		return errors.New("stale ACL revision")
+	}
+	if old != nil && old.Revision > 0 && next.Revision == old.Revision {
+		if !reflect.DeepEqual(old, next) {
+			return errors.New("conflicting ACL revision")
+		}
+		return nil
+	}
+	s.acl.snapshot.Store(next)
 
 	if old == nil || old.Revision != next.Revision || old.Enabled != next.Enabled {
 		if next.Enabled {
@@ -421,6 +439,27 @@ func (s *Router) aclIdentityCurrent(identity *SessionACLIdentity) bool {
 	return snapshot != nil && snapshot.Enabled && snapshot.Revision == identity.Revision
 }
 
+// 调用方持有路由写锁，整批槽切换完成后再回收，避免误关其他槽仍引用的地址。
+func (s *Router) pruneUserBackendPools() {
+	users := s.userPools.snapshot.Load()
+	for _, replica := range []bool{false, true} {
+		active := s.pool.primary
+		if replica {
+			active = s.pool.replica
+		}
+		for _, pool := range users.pools(replica) {
+			pool.mu.Lock()
+			for addr, bc := range pool.pool {
+				if active.Get(addr) == nil {
+					delete(pool.pool, addr)
+					bc.closeAll()
+				}
+			}
+			pool.mu.Unlock()
+		}
+	}
+}
+
 func (s *Router) closeUserBackendPools() {
 	s.userPools.mu.Lock()
 	old := s.userPools.snapshot.Swap(newUserPoolSnapshot(nil, nil))
@@ -464,6 +503,7 @@ func (s *Router) FillSlot(m *models.Slot) error {
 func (s *Router) FillSlots(slots []*models.Slot) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer s.pruneUserBackendPools()
 	if s.closed {
 		return ErrClosedRouter
 	}
@@ -796,6 +836,7 @@ func (s *Router) fillSlot(m *models.Slot, switched bool, method forwardMethod) {
 func (s *Router) SwitchMasters(masters map[int]string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer s.pruneUserBackendPools()
 	if s.closed {
 		return ErrClosedRouter
 	}

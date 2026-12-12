@@ -26,7 +26,7 @@ proxy 本地配置只决定启动时的初始运行态。proxy 加入 dashboard 
 /codis3/{product}/proxy_qps_limit
 ```
 
-然后下发给当前 online proxy。新 proxy create、online 或 reinit 时，dashboard/topom 会重放 coordinator 中已有 revision 的目标配置。
+然后向当前 Proxy 并发下发，最多 8 个并发请求，单实例预算 1 秒，整轮预算 3 秒。新 Proxy 纳管或重新初始化时会重放目标配置，周期采样会向落后实例补发。查询优先使用近期采样，缺少有效采样时并发查询共用 1 秒内的补查结果。Proxy 接收正 revision 后拒绝旧版本或同版本不同限额，重复发送相同版本与限额不会重置令牌。
 
 管理 API：
 

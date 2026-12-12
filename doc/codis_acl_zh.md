@@ -117,7 +117,8 @@ FE 会在打开编辑器时记录版本。提交时 Dashboard 在写锁内核对
 `sync_status` 取值：
 
 - `not_configured`：coordinator 中还没有 ACL 状态，或状态为 revision 0、disabled 且没有用户。
-- `ready`：当前 topom 进程内没有记录到该 revision 的 proxy 下发失败；topom 刚重启、尚未重放时也会显示 `ready`。
+- `ready` 表示当前版本的下发已确认，或所有 Proxy 近期上报的 `acl_revision` 一致。
+- `unknown` 表示 Dashboard 暂无当前版本下发记录且缺少有效的 Proxy 确认。周期采样只向明确落后的 Proxy 补发。已应用正版本的 Proxy 拒绝更低版本和同版本不同内容，相同配置重发是幂等的。恢复旧备份时应以更高 revision 发布核对后的配置。
 - `proxy_sync_failed:<token,...>`：ACL 已写入 coordinator，但部分 proxy 下发失败；按 token 排查 proxy admin 连通性后重试。
 
 `sync_status` 只反映 proxy 下发结果，不表示每台 Redis Server 上不存在人工漂移用户。

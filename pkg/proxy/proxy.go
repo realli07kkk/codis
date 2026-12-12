@@ -633,7 +633,7 @@ func (s *Proxy) rewatchSentinels(servers []string) {
 		s.ha.masters = nil
 	}
 	if len(servers) != 0 {
-		s.ha.monitor = redis.NewSentinel(s.config.ProductName, s.config.ProductAuth)
+		s.ha.monitor = redis.NewSentinelWithAuthIdentity(s.config.ProductName, s.config.BackendAuthIdentity())
 		s.ha.monitor.LogFunc = log.Warnf
 		s.ha.monitor.ErrFunc = log.WarnErrorf
 		monitor := s.ha.monitor
@@ -926,6 +926,8 @@ type Stats struct {
 
 	HotKeyCache           *HotKeyCacheStats    `json:"hot_key_cache,omitempty"`
 	SessionAuthBruteforce *AuthBruteforceStats `json:"session_auth_bruteforce,omitempty"`
+	ACLRevision           *int64               `json:"acl_revision,omitempty"`
+	BroadcastDashboard    *string              `json:"broadcast_dashboard,omitempty"`
 	QPSLimit              *QPSLimitStats       `json:"qps_limit,omitempty"`
 	Mirror                *MirrorStats         `json:"mirror,omitempty"`
 
@@ -1034,6 +1036,18 @@ func (s *Proxy) Stats(flags StatsFlags) *Stats {
 	}
 	if authBruteforce := s.authBruteforce.Stats(); authBruteforce.Visible() {
 		stats.SessionAuthBruteforce = &authBruteforce
+	}
+	if acl := s.router.ACLSnapshot(); acl != nil {
+		revision := acl.Revision
+		stats.ACLRevision = &revision
+	} else {
+		stats.ACLRevision = new(int64)
+	}
+	if r := s.router.hotKeyCacheBroadcast; r != nil && r.enabled {
+		r.mu.RLock()
+		addr := r.topomAdminAddr
+		r.mu.RUnlock()
+		stats.BroadcastDashboard = &addr
 	}
 	if qpsLimit := s.router.qpsLimiter.Stats(); qpsLimit.Visible() {
 		stats.QPSLimit = &qpsLimit

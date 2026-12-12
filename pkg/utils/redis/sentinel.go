@@ -10,6 +10,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/CodisLabs/codis/pkg/utils/errors"
@@ -22,14 +23,18 @@ type Sentinel struct {
 	context.Context
 	Cancel context.CancelFunc
 
-	Product, Auth string
+	Product, Auth, Username string
 
 	LogFunc func(format string, args ...any)
 	ErrFunc func(err error, format string, args ...any)
 }
 
 func NewSentinel(product, auth string) *Sentinel {
-	s := &Sentinel{Product: product, Auth: auth}
+	return NewSentinelWithAuthIdentity(product, PasswordAuthIdentity(auth))
+}
+
+func NewSentinelWithAuthIdentity(product string, auth RedisAuthIdentity) *Sentinel {
+	s := &Sentinel{Product: product, Auth: auth.Password, Username: auth.Username}
 	s.Context, s.Cancel = context.WithCancel(context.Background())
 	return s
 }
@@ -97,37 +102,43 @@ func (s *Sentinel) do(sentinel string, timeout time.Duration,
 
 func (s *Sentinel) dispatch(ctx context.Context, sentinel string, timeout time.Duration,
 	fn func(client *Client) error) error {
-	c, err := NewClientNoAuth(sentinel, timeout)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	c, err := newClientWithContext(ctx, sentinel, RedisAuthIdentity{}, timeout)
 	if err != nil {
 		return err
 	}
 	defer c.Close()
 
-	var exit = make(chan error, 1)
-
-	go func() {
-		exit <- fn(c)
-	}()
-
-	select {
-	case <-ctx.Done():
-		return errors.Trace(ctx.Err())
-	case err := <-exit:
-		return err
+	if err := ctx.Err(); err != nil {
+		return errors.Trace(err)
 	}
+	err = fn(c)
+	if ctx.Err() != nil {
+		return errors.Trace(ctx.Err())
+	}
+	return err
 }
 
 func (s *Sentinel) subscribeCommand(client *Client, sentinel string,
 	onSubscribed func()) error {
-	defer func() {
-		client.Close()
-	}()
 	ctx, cancel := client.context()
 	defer cancel()
 
 	const channel = "+switch-master"
 	pubsub := client.client.Subscribe(ctx, channel)
-	defer pubsub.Close()
+	closed := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = pubsub.Close()
+		close(closed)
+	})
+	defer func() {
+		if stop() {
+			_ = pubsub.Close()
+		} else {
+			<-closed
+		}
+	}()
 
 	reply, err := pubsub.Receive(ctx)
 	if err != nil {
@@ -176,6 +187,8 @@ func (s *Sentinel) subscribeDispatch(ctx context.Context, sentinel string, timeo
 
 func (s *Sentinel) Subscribe(sentinels []string, timeout time.Duration, onMajoritySubscribed func()) bool {
 	cntx, cancel := context.WithTimeout(s.Context, timeout)
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	defer cancel()
 
 	timeout += time.Second * 5
@@ -185,7 +198,9 @@ func (s *Sentinel) Subscribe(sentinels []string, timeout time.Duration, onMajori
 
 	var subscribed atomic2.Int64
 	for i := range sentinels {
+		wg.Add(1)
 		go func(sentinel string) {
+			defer wg.Done()
 			notified, err := s.subscribeDispatch(cntx, sentinel, timeout, func() {
 				if subscribed.Incr() == int64(majority) {
 					onMajoritySubscribed()
@@ -475,6 +490,9 @@ func (s *Sentinel) monitorGroupsCommand(client *Client, sentniel string, config 
 		}
 		if config.FailoverTimeout != 0 {
 			args = append(args, "failover-timeout", int(config.FailoverTimeout/time.Millisecond))
+		}
+		if s.Username != "" {
+			args = append(args, "auth-user", s.Username)
 		}
 		if s.Auth != "" {
 			args = append(args, "auth-pass", s.Auth)

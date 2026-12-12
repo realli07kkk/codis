@@ -16,7 +16,6 @@ import (
 	"github.com/CodisLabs/codis/pkg/utils/errors"
 	"github.com/CodisLabs/codis/pkg/utils/log"
 	"github.com/CodisLabs/codis/pkg/utils/redis"
-	"github.com/CodisLabs/codis/pkg/utils/sync2"
 )
 
 const aclRedisSyncTimeout = time.Second * 5
@@ -81,10 +80,35 @@ func (s *Topom) GetACL() (*ACLView, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newACLView(snap.acl, snap.aclSyncStatus(), snap.aclApply), nil
+	status := snap.aclSyncStatus()
+	if shouldSyncACLRuntime(snap.acl) && len(snap.proxy) > 0 {
+		view := s.readStatsView()
+		var failed []string
+		unknown := false
+		for token := range snap.proxy {
+			st := view.proxies[token]
+			if st == nil || st.Stats == nil || st.Stats.ACLRevision == nil || time.Since(st.sampled) > 2*s.statsCollectTimeout() {
+				unknown = true
+			} else if *st.Stats.ACLRevision != snap.acl.Revision {
+				failed = append(failed, token)
+			}
+		}
+		switch {
+		case len(failed) > 0:
+			slices.Sort(failed)
+			status = "proxy_sync_failed:" + strings.Join(failed, ",")
+		case !unknown:
+			status = "ready"
+		case snap.aclApply.Revision != snap.acl.Revision && status == "ready":
+			status = "unknown"
+		}
+	}
+	return newACLView(snap.acl, status, snap.aclApply), nil
 }
 
 func (s *Topom) UpdateACL(req *ACLUpdateRequest) (*ACLView, error) {
+	s.aclWriteMu.Lock()
+	defer s.aclWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -100,6 +124,8 @@ func (s *Topom) UpdateACL(req *ACLUpdateRequest) (*ACLView, error) {
 }
 
 func (s *Topom) SyncACL() (*ACLView, error) {
+	s.aclWriteMu.Lock()
+	defer s.aclWriteMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -134,7 +160,13 @@ func (s *Topom) applyACL(ctx *context, acl *models.ACL, persist bool) (*ACLView,
 		result.Store = "confirmed"
 		s.dirtyACLCache()
 	}
-	failed, err := s.syncACLToProxies(ctx, acl)
+	// 后端和存储完成后用不可变快照下发，ACL 版本间仍由 aclWriteMu 串行化。
+	snap := s.topo.Load()
+	failed, err := func() ([]string, error) {
+		s.mu.Unlock()
+		defer s.mu.Lock()
+		return s.syncACLToProxies(snap.newContext(), snap.acl)
+	}()
 	s.aclSync.revision = acl.Revision
 	s.aclSync.failed = append(s.aclSync.failed[:0], failed...)
 	if err != nil {
@@ -591,31 +623,19 @@ func (s *Topom) syncACLToProxies(ctx *context, acl *models.ACL) ([]string, error
 	if len(tokens) == 0 {
 		return nil, nil
 	}
-	// Fan out like resyncSlotMappings: every proxy is pushed concurrently and
-	// every failed token is aggregated so the existing idempotent-retry
-	// semantics of sync_status are preserved.
-	var fut sync2.Future
-	for _, token := range tokens {
+	failed := proxyFanout(tokens, 3*time.Second, func(token string, timeout time.Duration) bool {
 		p := ctx.proxy[token]
 		if p == nil {
-			continue
+			return true
 		}
-		fut.Add()
-		go func(p *models.Proxy) {
-			err := s.newProxyClient(p).SetACL(acl)
-			if err != nil {
-				log.ErrorErrorf(err, "proxy-[%s] sync acl failed", p.Token)
-			}
-			fut.Done(p.Token, err)
-		}(p)
-	}
-	var failed []string
-	for token, v := range fut.Wait() {
-		if err, ok := v.(error); ok && err != nil {
-			failed = append(failed, token)
+		c := s.newProxyClient(p)
+		c.SetTimeout(timeout)
+		if err := c.SetACL(acl); err != nil {
+			log.ErrorErrorf(err, "proxy-[%s] sync acl failed", token)
+			return false
 		}
-	}
-	slices.Sort(failed)
+		return true
+	})
 	if len(failed) != 0 {
 		return failed, errors.Errorf("acl proxy sync failed: %s", strings.Join(failed, ","))
 	}

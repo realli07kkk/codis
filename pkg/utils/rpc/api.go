@@ -216,6 +216,15 @@ func apiRequestJsonContext(ctx context.Context, c *http.Client, method string, u
 	}
 }
 
+func ApiGetJsonWithTimeout(url string, reply any, timeout time.Duration) error {
+	if timeout <= 0 {
+		return ApiGetJson(url, reply)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return apiRequestJsonContext(ctx, client, MethodGet, url, nil, reply)
+}
+
 func ApiGetJson(url string, reply any) error {
 	return apiRequestJson(MethodGet, url, nil, reply)
 }

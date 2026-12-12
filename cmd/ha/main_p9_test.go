@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -81,6 +80,17 @@ func (d *fakeDashboard) serve(w http.ResponseWriter, req *http.Request) {
 		}
 		if h == nil {
 			h = healthFromStats(d.getStats())
+		}
+		if req.URL.Query().Get("probe") == "1" {
+			if h.Groups == nil {
+				h.Groups = healthFromStats(d.getStats()).Groups
+			}
+			for addr, sh := range h.Servers {
+				sh.Probe = true
+				sh.RunID = addr
+				sh.ReplID = "history"
+				sh.Offset = 42
+			}
 		}
 		d.writeJSON(w, h)
 	case strings.HasPrefix(path, "/api/topom/proxy/remove/"):
@@ -217,7 +227,7 @@ func healthFromStats(s *topom.Stats) *topom.Health {
 				h.Servers[x.Addr] = &topom.ServerHealth{Missing: true}
 				continue
 			}
-			sh := &topom.ServerHealth{}
+			sh := &topom.ServerHealth{RunID: x.Addr, ReplID: "history", Offset: 42}
 			if st.Error != nil {
 				sh.Error = st.Error.Cause
 			}
@@ -266,101 +276,37 @@ func haProxyStats(online bool) *topom.ProxyStats {
 	return &topom.ProxyStats{Stats: &proxy.Stats{Online: online}}
 }
 
-// TestHABlackHoleShutdownDoesNotStallMaintains pins the O2 fix for the 30
-// minute stall: offlining a faulty slave must return immediately and run the
-// SHUTDOWN asynchronously with a short timeout.
-func TestHABlackHoleShutdownDoesNotStallMaintains(t *testing.T) {
-	stats := &topom.Stats{}
-	stats.Group.Models = []*models.Group{
-		haGroup(1, "127.0.0.1:7000", "10.255.255.1:7000"),
-	}
-	stats.Group.Stats = map[string]*topom.RedisStats{
-		"127.0.0.1:7000":    haMasterStats(),
-		"10.255.255.1:7000": haErrorStats,
-	}
-	d := newFakeDashboard(t, stats)
-	client := d.client(t)
-	hc := newHealthyChecker(client)
-
-	release := make(chan struct{})
-	var calls int32
-	orig := shutdownServerFunc
-	shutdownServerFunc = func(addr, auth string) {
-		atomic.AddInt32(&calls, 1)
-		<-release
-	}
-	defer func() {
-		close(release)
-		shutdownServerFunc = orig
-	}()
-
-	start := time.Now()
-	hc.Maintains(client, 50, "auth")
-	elapsed := time.Since(start)
-	t.Logf("Maintains with a black-holed SHUTDOWN returned in %v (old code waited up to %v)", elapsed, 30*time.Minute)
-	if elapsed > time.Second {
-		t.Fatalf("Maintains blocked for %v on a black-holed slave, want milliseconds", elapsed)
-	}
-	if _, deleted, _, _ := d.summary(); len(deleted) != 1 {
-		t.Fatalf("deleted = %v, want the faulty slave", deleted)
-	}
-
-	deadline := time.Now().Add(time.Second)
-	for atomic.LoadInt32(&calls) == 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if got := atomic.LoadInt32(&calls); got != 1 {
-		t.Fatalf("asynchronous SHUTDOWN calls = %d, want 1", got)
-	}
-
-	// The loop keeps cycling while the SHUTDOWN is still running.
-	d.setStats(&topom.Stats{})
-	start = time.Now()
-	hc2 := newHealthyChecker(client)
-	hc2.Maintains(client, 50, "auth")
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Fatalf("the next HA cycle blocked for %v while a SHUTDOWN was still in flight", elapsed)
-	}
-}
-
-// TestHAShutdownServerTimeout pins the short timeout of the real SHUTDOWN path
-// against an address that accepts the connection but never answers.
-func TestHAShutdownServerTimeout(t *testing.T) {
-	if shutdownServerTimeout != 2*time.Second {
-		t.Fatalf("shutdownServerTimeout = %v, want 2s", shutdownServerTimeout)
-	}
-
+// 未确认隔离前不应删除、拨号或关闭副本，哪怕连续多次收到同一错误。
+func TestHAUnavailableReplicaIsNotRetired(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("listen: %v", err)
+		t.Fatal(err)
 	}
 	defer ln.Close()
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			// Hold the connection open without answering: a black hole.
-			go func(c net.Conn) { <-time.After(10 * time.Second); c.Close() }(c)
-		}
-	}()
-
+	addr := ln.Addr().String()
+	stats := &topom.Stats{}
+	stats.Group.Models = []*models.Group{haGroup(1, "master", addr)}
+	stats.Group.Stats = map[string]*topom.RedisStats{"master": haMasterStats(), addr: haErrorStats}
+	d := newFakeDashboard(t, stats)
+	c := d.client(t)
 	start := time.Now()
-	shutdownServer(ln.Addr().String(), "")
-	elapsed := time.Since(start)
-	t.Logf("SHUTDOWN against a black-holed address returned after %v (bounded by %v)", elapsed, shutdownServerTimeout)
-	if elapsed > shutdownServerTimeout+time.Second {
-		t.Fatalf("SHUTDOWN took %v, want it bounded by %v", elapsed, shutdownServerTimeout)
+	for range 3 {
+		newHealthyChecker(c).Maintains(c, 50)
 	}
-	if elapsed < shutdownServerTimeout/2 {
-		t.Fatalf("SHUTDOWN returned after %v: the black hole was not actually exercised", elapsed)
+	if time.Since(start) > time.Second {
+		t.Fatal("HA stalled on unavailable replica")
+	}
+	if _, deleted, _, _ := d.summary(); len(deleted) != 0 {
+		t.Fatalf("deleted %v", deleted)
+	}
+	ln.(*net.TCPListener).SetDeadline(time.Now().Add(100 * time.Millisecond))
+	if conn, err := ln.Accept(); err == nil {
+		conn.Close()
+		t.Fatal("HA dialed backend directly")
 	}
 }
 
-// TestHAMultipleFaultsRepairedConcurrently pins that one Maintains pass repairs
-// every independent fault, in parallel.
-func TestHAMultipleFaultsRepairedConcurrently(t *testing.T) {
+func TestHAMultipleUnconfirmedFaultsAreRetained(t *testing.T) {
 	stats := &topom.Stats{}
 	stats.Proxy.Models = []*models.Proxy{
 		{Token: "proxy-a", Id: 1, AdminAddr: "127.0.0.1:19001"},
@@ -391,44 +337,10 @@ func TestHAMultipleFaultsRepairedConcurrently(t *testing.T) {
 	client := d.client(t)
 	hc := newHealthyChecker(client)
 
-	orig := shutdownServerFunc
-	shutdownServerFunc = func(addr, auth string) {}
-	defer func() { shutdownServerFunc = orig }()
-
-	start := time.Now()
-	hc.Maintains(client, 50, "auth")
-	elapsed := time.Since(start)
-
-	removed, deleted, promoted, maxInFlight := d.summary()
-	t.Logf("5 independent faults repaired in one cycle in %v (max concurrent RPCs = %d); "+
-		"the old one-repair-per-cycle loop needed 5 cycles", elapsed, maxInFlight)
-
-	if len(removed) != 2 || removed[0] == removed[1] {
-		t.Fatalf("removed proxies = %v, want proxy-a and proxy-c", removed)
-	}
-	if len(deleted) != 2 {
-		t.Fatalf("deleted servers = %v, want two faulty slaves in different groups", deleted)
-	}
-	for _, want := range []string{"1/127.0.0.1:7001", "2/127.0.0.1:7011"} {
-		found := false
-		for _, got := range deleted {
-			if got == want {
-				found = true
-			}
-		}
-		if !found {
-			t.Fatalf("deleted = %v, missing %s", deleted, want)
-		}
-	}
-	if len(promoted) != 0 {
-		t.Fatalf("promoted = %v, want none", promoted)
-	}
-	if maxInFlight < 3 {
-		t.Fatalf("max concurrent repair RPCs = %d, want the faults repaired concurrently", maxInFlight)
-	}
-	// Serial execution of 4 repairs at 100ms each would take >= 400ms.
-	if elapsed > 350*time.Millisecond {
-		t.Fatalf("repairs took %v, want them overlapped (serial would be ~400ms)", elapsed)
+	hc.Maintains(client, 50)
+	removed, deleted, promoted, _ := d.summary()
+	if len(removed)+len(deleted)+len(promoted) != 0 {
+		t.Fatalf("unconfirmed changes: %v %v %v", removed, deleted, promoted)
 	}
 }
 
@@ -452,7 +364,7 @@ func TestHAConcurrentPromotionsInDifferentGroups(t *testing.T) {
 	hc := newHealthyChecker(client)
 
 	start := time.Now()
-	hc.Maintains(client, 50, "auth")
+	hc.Maintains(client, 50)
 	elapsed := time.Since(start)
 
 	_, _, promoted, maxInFlight := d.summary()
@@ -492,14 +404,14 @@ func TestHADoesNotDoublePromote(t *testing.T) {
 
 	// The dashboard reports the group is already being promoted.
 	stats.Group.Models[0].Promoting.State = "promoting"
-	newHealthyChecker(client).Maintains(client, 50, "auth")
+	newHealthyChecker(client).Maintains(client, 50)
 	if _, _, promoted, _ := d.summary(); len(promoted) != 0 {
 		t.Fatalf("promoted = %v, want none while the group is already promoting", promoted)
 	}
 
 	// Not promoting yet: exactly one promotion.
 	stats.Group.Models[0].Promoting.State = ""
-	newHealthyChecker(client).Maintains(client, 50, "auth")
+	newHealthyChecker(client).Maintains(client, 50)
 	_, _, promoted, _ := d.summary()
 	if len(promoted) != 1 || promoted[0] != "1/127.0.0.1:7001" {
 		t.Fatalf("promoted = %v, want the synced slave exactly once", promoted)
@@ -508,7 +420,7 @@ func TestHADoesNotDoublePromote(t *testing.T) {
 	// The dashboard now reports the promotion in progress; a later cycle must
 	// not promote a second time.
 	stats.Group.Models[0].Promoting.State = "promoting"
-	newHealthyChecker(client).Maintains(client, 50, "auth")
+	newHealthyChecker(client).Maintains(client, 50)
 	_, _, promoted, _ = d.summary()
 	if len(promoted) != 1 {
 		t.Fatalf("promoted = %v after the group reported promoting, want exactly one promotion", promoted)
@@ -530,7 +442,7 @@ func TestHANeverPromotesUnhealthySlave(t *testing.T) {
 		d := newFakeDashboard(t, stats)
 		client := d.client(t)
 		hc := newHealthyChecker(client)
-		hc.Maintains(client, 50, "auth")
+		hc.Maintains(client, 50)
 
 		_, _, promoted, _ := d.summary()
 		if len(promoted) != 1 || promoted[0] != "1/127.0.0.1:7002" {
@@ -550,7 +462,7 @@ func TestHANeverPromotesUnhealthySlave(t *testing.T) {
 		d := newFakeDashboard(t, stats)
 		client := d.client(t)
 		hc := newHealthyChecker(client)
-		hc.Maintains(client, 50, "auth")
+		hc.Maintains(client, 50)
 		if _, _, promoted, _ := d.summary(); len(promoted) != 0 {
 			t.Fatalf("promoted = %v, want none", promoted)
 		}
@@ -581,7 +493,7 @@ func TestHAProbeConfirmsBeforePromotion(t *testing.T) {
 		})
 		client := d.client(t)
 		hc := newHealthyChecker(client)
-		hc.Maintains(client, 50, "auth")
+		hc.Maintains(client, 50)
 		if _, _, promoted, _ := d.summary(); len(promoted) != 0 {
 			t.Fatalf("promoted = %v after the probe reported a live master, want none", promoted)
 		}
@@ -601,7 +513,7 @@ func TestHAProbeConfirmsBeforePromotion(t *testing.T) {
 		})
 		client := d.client(t)
 		hc := newHealthyChecker(client)
-		hc.Maintains(client, 50, "auth")
+		hc.Maintains(client, 50)
 		_, _, promoted, _ := d.summary()
 		if len(promoted) != 1 || promoted[0] != "1/127.0.0.1:7001" {
 			t.Fatalf("promoted = %v, want the synced slave", promoted)
@@ -690,7 +602,7 @@ func TestHAMissingServerSampleIsNotHealthy(t *testing.T) {
 	if got := hc.sstatus["127.0.0.1:7001"]; got != CodeMissing {
 		t.Fatalf("data-less slave status = %d, want CodeMissing", got)
 	}
-	hc.Maintains(client, 50, "auth")
+	hc.Maintains(client, 50)
 	if _, _, promoted, _ := d.summary(); len(promoted) != 0 {
 		t.Fatalf("promoted = %v, want none: a data-less slave must never be promoted", promoted)
 	}
@@ -718,9 +630,9 @@ func TestHAMissingMasterSampleIsNotSyncReady(t *testing.T) {
 	if !hc.masterFaulty(hc.groups[0]) {
 		t.Fatal("a data-less master must be treated as faulty, not healthy")
 	}
-	hc.Maintains(client, 50, "auth")
-	if _, _, promoted, _ := d.summary(); len(promoted) != 1 || promoted[0] != "1/127.0.0.1:7001" {
-		t.Fatalf("promoted = %v, want the verified slave exactly once", promoted)
+	hc.Maintains(client, 50)
+	if _, _, promoted, _ := d.summary(); len(promoted) != 0 {
+		t.Fatalf("promoted = %v, missing evidence of master failure", promoted)
 	}
 }
 
@@ -740,7 +652,7 @@ func TestHAsteadyStatePollUsesHealthEndpoint(t *testing.T) {
 	client := d.client(t)
 
 	hc := newHealthyChecker(client)
-	hc.Maintains(client, 50, "auth")
+	hc.Maintains(client, 50)
 
 	var healthSeen, probeSeen, statsSeen bool
 	for _, uri := range d.requestPaths() {

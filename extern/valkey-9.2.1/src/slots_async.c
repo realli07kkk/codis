@@ -208,8 +208,12 @@ int codisMigrationPending(serverDb *db, robj *key) {
 /* 缺失也是需要保留的状态。空目标表示该键已经核对完毕。 */
 int codisSetMigrationPending(serverDb *db, robj *key, const char *target) {
     if (!*target) {
-        if (!db->codis_pending || dictDelete(db->codis_pending, key) != DICT_OK) return 0;
+        if (!codisMigrationPending(db, key)) return 0;
+        codisIndexPendingTag(db, key, 0);
+        dictDelete(db->codis_pending, key);
         if (dictIsEmpty(db->codis_pending)) {
+            codisTagIndexFree(db->codis_pending_tags);
+            db->codis_pending_tags = NULL;
             dictRelease(db->codis_pending);
             db->codis_pending = NULL;
         }
@@ -218,6 +222,7 @@ int codisSetMigrationPending(serverDb *db, robj *key, const char *target) {
         if (!db->codis_pending) db->codis_pending = dictCreate(&objectKeyHeapPointerValueDictType);
         incrRefCount(key);
         dictAdd(db->codis_pending, key, zstrdup(target));
+        codisIndexPendingTag(db, key, 1);
     }
     return 1;
 }
@@ -273,7 +278,8 @@ static int includeUnconfirmedKeys(client *c, batchedObjectIterator *it, int uset
             continue;
         }
         if (strcmp(dictGetVal(de), target) != 0) {
-            addReplyError(c, "unconfirmed migration must be retried with the original target");
+            addReplyErrorFormat(c, "unconfirmed migration must be retried with the original target %s",
+                                (char *)dictGetVal(de));
             result = C_ERR;
             break;
         }

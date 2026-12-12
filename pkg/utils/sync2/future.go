@@ -36,3 +36,15 @@ func (f *Future) Wait() map[string]any {
 	f.lazyInit()
 	return f.vmap
 }
+
+// Then 在采集结果就绪后执行发布。返回值的 Wait 也会等待发布结束。
+// 回调只能读取结果，不能修改原 Future 的映射。
+func (f *Future) Then(publish func(map[string]any)) *Future {
+	next := &Future{}
+	next.wait.Go(func() {
+		values := f.Wait()
+		publish(values)
+		next.vmap = values
+	})
+	return next
+}

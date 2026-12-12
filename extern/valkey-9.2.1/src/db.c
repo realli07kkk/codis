@@ -659,6 +659,8 @@ long long emptyDbStructure(serverDb **dbarray, int dbnum, int async, void(callba
     for (int j = startdb; j <= enddb; j++) {
         if (!dbarray[j]) continue;
         if (dbarray[j]->codis_pending) {
+            codisTagIndexFree(dbarray[j]->codis_pending_tags);
+            dbarray[j]->codis_pending_tags = NULL;
             dictRelease(dbarray[j]->codis_pending);
             dbarray[j]->codis_pending = NULL;
         }
@@ -1932,6 +1934,7 @@ void swapMainDbWithTempDb(serverDb **tempDb) {
          * load; swap it in together with the keyspace. The old index moves to
          * newdb and is freed by discardTempDb(). */
         activedb->codis_tagged_keys = newdb->codis_tagged_keys;
+        activedb->codis_pending_tags = newdb->codis_pending_tags;
         activedb->codis_pending = newdb->codis_pending;
         copyDbExpiry(activedb, newdb);
 
@@ -1939,6 +1942,7 @@ void swapMainDbWithTempDb(serverDb **tempDb) {
         newdb->expires = aux.expires;
         newdb->keys_with_volatile_items = aux.keys_with_volatile_items;
         newdb->codis_tagged_keys = aux.codis_tagged_keys;
+        newdb->codis_pending_tags = aux.codis_pending_tags;
         newdb->codis_pending = aux.codis_pending;
         copyDbExpiry(newdb, &aux);
 

@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"errors"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -110,26 +111,29 @@ func (s *Slot) stripeFor(r *Request) *slotStripe {
 // out immediately without ever touching a backend connection.
 func (s *Slot) acquireRoutingSnapshot(r *Request) (*slotState, *slotStripe) {
 	stripe := s.stripeFor(r)
+	var timeout <-chan time.Time
 	for {
 		stripe.inflight.Add(1)
 		if st := s.state.Load(); !st.locked {
 			return st, stripe
 		}
 		stripe.inflight.Add(-1)
-		s.waitUnlocked()
+		if timeout == nil {
+			timeout = time.After(3 * time.Second)
+		}
+		if c := s.unlockC.Load(); c != nil {
+			select {
+			case <-*c:
+			case <-timeout:
+				return nil, nil
+			}
+		} else {
+			runtime.Gosched()
+		}
 	}
 }
 
-// waitUnlocked blocks until the current slot lock is released.
-func (s *Slot) waitUnlocked() {
-	if c := s.unlockC.Load(); c != nil {
-		<-*c
-		return
-	}
-	// A locked snapshot is always published together with its channel, so
-	// this only runs for a stale view. Yield once and re-check.
-	runtime.Gosched()
-}
+var errSlotLocked = errors.New("TRYAGAIN slot is locked")
 
 // inflightTotal sums all stripes. It is only used by the cold path.
 func (s *Slot) inflightTotal() int64 {
@@ -198,6 +202,9 @@ func (s *Slot) unblock(next *slotState) {
 
 func (s *Slot) forward(r *Request, hkey []byte) error {
 	st, stripe := s.acquireRoutingSnapshot(r)
+	if st == nil {
+		return errSlotLocked
+	}
 	// Arm the stripe so the backend response path releases it exactly once.
 	r.SlotStripe = stripe
 	queued, err := st.method.forward(s, st, r, hkey)

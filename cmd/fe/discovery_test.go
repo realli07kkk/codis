@@ -4,6 +4,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -225,7 +226,7 @@ func TestFEDiscoveryRetriesPerProductAfterBatchFailure(t *testing.T) {
 	}
 
 	client.mu.Lock()
-	client.batchErr = errors.New("etcd read-batch: context deadline exceeded")
+	client.batchErr = errors.New("product read failed")
 	client.mu.Unlock()
 	routes, err := loader.Reload()
 	if err != nil {
@@ -336,5 +337,26 @@ func TestFEConnectionAndFirstReadShareRetryBudget(t *testing.T) {
 	}}
 	if err := refreshDashboards(l); err != nil || calls != 2 || l.last["test"] == "" {
 		t.Fatalf("first read failed: attempts=%d err=%v", calls, err)
+	}
+}
+
+func TestDiscoveryOutageKeepsCursorAndBacksOff(t *testing.T) {
+	c := newFeCountingProductClient(128, "alpha", "beta")
+	l := &DynamicLoader{client: c}
+	if _, err := l.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	before := l.refreshed
+	c.batchErr = context.DeadlineExceeded
+	if _, err := l.Reload(); err == nil {
+		t.Fatal("outage not reported")
+	}
+	m, err := l.Reload()
+	if err != nil || len(m) != 2 || !before.Equal(l.refreshed) {
+		t.Fatalf("lost snapshot %v %v", m, err)
+	}
+	list, read, batch, _, _ := c.counts()
+	if list != 2 || read != 0 || batch != 2 {
+		t.Fatalf("unexpected calls %d/%d/%d", list, read, batch)
 	}
 }

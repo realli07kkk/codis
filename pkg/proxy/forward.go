@@ -62,7 +62,7 @@ func (d *forwardSync) process(s *Slot, st *slotState, r *Request, hkey []byte) (
 			s.id, hkey)
 		return nil, ErrSlotIsNotReady
 	}
-	if st.migrateBC != nil && len(hkey) != 0 {
+	if st.migrateBC != nil && hkey != nil {
 		if err := d.slotsmgrt(s, st, hkey, r.Database, r.Seed16()); err != nil {
 			log.Debugf("slot-%04d migrate from = %s to %s failed: hash key = '%s', database = %d, error = %s",
 				s.id, st.migrateBC.Addr(), st.backendBC.Addr(), hkey, r.Database, err)
@@ -124,7 +124,7 @@ func (d *forwardSemiAsync) process(s *Slot, st *slotState, r *Request, hkey []by
 			s.id, hkey)
 		return nil, false, ErrSlotIsNotReady
 	}
-	if st.migrateBC != nil && len(hkey) != 0 {
+	if st.migrateBC != nil && hkey != nil {
 		resp, moved, err := d.slotsmgrtExecWrapper(s, st, hkey, r.Database, r.Seed16(), r.Multi, r.ACLIdentity)
 		switch {
 		case err != nil:

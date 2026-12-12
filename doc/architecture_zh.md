@@ -84,7 +84,9 @@ flowchart LR
 
 - `codis-fe` 的 `StaticLoader` 读取 dashboard 列表文件，`DynamicLoader` 通过 coordinator 发现 dashboard。`ReverseProxy` 按 product 转发管理请求，包括 ACL、QPS Limit、RDB Analysis、PITR 和数据迁移。
 - `codis-admin` 的常规管理命令通过 proxy 或 dashboard API 执行。直接访问元数据的 `--dashboard-list`、`--config-dump`、`--config-restore`（带 `--confirm`）、`--show-lock`、`--remove-lock`（带 `--expected-revision` 与 `--confirm`）要求至少给出一个共享参数（`--etcd`/`--etcd-config`）；`--config-convert` 是纯文件转换。
-- `codis-ha` 的 `HealthyChecker.Maintains` 周期读取 dashboard stats，按 `maxdown` 阈值清理或 promote。
+- `codis-ha` 周期读取 Dashboard 的 `Health`，仅在定向复探确认故障后请求升主。Dashboard 在持有组写入权限时复核候选实例、复制历史和旧主状态。检查失败时保留现状，不会自动删除 Proxy、删除副本或直接连接后端关机。
+- 同步任务在发送复制指令前核对组版本，迁槽从准入到末批完成期间预留源组与目标组。切主状态持久化，Dashboard 每 5 秒按原候选重试。Proxy 等待锁槽超过 3 秒返回 `TRYAGAIN`，不会自行解锁。切主、PITR、未补发的槽和待重新纳管的 Proxy 都会阻止 Shake 使用不稳定的自动拓扑。
+- FE 通过 etcd 发现产品时，一轮读取共享 5 秒预算。批读遇到超时或权限错误时保留上次快照并退避，最长 30 秒。其他批读错误只对至多 4 个产品逐个补查，部分失败保留原地址，不推进游标。
 
 ### 构建与发布层
 
@@ -137,7 +139,7 @@ flowchart LR
 | 业务数据 | 后端 Redis | 不进入 coordinator |
 | hot key cache 条目 | 单个 proxy | TTL 收敛，或经 dashboard 广播删除 |
 | QPS token bucket、accepted/rejected、brute-force 计数 | 单个 proxy | 仅通过 proxy stats 上报 revision/limit；重启清空计数与锁定 |
-| RDB analysis job、PITR job 与 per-server lock | dashboard | 进程内，重启丢失；PITR lock 持续到显式 Remove |
+| RDB analysis job、PITR job 与 per-server lock | Dashboard | 任务详情与进程内锁在重启时丢失。组上的 `pitr_job_id` 写入 coordinator，需使用原 ID 显式 Remove |
 | 数据迁移 job | Dashboard 内存和按产品名 UTF-8 字节十六进制隔离的本地目录 `products/p-<hex>/` | `jobs/<id>/` 保存 `spec.json`（明文凭据，0600）和日志。dashboard 尽力保存脱敏的 `jobs.json`，重启时将已落盘的非终态任务标记为 `failed` |
 
 ## 代码地图
@@ -252,7 +254,7 @@ flowchart LR
 
 - Codis-managed Redis ACL 默认关闭，旧 `session_auth` 与 password-only backend auth 保持兼容。启用后 ACL source of truth 是 dashboard 提交到 coordinator 的 `/codis3/{product}/acl` revision，并同步到后端 server 与 proxy snapshot；普通客户端不能通过 proxy 执行 ACL 管理命令，FE 只能调用 dashboard ACL API。当前只管理 Valkey 9.2.1 OSS ACL 用户、命令和 key pattern，不实现 RESP3/HELLO parity、Valkey Cluster ACL、Pub/Sub channel ACL、Redis Stack/module key-spec 语义或跨 dashboard 分布式原子 rollout；fan-out 部分失败时在 `sync_status` 暴露 partial failure 并允许幂等重试。ACL 用户的 db 绑定是 proxy 路由属性，不渲染进 `ACL SETUSER`、不放大权限；topom 只校验 db 非负，上限由 proxy 在认证时按 `backend_number_databases` fail-closed 兜底，且仅在 `codis_acl_enabled` 下生效。
 - Proxy QPS limit 默认关闭，0 表示不限制，正数表示单个 proxy 进程内所有 session 共享的普通请求 QPS 上限。它不是跨 proxy 分布式限流，不实现 per-client、per-IP、per-user、per-command、per-DB、per-slot、per-key 或 per-backend group 限流，也不把每秒 token 状态写入 coordinator。业务客户端的 `CONFIG` 命令族仍不开放；被拒绝的请求返回 Redis error 文本，但不代表后端 Redis 错误。
-- PITR / 数据闪回默认关闭，只做单 codis-server（Valkey 9.2.1）级 AOF 时间点截断恢复：不做跨 group 全局一致性恢复、不做指定 key 子集恢复、不修改 Valkey C 源码、不自动开启 AOF 或 `aof-timestamp-enabled`、不做 AOF 保留策略/轮转/备份管理、不实现跨机 AOF 文件操作（scp/rsync/NFS）、不编排 proxy 只读切换、不在业务 Valkey 协议路径暴露 PITR 命令、不把 job 写入 coordinator。它依赖运维预先开启 AOF、文件系统直访目标 server AOF 目录，并由外部进程管理器拉起 server（dashboard 绝不 fork valkey-server）。PITR 不幂等：per-server lock 持续到 operator 显式 Remove；SHUTDOWN 后用新连接探活确认 server 真停才继续；truncate 前快照 manifest 与最后 segment 使 `ftruncate` 可逆，并用双向 stat-diff 检测模型漂移；truncate 失败不自动重启。
+- PITR 默认关闭。仅支持与 Dashboard 同机、同 PID 命名空间且 AOF 目录可直接读写的主库。组进入维护后阻止拓扑变更并锁槽。执行 `SHUTDOWN NOSAVE` 后，必须确认原 PID 已退出且端口拒绝连接，快照和截断前重新确认。外部进程管理器负责拉起实例。详见 [PITR 操作与恢复](pitr_flashback_zh.md)。
 - RDB Analysis 只分析「已经存在的 RDB 文件」：上传先落到 dashboard 的 `rdb_analysis_workspace/uploads` 临时文件，本地路径模式只能读取 `rdb_analysis_workspace` 下文件，remote fetch 模式只能从当前 product model 里的 codis-server 拉取固定 `GET /codis/rdb/latest`。它不自动执行 `BGSAVE`/`SAVE`、不读取 server 机器任意路径、不实现 replication stream 抓取，也不支持 tus、Range 或断点续传；结果可能包含 key 名，所有 API 都要求 `xauth`，任务与结果只保存在 dashboard 进程内存。
 - Valkey 9.2.1 RDB HTTP export 只导出当前 `server.rdb_filename` 对应的已存在本机 RDB 文件，默认关闭，要求文件头为 9 字节 `VALKEY081`，依赖独立 `X-Codis-RDB-Auth` header secret 与端口网络隔离；不复用 `requirepass`/ACL，不提供 Range、压缩、加密、独立 HTTP 端口、目录扫描或客户端指定路径，也不会自行 `BGSAVE`。`codis-rdb-export-enabled` 与 `codis-rdb-export-auth` 是 immutable config，开启需重启；`codis-rdb-export-rate-limit` 默认 0 不限速，可运行期调整为所有 export 连接共享的 server 级 body bytes/sec，但不承诺 per-client fairness、并发连接上限或硬事件循环优先级。生产使用仍需配合网络隔离、TLS 或外层访问控制。
 - 对同一个业务集群，同一时刻最多一个 dashboard，且所有集群修改都经由 dashboard 完成。

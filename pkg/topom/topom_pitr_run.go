@@ -123,6 +123,9 @@ func (m *PitrManager) stepValidate(ctx stdcontext.Context, job *PitrJob, deps Pi
 	if !isMaster {
 		return errors.Errorf("server %s is not the master of group %d", job.ServerAddr, gid)
 	}
+	if d, ok := deps.(*topomPitrDeps); ok {
+		return d.reserve(ctx, job)
+	}
 	return nil
 }
 
@@ -370,6 +373,12 @@ func freeDiskPitr(path string) (int64, error) {
 // server is DOWN; subsequent failures must account for that in their error
 // messages (see stepSnapshot/stepTruncate).
 func (m *PitrManager) stepShutdown(ctx stdcontext.Context, job *PitrJob, deps PitrDeps) error {
+	if d, ok := deps.(*topomPitrDeps); ok {
+		if err := d.verifyGroup(job); err != nil {
+			return err
+		}
+
+	}
 	if err := deps.Shutdown(ctx, job.ServerAddr); err != nil {
 		return errors.Trace(err)
 	}
@@ -382,6 +391,14 @@ func (m *PitrManager) stepShutdown(ctx stdcontext.Context, job *PitrJob, deps Pi
 // stat-diff drift check. On failure the AOF is untouched and the half-written
 // snapshot dir is removed.
 func (m *PitrManager) stepSnapshot(ctx stdcontext.Context, job *PitrJob, deps PitrDeps) error {
+	if d, ok := deps.(*topomPitrDeps); ok {
+		if err := d.verifyGroup(job); err != nil {
+			return err
+		}
+		if err := d.verifyStopped(ctx, job.ServerAddr); err != nil {
+			return err
+		}
+	}
 	snapshotDir := filepath.Join(filepath.Dir(job.AofDir), ".pitr-snapshot-"+job.ID)
 	if err := os.MkdirAll(snapshotDir, 0700); err != nil {
 		return errors.Trace(err)
@@ -423,6 +440,14 @@ func (m *PitrManager) stepSnapshot(ctx stdcontext.Context, job *PitrJob, deps Pi
 // its usage message and no truncation. A non-zero exit OR a detected drift in
 // any non-last file leaves the job failed with a restore-from-snapshot pointer.
 func (m *PitrManager) stepTruncate(ctx stdcontext.Context, job *PitrJob, deps PitrDeps) error {
+	if d, ok := deps.(*topomPitrDeps); ok {
+		if err := d.verifyGroup(job); err != nil {
+			return err
+		}
+		if err := d.verifyStopped(ctx, job.ServerAddr); err != nil {
+			return err
+		}
+	}
 	// Use CommandContext so a cancel (Cancel/Remove/Close) actually kills the
 	// valkey-check-aof child instead of leaving it running to ftruncate the AOF
 	// after the job is reported cancelled.
@@ -549,6 +574,12 @@ func (m *PitrManager) stepWaitLoad(ctx stdcontext.Context, job *PitrJob, deps Pi
 // truncate). Partial failures do not fail the job — they are recorded as a
 // warning on the step so the operator can retry the lagging replicas manually.
 func (m *PitrManager) stepResync(ctx stdcontext.Context, job *PitrJob, deps PitrDeps) error {
+	if d, ok := deps.(*topomPitrDeps); ok {
+		if err := d.verifyGroup(job); err != nil {
+			return err
+		}
+
+	}
 	servers, err := deps.GroupServers(job.GroupID)
 	if err != nil {
 		return errors.Trace(err)
@@ -557,6 +588,19 @@ func (m *PitrManager) stepResync(ctx stdcontext.Context, job *PitrJob, deps Pitr
 	for _, addr := range servers {
 		if addr == job.ServerAddr {
 			continue // skip the recovered master itself
+		}
+		if d, ok := deps.(*topomPitrDeps); ok {
+			if err := d.verifyGroup(job); err != nil {
+				return err
+			}
+			info, err := d.PingInfo(ctx, job.ServerAddr)
+			if err != nil || info["role"] != "master" {
+				return errors.New("PITR recovered master role unconfirmed")
+			}
+			replica, err := d.PingInfo(ctx, addr)
+			if err != nil || (replica["role"] != "slave" && replica["role"] != "replica") {
+				return errors.Errorf("PITR replica %s role unconfirmed", addr)
+			}
 		}
 		if err := deps.ResyncReplica(ctx, job.ServerAddr, addr); err != nil {
 			failed = append(failed, addr)

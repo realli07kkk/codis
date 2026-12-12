@@ -231,7 +231,7 @@ func assertLockFreeReads(t *testing.T, s *Topom, groups, topoGroups int) (*Stats
 	}
 	acl, err := s.GetACL()
 	assert.MustNoError(t, err)
-	if acl == nil || acl.Revision != 7 || acl.SyncStatus != "ready" {
+	if acl == nil || acl.Revision != 7 || acl.SyncStatus != "unknown" {
 		t.Fatalf("GetACL = %+v", acl)
 	}
 	targets, err := s.hotKeyCacheFanoutTargets("src")
@@ -502,7 +502,10 @@ func TestLongOperationsStayOutOfTopoWriteLock(t *testing.T) {
 		}
 		if exec == nil {
 			t.Errorf("newSlotActionExecutor returned no executor")
+			return
 		}
+		// 单批执行器持有组预留，必须执行完才能再次申请。
+		_, _, _ = exec(0)
 	})
 	// The slot-migration loop itself (the executor it hands out) must also run
 	// without the topology write lock.

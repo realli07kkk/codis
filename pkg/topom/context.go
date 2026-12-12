@@ -261,6 +261,9 @@ func (ctx *context) isGroupInUse(gid int) bool {
 }
 
 func (ctx *context) isGroupLocked(gid int) bool {
+	if g := ctx.group[gid]; g != nil && g.PitrJobID != "" {
+		return true
+	}
 	if g := ctx.group[gid]; g != nil {
 		switch g.Promoting.State {
 		case models.ActionNothing:

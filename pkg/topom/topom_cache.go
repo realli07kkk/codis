@@ -214,7 +214,19 @@ func (s *Topom) refillCacheProxyQPSLimit(config *models.ProxyQPSLimit) (*models.
 	return &models.ProxyQPSLimit{}, nil
 }
 
+func (s *Topom) checkSlotMaintenance(m *models.SlotMapping) error {
+	for _, gid := range []int{m.GroupId, m.Action.TargetId} {
+		if g := s.cache.group[gid]; g != nil && g.PitrJobID != "" {
+			return errors.Errorf("group-[%d] under PITR maintenance", gid)
+		}
+	}
+	return nil
+}
+
 func (s *Topom) storeUpdateSlotMapping(m *models.SlotMapping) error {
+	if err := s.checkSlotMaintenance(m); err != nil {
+		return err
+	}
 	log.Warnf("update slot-[%d]:\n%s", m.Id, m.Encode())
 	if err := s.store.UpdateSlotMapping(m); err != nil {
 		log.ErrorErrorf(err, "store: update slot-[%d] failed", m.Id)
@@ -268,6 +280,10 @@ func (s *Topom) storeUpdateSlotMappings(slots []*models.SlotMapping) error {
 		return nil
 	}
 	for _, m := range slots {
+		if err := s.checkSlotMaintenance(m); err != nil {
+			s.markSlotsDirty(slots)
+			return err
+		}
 		log.Warnf("update slot-[%d]:\n%s", m.Id, m.Encode())
 	}
 	if err := s.store.UpdateSlotMappings(slots); err != nil {
@@ -332,6 +348,7 @@ func (s *Topom) storeCreateGroup(g *models.Group) error {
 		return &storeMutationError{fmt.Sprintf("store: create group-[%d] failed", g.Id), err}
 	}
 	s.cacheGroup(g)
+	s.groupOps[g.Id].version++
 	s.publishTopoSnapshot()
 	return nil
 }
@@ -343,6 +360,7 @@ func (s *Topom) storeUpdateGroup(g *models.Group) error {
 		return &storeMutationError{fmt.Sprintf("store: update group-[%d] failed", g.Id), err}
 	}
 	s.cacheGroup(g)
+	s.groupOps[g.Id].version++
 	s.publishTopoSnapshot()
 	return nil
 }
@@ -354,6 +372,7 @@ func (s *Topom) storeRemoveGroup(g *models.Group) error {
 		return &storeMutationError{fmt.Sprintf("store: remove group-[%d] failed", g.Id), err}
 	}
 	s.forgetGroup(g.Id)
+	s.groupOps[g.Id].version++
 	s.publishTopoSnapshot()
 	return nil
 }

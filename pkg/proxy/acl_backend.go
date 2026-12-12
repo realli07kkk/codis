@@ -89,6 +89,9 @@ func (bc *sharedBackendConn) readyForACLProbe(r *Request) bool {
 
 func (s *Router) aclDryRunSlot(r *Request, slot *Slot) error {
 	st, stripe := slot.acquireRoutingSnapshot(r)
+	if st == nil {
+		return errSlotLocked
+	}
 	return aclDryRunAcquired(r, st.backendBC, stripe)
 }
 

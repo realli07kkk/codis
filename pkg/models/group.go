@@ -10,11 +10,16 @@ type Group struct {
 	Servers []*GroupServer `json:"servers"`
 
 	Promoting struct {
+		RunID   string `json:"candidate_run_id,omitempty"`
+		MaxDown int    `json:"max_down,omitempty"`
+		ReplID  string `json:"repl_id,omitempty"`
+
 		Index int    `json:"index,omitempty"`
 		State string `json:"state,omitempty"`
 	} `json:"promoting"`
 
-	OutOfSync bool `json:"out_of_sync"`
+	PitrJobID string `json:"pitr_job_id,omitempty"`
+	OutOfSync bool   `json:"out_of_sync"`
 }
 
 type GroupServer struct {
@@ -22,8 +27,11 @@ type GroupServer struct {
 	DataCenter string `json:"datacenter"`
 
 	Action struct {
-		Index int    `json:"index,omitempty"`
-		State string `json:"state,omitempty"`
+		PreviousMaster string `json:"previous_master,omitempty"`
+		ReplID         string `json:"repl_id,omitempty"`
+		MasterRunID    string `json:"master_run_id,omitempty"`
+		Index          int    `json:"index,omitempty"`
+		State          string `json:"state,omitempty"`
 	} `json:"action"`
 
 	ReplicaGroup bool `json:"replica_group"`

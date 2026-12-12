@@ -6,6 +6,7 @@ package topom
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -630,7 +631,16 @@ func (s *apiServer) GroupPromoteServer(w http.ResponseWriter, req *http.Request)
 		s.writeError(w, err)
 		return
 	}
-	if err := s.topom.GroupPromoteServer(gid, addr); err != nil {
+	var guard *promotionGuard
+	if q := req.URL.Query(); q.Has("expected_master") {
+		n, err := strconv.Atoi(q.Get("max_down"))
+		if err != nil || n <= 0 || q.Get("run_id") == "" || q.Get("repl_id") == "" || q.Get("expected_master") == "" {
+			s.writeError(w, errors.New("invalid automatic promotion conditions"))
+			return
+		}
+		guard = &promotionGuard{master: q.Get("expected_master"), runID: q.Get("run_id"), replID: q.Get("repl_id"), maxDown: n}
+	}
+	if err := s.topom.promoteServer(gid, addr, "", guard); err != nil {
 		s.writeError(w, err)
 		return
 	}
@@ -780,7 +790,7 @@ func (s *apiServer) InfoSentinelMonitored(w http.ResponseWriter, req *http.Reque
 		s.writeError(w, err)
 		return
 	}
-	sentinel := redis.NewSentinel(s.topom.Config().ProductName, s.topom.Config().ProductAuth)
+	sentinel := redis.NewSentinelWithAuthIdentity(s.topom.Config().ProductName, s.topom.Config().BackendAuthIdentity())
 	info, err := sentinel.MastersAndSlaves(addr, s.topom.Config().SentinelClientTimeout.Duration())
 	if err != nil {
 		s.writeError(w, err)
@@ -1053,7 +1063,7 @@ func (c *ApiClient) Overview() (*Overview, error) {
 func (c *ApiClient) Model() (*models.Topom, error) {
 	url := c.encodeURL("/api/topom/model")
 	model := &models.Topom{}
-	if err := rpc.ApiGetJson(url, model); err != nil {
+	if err := rpc.ApiGetJsonWithTimeout(url, model, 3*time.Second); err != nil {
 		return nil, err
 	}
 	return model, nil
@@ -1105,7 +1115,7 @@ func (c *ApiClient) Health(gids []int, probe bool) (*Health, error) {
 		url += "?" + strings.Join(args, "&")
 	}
 	h := &Health{}
-	if err := rpc.ApiGetJson(url, h); err != nil {
+	if err := rpc.ApiGetJsonWithTimeout(url, h, 3*time.Second); err != nil {
 		return nil, err
 	}
 	return h, nil
@@ -1247,6 +1257,12 @@ func (c *ApiClient) GroupAddServer(gid int, dc, addr string) error {
 func (c *ApiClient) GroupDelServer(gid int, addr string) error {
 	url := c.encodeURL("/api/topom/group/del/%s/%d/%s", c.xauth, gid, addr)
 	return rpc.ApiPutJson(url, nil, nil)
+}
+
+func (c *ApiClient) PromoteReplica(gid int, addr, master string, candidate *ServerHealth, maxDown int) error {
+	u := c.encodeURL("/api/topom/group/promote/%s/%d/%s", c.xauth, gid, addr)
+	q := url.Values{"expected_master": {master}, "run_id": {candidate.RunID}, "repl_id": {candidate.ReplID}, "max_down": {strconv.Itoa(maxDown)}}
+	return rpc.ApiPutJsonWithTimeout(u+"?"+q.Encode(), nil, nil, 5*time.Second)
 }
 
 func (c *ApiClient) GroupPromoteServer(gid int, addr string) error {

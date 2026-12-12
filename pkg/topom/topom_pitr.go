@@ -210,6 +210,7 @@ func stepToState(name string) string {
 // and the per-server lock that prevents overlapping recovery on the same
 // target. It mirrors RDBAnalysisManager's lifecycle.
 type PitrManager struct {
+	topom         *Topom
 	mu            sync.Mutex
 	jobs          map[string]*PitrJob
 	enabled       bool
@@ -416,6 +417,10 @@ func (m *PitrManager) Remove(id string) error {
 	job := m.jobs[id]
 	m.mu.Unlock()
 	if job == nil {
+		// 重启后任务列表为空，仍可凭持久化的原任务 ID 显式解除维护。
+		if m.topom != nil {
+			return m.topom.endPitrMaintenance(id, true)
+		}
 		return errors.Errorf("pitr job %s not found", id)
 	}
 	job.mu.Lock()
@@ -423,6 +428,11 @@ func (m *PitrManager) Remove(id string) error {
 	job.mu.Unlock()
 	if !pitrStateIsTerminal(state) {
 		return errors.Errorf("pitr job %s is not terminal (state=%s); Cancel it first", id, state)
+	}
+	if m.topom != nil {
+		if err := m.topom.endPitrMaintenance(id, false); err != nil {
+			return err
+		}
 	}
 	m.mu.Lock()
 	delete(m.jobs, id)
@@ -474,7 +484,10 @@ func (s *Topom) newPitrDeps() PitrDeps {
 // command borrows a client from the stats pool and returns it; the pool handles
 // AUTH/SELECT/recycle semantics.
 type topomPitrDeps struct {
-	topom *Topom
+	pid     int
+	version uint64
+	members []string
+	topom   *Topom
 }
 
 // withClient borrows a backend redis client for addr, runs fn, and returns it.
@@ -542,46 +555,6 @@ func (d *topomPitrDeps) GroupServers(gid int) ([]string, error) {
 		addrs = append(addrs, s.Addr)
 	}
 	return addrs, nil
-}
-
-func (d *topomPitrDeps) Shutdown(ctx stdcontext.Context, serverAddr string) error {
-	// Send SHUTDOWN NOSAVE. Any error here is ambiguous (transport close when
-	// the server exits vs. a Redis command error like NOAUTH/unknown command
-	// while the server is still up), so we MUST verify the server is actually
-	// down before returning success — otherwise the caller would proceed to
-	// snapshot/truncate an AOF that a live server is still writing, corrupting
-	// it. The verification is a fresh-connection probe: if the server still
-	// answers, SHUTDOWN did not take effect.
-	sendErr := d.withClient(serverAddr, func(c *redisutils.Client) error {
-		_, err := c.Do("SHUTDOWN", "NOSAVE")
-		return err
-	})
-	// Probe with a fresh connection (the pooled one was likely closed). If the
-	// server still responds to any command, SHUTDOWN failed — surface the
-	// original send error (or a generic one) and do NOT let the caller proceed.
-	if d.serverStillUp(serverAddr) {
-		if sendErr != nil {
-			return errors.Errorf("shutdown failed and server is still up: %v", sendErr)
-		}
-		return errors.New("shutdown sent but server is still up")
-	}
-	// Server is unreachable: treat as shut down (transport close is the expected
-	// path). This is the only success path.
-	return nil
-}
-
-// serverStillUp reports whether the target server answers a fresh connection.
-// Used by Shutdown to verify the server actually went down.
-func (d *topomPitrDeps) serverStillUp(serverAddr string) bool {
-	c, err := redisutils.NewClientWithAuthIdentity(serverAddr, d.topom.config.BackendAuthIdentity(), 2*time.Second)
-	if err != nil {
-		return false
-	}
-	defer c.Close()
-	if _, err := c.Do("PING"); err != nil {
-		return false
-	}
-	return true
 }
 
 func (d *topomPitrDeps) PingInfo(ctx stdcontext.Context, serverAddr string) (map[string]string, error) {

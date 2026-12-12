@@ -1025,6 +1025,7 @@ typedef struct serverDb {
      * the key as element; NULL when codis mode is disabled. It follows the
      * keyspace on every flush/swap/load path and is discarded with the DB. */
     OrderedIndex *codis_tagged_keys;
+    OrderedIndex *codis_pending_tags; /* 包含已删除但待确认的 tag。 */
     dict *codis_pending; /* 本库已发送但尚未确认提交的键，失败时按需分配。 */
 
     int id;                               /* Database ID */
@@ -4009,6 +4010,7 @@ void slotsmgrtAsyncReset(int dbid);
 int slotsmgrtAsyncPause(void);
 int codisAsyncMigrationBusy(int dbid, int slot);
 int codisMigrationPending(serverDb *db, robj *key);
+void codisIndexPendingTag(serverDb *db, robj *key, int add);
 int codisSetMigrationPending(serverDb *db, robj *key, const char *target);
 
 /* Codis: HTTP RDB export of the latest completed RDB file (dbfilename) on the

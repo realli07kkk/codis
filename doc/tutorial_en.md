@@ -301,7 +301,9 @@ Jodis was the discovery mechanism of the old line: clients read `/jodis/{product
 
 ### Redis backend HA
 
-Redis Sentinel can perform backend failover. The Dashboard and proxies follow the detected master. The optional `codis-ha` tool polls the Dashboard API and can promote a replica. After a manual or `codis-ha` promotion, check the replication settings and progress of the rest of the group.
+With Sentinel configured, Sentinel owns failover. Otherwise `codis-ha` requests promotion only after a fresh group probe confirms the failure and the candidate's upstream, replication history, sync state and link downtime pass validation. HA leaves failed proxies and replicas registered. Isolate the old master and verify its data manually. Check the remaining replicas and restore replica reads only after they catch up. A failed shutdown requires both listener ports to refuse connections before `--force` can remove a proxy.
+
+Pause migrations, PITR and automatic promotions during upgrades. Upgrade servers and proxies first, then Dashboard, FE and HA. The new HA skips automatic promotion when the Dashboard cannot confirm a fresh probe.
 
 ## Upgrading from Codis 2.x (old line only)
 

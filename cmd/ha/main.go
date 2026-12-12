@@ -5,7 +5,9 @@ package main
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,7 +16,6 @@ import (
 	"github.com/CodisLabs/codis/pkg/topom"
 	"github.com/CodisLabs/codis/pkg/utils"
 	"github.com/CodisLabs/codis/pkg/utils/log"
-	"github.com/CodisLabs/codis/pkg/utils/redis"
 )
 
 // haUsage documents the codis-ha command-line contract. It is kept as the
@@ -84,30 +85,40 @@ func main() {
 
 	client := topom.NewApiClient(dashboard)
 
-	t, err := client.Model()
-	if err != nil {
-		log.PanicErrorf(err, "rpc fetch model failed")
-	}
-	log.Warnf("topom =\n%s", t.Encode())
-
-	client.SetXAuth(t.ProductName)
-
-	overview, err := client.Overview()
-	if err != nil {
-		log.PanicErrorf(err, "rpc fetch overview failed")
-	}
-	prodcutAuth := overview.Config.ProductAuth
-
+	var backoff time.Duration
+	ready := false
 	for {
+		if backoff > 0 {
+			time.Sleep(backoff + rand.N(backoff/4))
+		}
+		if !ready {
+			t, err := client.Model()
+			if err != nil {
+				log.WarnErrorf(err, "rpc fetch model failed")
+				backoff = nextBackoff(backoff)
+				continue
+			}
+			client.SetXAuth(t.ProductName)
+			ready = true
+		}
 		hc := newHealthyChecker(client)
+		if hc == nil {
+			backoff = nextBackoff(backoff)
+			ready = false
+			continue
+		}
+		backoff = 0
 		hc.LogProxyStats()
 		hc.LogGroupStats()
 		if maintains {
-			hc.Maintains(client, maxdownSeconds(interval), prodcutAuth)
+			hc.Maintains(client, maxdownSeconds(interval))
 		}
-
 		time.Sleep(interval)
 	}
+}
+
+func nextBackoff(prev time.Duration) time.Duration {
+	return min(max(250*time.Millisecond, 2*prev), 10*time.Second)
 }
 
 // parseHAInterval accepts the historical bare-seconds form ("5") as well as a
@@ -146,39 +157,6 @@ const (
 	CodeSyncBroken
 )
 
-// shutdownServerTimeout bounds the best-effort SHUTDOWN of an offlined slave.
-// A black-holed address must never stall the HA loop, so the attempt runs in
-// its own goroutine (see shutdownServerAsync) with this short timeout.
-const shutdownServerTimeout = 2 * time.Second
-
-// shutdownServerFunc performs the SHUTDOWN itself. It is a variable so tests
-// can observe the call without a live codis-server.
-var shutdownServerFunc = shutdownServer
-
-func shutdownServer(addr, auth string) {
-	c, err := redis.NewClient(addr, auth, shutdownServerTimeout)
-	if err != nil {
-		log.WarnErrorf(err, "connect to codis-server(slave) %s failed", addr)
-		return
-	}
-	defer c.Close()
-	if err := c.Shutdown(); err != nil {
-		log.WarnErrorf(err, "try to shutdown codis-server %s failed", addr)
-	}
-}
-
-// shutdownServerAsync runs the SHUTDOWN of an offlined slave in its own
-// goroutine so the HA main loop keeps cycling even when the address is a
-// black hole. The hook is read before the goroutine starts so a test can swap
-// it safely.
-func shutdownServerAsync(addr, auth string) {
-	fn := shutdownServerFunc
-	go func(addr, auth string) {
-		defer utils.Recover("shutdown codis-server")
-		fn(addr, auth)
-	}(addr, auth)
-}
-
 // HealthyChecker is one poll cycle of the failover decision, built from the
 // compact /api/topom/health view so the steady-state poll never pulls the full
 // stats payload. It keeps the group/proxy topology plus the derived per-server
@@ -198,7 +176,8 @@ type HealthyChecker struct {
 func newHealthyChecker(client *topom.ApiClient) *HealthyChecker {
 	h, err := client.Health(nil, false)
 	if err != nil {
-		log.PanicErrorf(err, "rpc health failed")
+		log.WarnErrorf(err, "rpc health failed")
+		return nil
 	}
 	return newHealthyCheckerFromHealth(h)
 }
@@ -312,18 +291,12 @@ func (hc *HealthyChecker) LogGroupStats() {
 	}
 }
 
-// probeSuspectedGroups asks the dashboard to re-check, right now, the groups
-// whose master already looks unavailable. The targeted 200ms probe confirms a
-// failure without waiting for the next stats refresh; an old dashboard without
-// the endpoint simply keeps the cached view.
+// 缺样只触发复探。拓扑过渡中、复探失败或前后成员不一致时保留原状。
 func (hc *HealthyChecker) probeSuspectedGroups(client *topom.ApiClient) {
+	hc.health = nil
 	var gids []int
 	for _, g := range hc.groups {
-		if len(g.Servers) == 0 {
-			continue
-		}
-		switch hc.sstatus[g.Servers[0]] {
-		case CodeMissing, CodeError, CodeTimeout, CodeSyncError:
+		if g.Promoting == "" && !g.Maintenance && !g.Syncing && !g.Sentinel && hc.masterFaulty(g) {
 			gids = append(gids, g.Id)
 		}
 	}
@@ -332,23 +305,29 @@ func (hc *HealthyChecker) probeSuspectedGroups(client *topom.ApiClient) {
 	}
 	h, err := client.Health(gids, true)
 	if err != nil {
-		log.DebugErrorf(err, "rpc targeted health probe failed, keep the cached stats")
+		log.WarnErrorf(err, "targeted health probe failed")
 		return
 	}
 	if h == nil || h.Servers == nil {
 		return
 	}
-	hc.health = h.Servers
-	probed := make(map[int]bool, len(gids))
-	for _, gid := range gids {
-		probed[gid] = true
+	current := make(map[int]*topom.GroupHealth)
+	for _, g := range h.Groups {
+		current[g.Id] = g
 	}
+	hc.health = make(map[string]*topom.ServerHealth)
 	for _, g := range hc.groups {
-		if !probed[g.Id] || len(g.Servers) == 0 {
+		now := current[g.Id]
+		if now == nil || now.Promoting != "" || now.Maintenance || now.Syncing || now.Sentinel || !slices.Equal(now.Servers, g.Servers) {
 			continue
 		}
 		for i, addr := range g.Servers {
-			hc.sstatus[addr] = healthServerStatus(h.Servers[addr], i, g.Servers[0])
+			sh := h.Servers[addr]
+			if sh == nil || !sh.Probe {
+				continue
+			}
+			hc.health[addr] = sh
+			hc.sstatus[addr] = healthServerStatus(sh, i, g.Servers[0])
 		}
 	}
 }
@@ -412,142 +391,26 @@ func (hc *HealthyChecker) masterFaulty(g *topom.GroupHealth) bool {
 	}
 }
 
-// Maintains repairs every independent fault it finds in one pass: faulty
-// proxies and faulty slaves of healthy-master groups are removed concurrently,
-// and groups whose master is down are promoted concurrently. It only returns
-// after the repairs of this cycle completed; neither a black-holed slave nor
-// one slow repair stalls the others.
-func (hc *HealthyChecker) Maintains(client *topom.ApiClient, maxdown int, auth string) {
+// 健康检查不能证明一个实例已经隔离，故障节点仍由 Dashboard 纳管。
+// 只在同一轮复探明确确认主库故障及副本身份后执行自动升主。
+func (hc *HealthyChecker) Maintains(client *topom.ApiClient, maxdown int) {
 	hc.probeSuspectedGroups(client)
-
 	var wg sync.WaitGroup
-
-	// remove proxy at state error from codis
-	for _, p := range hc.proxies {
-		switch hc.pstatus[p.Token] {
-		case CodeError, CodeTimeout, CodeMissing:
-		default:
-			continue
-		}
-		log.Warnf("try to remove proxy-[%s]", p.AdminAddr)
-		wg.Add(1)
-		go func(p *topom.ProxyHealth) {
-			defer wg.Done()
-			defer utils.Recover("remove proxy")
-			if err := client.RemoveProxy(p.Token, true); err != nil {
-				log.ErrorErrorf(err, "call rpc remove-proxy to dashboard %s failed", p.AdminAddr)
-				return
-			}
-			log.Warnf("try to remove proxy done.")
-		}(p)
-	}
-
-	// remove server at state error from codis
 	for _, g := range hc.groups {
-		if hc.masterFaulty(g) {
+		if g.Promoting != "" || g.Maintenance || g.Syncing || g.Sentinel || !hc.masterFaulty(g) {
 			continue
 		}
-		for i, addr := range g.Servers {
-			if i == 0 {
-				continue
-			}
-			switch hc.sstatus[addr] {
-			case CodeError, CodeMissing, CodeTimeout, CodeSyncError:
-			case CodeSyncBroken:
-				log.Warnf("slave %s master link down", addr)
-				continue
-			default:
-				continue
-			}
-			log.Warnf("try to group-del-server to dashboard %s", addr)
-			wg.Add(1)
-			go func(gid int, addr string) {
-				defer wg.Done()
-				defer utils.Recover("group-del-server")
-				if err := client.GroupDelServer(gid, addr); err != nil {
-					log.ErrorErrorf(err, "call rpc group-del-server to dashboard %s failed", addr)
-					return
-				}
-				log.Debugf("call rpc group-del-server OK")
-				// try to shutdown codis-server as slave in error state
-				log.Warnf("try to shutdown codis-server(slave) %s", addr)
-				shutdownServerAsync(addr, auth)
-			}(g.Id, addr)
-		}
-	}
-
-	// promote group server
-	for _, g := range hc.groups {
-		if !hc.masterFaulty(g) {
+		addr := topom.PromotionCandidate(g.Servers, hc.health, maxdown)
+		if addr == "" {
+			log.Warnf("no confirmed promotion candidate for group-[%d]", g.Id)
 			continue
 		}
-		wg.Add(1)
-		go func(g *topom.GroupHealth) {
-			defer wg.Done()
+		wg.Go(func() {
 			defer utils.Recover("promote group")
-			hc.promoteGroup(client, g, maxdown)
-		}(g)
+			if err := client.PromoteReplica(g.Id, addr, g.Servers[0], hc.health[addr], maxdown); err != nil {
+				log.ErrorErrorf(err, "promote group-[%d] failed", g.Id)
+			}
+		})
 	}
-
 	wg.Wait()
-}
-
-// promoteGroup promotes one healthy slave when the group's master is down. It
-// keeps the existing safety rules: a group that is already promoting is left
-// alone (no double promote), and an unhealthy or data-less slave is never
-// picked.
-func (hc *HealthyChecker) promoteGroup(client *topom.ApiClient, g *topom.GroupHealth, maxdown int) {
-	if len(g.Servers) == 0 {
-		return
-	}
-	switch hc.sstatus[g.Servers[0]] {
-	case CodeMissing, CodeError, CodeTimeout:
-	default:
-		return
-	}
-	var synced int
-	var picked, picked2 = 0, 0
-	var mindown, mindown2 = maxdown + 1, 65535
-	for i := 1; i < len(g.Servers); i++ {
-		var addr = g.Servers[i]
-		switch hc.sstatus[addr] {
-		case CodeSyncReady:
-			synced++
-		case CodeSyncBroken:
-			n, err := hc.masterLinkDownSince(addr)
-			if err != nil {
-				log.WarnErrorf(err, "try to get %s master_link_down_since_seconds failed", addr)
-				continue
-			}
-			if n >= 0 && n < mindown {
-				picked, mindown = i, n
-			}
-			if picked == 0 && n >= 0 && n < mindown2 {
-				picked2, mindown2 = i, n
-			}
-		case CodeSyncError:
-			if picked == 0 && picked2 == 0 {
-				picked2 = i
-			}
-		}
-	}
-	switch {
-	case picked == 0 && picked2 == 0:
-		log.Warnf("try to promote group-[%d], but synced = %d & picked = %d & picked2 = %d, giveup", g.Id, synced, picked, picked2)
-	case g.Promoting != "":
-		log.Warnf("try to promote group-[%d], but group is promoting = %s, please fix it manually", g.Id, g.Promoting)
-	case picked > 0 || picked2 > 0:
-		var pick int
-		if picked > 0 {
-			pick = picked
-		} else {
-			pick = picked2
-		}
-		var slave = g.Servers[pick]
-		log.Warnf("try to promote group-[%d] with slave %s", g.Id, slave)
-		if err := client.GroupPromoteServer(g.Id, slave); err != nil {
-			log.ErrorErrorf(err, "rpc promote server failed")
-		}
-		log.Warnf("done.")
-	}
 }

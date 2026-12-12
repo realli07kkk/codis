@@ -60,9 +60,11 @@ type SlotMapping struct {
 	GroupId int `json:"group_id"`
 
 	Action struct {
-		Index    int    `json:"index,omitempty"`
-		State    string `json:"state,omitempty"`
-		TargetId int    `json:"target_id,omitempty"`
+		Index          int    `json:"index,omitempty"`
+		State          string `json:"state,omitempty"`
+		Blocked        string `json:"blocked,omitempty"`
+		OriginalTarget string `json:"original_target,omitempty"`
+		TargetId       int    `json:"target_id,omitempty"`
 	} `json:"action"`
 }
 

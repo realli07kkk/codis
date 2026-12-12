@@ -6,6 +6,7 @@ package topom
 import (
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/CodisLabs/codis/pkg/models"
@@ -92,12 +93,15 @@ func (s *Topom) processSlotAction(sid int) error {
 			continue
 		}
 		complete, err := m.run(&db)
-		m.close()
-		if err != nil {
-			return err
+		if err != nil && strings.Contains(err.Error(), unconfirmedTargetError) {
+			err = m.suspend(db, err)
 		}
-		if complete {
-			return s.SlotActionComplete(sid)
+		if complete && err == nil {
+			err = s.SlotActionComplete(sid)
+		}
+		m.close()
+		if err != nil || complete {
+			return err
 		}
 	}
 	return nil
@@ -108,10 +112,11 @@ func (s *Topom) processSlotAction(sid int) error {
 // masters, the parsed method and options, and the topology snapshot the
 // migration was entered against.
 type slotActionMigration struct {
-	s    *Topom
-	sid  int
-	from string
-	dest string
+	s      *Topom
+	sid    int
+	from   string
+	dest   string
+	groups [2]int
 
 	method int
 	option *redis.MigrateSlotAsyncOption
@@ -153,11 +158,19 @@ func (s *Topom) newSlotActionMigration(sid int) (*slotActionMigration, error) {
 		return nil, err
 	}
 
+	if err := ctx.checkProxyRouting(); err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
 	switch m.Action.State {
 
 	case models.ActionMigrating:
 
-		if s.action.disabled.IsTrue() {
+		if migrationSuspended(ctx, m) {
+			s.mu.Unlock()
+			return nil, errors.New(m.Action.Blocked)
+		}
+		if s.action.disabled.IsTrue() || s.checkGroupAvailable(m.GroupId) != nil || s.checkGroupAvailable(m.Action.TargetId) != nil {
 			s.mu.Unlock()
 			return nil, nil
 		}
@@ -194,27 +207,26 @@ func (s *Topom) newSlotActionMigration(sid int) (*slotActionMigration, error) {
 		return nil, errors.Errorf("slot-[%d] action state is invalid", m.Id)
 
 	}
-	topo := s.topo.Load()
-	s.mu.Unlock()
-
-	// A migrating action that was persisted before a dashboard restart may
-	// never have passed through SlotActionPrepareFilter in this process, so the
-	// same admission check is re-run here before any SLOTSMGRT*/SLOTS* command.
-	// It runs outside Topom.mu; a node whose run_id changed since the last
-	// verdict (or that the stats collector reports unreachable) is re-checked.
-	if !finished {
-		if err := s.checkSlotActionServers(sid, from, dest, false); err != nil {
-			return nil, err
-		}
-	}
-
 	mig := &slotActionMigration{
 		s: s, sid: sid, from: from, dest: dest,
-		method: method, option: option, topo: topo, finished: finished,
+		method: method, option: option, topo: s.topo.Load(), finished: finished,
+		groups: [2]int{m.GroupId, m.Action.TargetId},
 	}
 	if !finished {
+		for _, gid := range mig.groups {
+			if gid != 0 {
+				s.groupOps[gid].migrating.Add(1)
+			}
+		}
 		s.action.executor.Incr()
 		mig.counted = true
+	}
+	s.mu.Unlock()
+	if !finished {
+		if err := s.checkSlotActionServers(sid, from, dest, false); err != nil {
+			mig.close()
+			return nil, err
+		}
 	}
 	return mig, nil
 }
@@ -227,6 +239,11 @@ func (m *slotActionMigration) close() {
 	}
 	m.closed = true
 	if m.counted {
+		for _, gid := range m.groups {
+			if gid != 0 {
+				m.s.groupOps[gid].migrating.Add(-1)
+			}
+		}
 		m.s.action.executor.Decr()
 	}
 }
@@ -339,9 +356,49 @@ func (s *Topom) ProcessSyncAction() error {
 	}
 	log.Warnf("sync-[%s] process action", addr)
 
-	exec, err := s.newSyncActionExecutor(addr)
+	var generation syncGeneration
+	exec, err := s.syncExecutor(addr, &generation)
 	if err != nil || exec == nil {
 		return err
 	}
-	return s.SyncActionComplete(addr, exec() != nil)
+	err = exec()
+	if err != nil {
+		log.WarnErrorf(err, "sync %s failed", addr)
+	}
+	return s.completeSyncAction(addr, err != nil, &generation)
+}
+
+const unconfirmedTargetError = "unconfirmed migration must be retried with the original target"
+
+func migrationSuspended(ctx *context, m *models.SlotMapping) bool {
+	return m.Action.Blocked != "" && (m.Action.OriginalTarget == "" || m.Action.OriginalTarget != ctx.getGroupMaster(m.Action.TargetId))
+}
+
+// 不能向新主重放旧主未确认的补删。保留原始目的地，让其他槽继续调度。
+func (m *slotActionMigration) suspend(db int, cause error) error {
+	s := m.s
+	s.topoWriteMu.Lock()
+	defer s.topoWriteMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ctx, err := s.newContext()
+	if err != nil {
+		return err
+	}
+	slot, err := ctx.getSlotMapping(m.sid)
+	if err != nil {
+		return err
+	}
+	if slot.Action.State != models.ActionMigrating || slot.GroupId != m.groups[0] || slot.Action.TargetId != m.groups[1] {
+		return cause
+	}
+	_, target, _ := strings.Cut(cause.Error(), unconfirmedTargetError)
+	next := *slot
+	next.Action.OriginalTarget = strings.TrimSpace(target)
+	next.Action.Blocked = fmt.Sprintf("slot %d DB %d destination %s: %s", m.sid, db, m.dest, cause)
+	defer s.dirtySlotsCache(m.sid)
+	if err := s.storeUpdateSlotMapping(&next); err != nil {
+		return err
+	}
+	return errors.New(next.Action.Blocked)
 }

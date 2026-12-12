@@ -5,6 +5,7 @@ package topom
 
 import (
 	"encoding/json"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -525,8 +526,14 @@ func TestTopomHealthEndpoint(t *testing.T) {
 		t.Fatalf("health servers = %d, want 2: %v", len(servers), servers)
 	}
 	for addr, fields := range servers {
-		if len(fields) != len(wantKeys) {
-			t.Fatalf("%s carries %d fields, want %d: %v", addr, len(fields), len(wantKeys), fields)
+		// 精确限定新字段，缺失的同步和加载状态不得产生可升主的样本。
+		wantKeys := maps.Clone(wantKeys)
+		wantKeys["sampled_at"], wantKeys["repl_offset"] = true, true
+		if addr == server.Addr() {
+			wantKeys["loading"], wantKeys["syncing"] = true, true
+		}
+		if len(fields) != len(wantKeys) || fields["sampled_at"] == nil || fields["repl_offset"] != float64(-1) {
+			t.Fatalf("%s unexpected health fields: %v", addr, fields)
 		}
 		for key := range fields {
 			if !wantKeys[key] {

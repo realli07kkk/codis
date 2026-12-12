@@ -4,10 +4,11 @@
 package models
 
 type Proxy struct {
-	Id        int    `json:"id,omitempty"`
-	Token     string `json:"token"`
-	StartTime string `json:"start_time"`
-	AdminAddr string `json:"admin_addr"`
+	ReinitRequired bool   `json:"reinit_required,omitempty"`
+	Id             int    `json:"id,omitempty"`
+	Token          string `json:"token"`
+	StartTime      string `json:"start_time"`
+	AdminAddr      string `json:"admin_addr"`
 
 	ProtoType string `json:"proto_type"`
 	ProxyAddr string `json:"proxy_addr"`

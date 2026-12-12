@@ -82,7 +82,7 @@ func qpsPackShard(gen, tokens uint32) uint64 {
 }
 
 type QPSLimiter struct {
-	// mu serializes SetLimit calls only; Allow never takes it.
+	// mu serializes SetLimit and Stats calls; Allow never takes it.
 	mu sync.Mutex
 
 	revision atomic.Int64
@@ -209,6 +209,14 @@ func (l *QPSLimiter) SetLimit(revision, limit int64, now time.Time) error {
 	defer l.mu.Unlock()
 
 	oldLimit := l.limit.Load()
+	if current := l.revision.Load(); revision < current {
+		return errors.New("stale QPS limit revision")
+	} else if current > 0 && revision == current {
+		if oldLimit != limit {
+			return errors.New("conflicting QPS limit revision")
+		}
+		return nil
+	}
 	nowN := now.UnixNano()
 
 	// Same burst accounting as before: disabling empties the bucket, enabling
@@ -227,6 +235,8 @@ func (l *QPSLimiter) Stats() QPSLimitStats {
 	if l == nil {
 		return QPSLimitStats{}
 	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	limit := l.limit.Load()
 	return QPSLimitStats{
 		Revision: l.revision.Load(),

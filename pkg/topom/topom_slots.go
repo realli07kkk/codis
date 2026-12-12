@@ -208,6 +208,10 @@ func (s *Topom) SlotActionPrepareFilter(accept, update func(m *models.SlotMappin
 			if m.Action.State == models.ActionNothing {
 				continue
 			}
+			if migrationSuspended(ctx, m) || ctx.isGroupPromoting(m.GroupId) || ctx.isGroupPromoting(m.Action.TargetId) ||
+				s.checkGroupAvailable(m.GroupId) != nil || s.checkGroupAvailable(m.Action.TargetId) != nil {
+				continue
+			}
 			if filter(m) {
 				if picked != nil && picked.Action.Index < m.Action.Index {
 					continue
@@ -229,6 +233,10 @@ func (s *Topom) SlotActionPrepareFilter(accept, update func(m *models.SlotMappin
 		return 0, false, err
 	}
 
+	if err := ctx.checkProxyRouting(); err != nil {
+		s.mu.Unlock()
+		return 0, false, err
+	}
 	var m = func() *models.SlotMapping {
 		var picked = minActionIndex(ctx, func(m *models.SlotMapping) bool {
 			return m.Action.State != models.ActionPending
@@ -374,6 +382,12 @@ func (s *Topom) SlotActionComplete(sid int) error {
 		return err
 	}
 
+	if err := ctx.checkProxyRouting(); err != nil {
+		return err
+	}
+	if migrationSuspended(ctx, m) {
+		return errors.New(m.Action.Blocked)
+	}
 	log.Warnf("slot-[%d] action complete:\n%s", m.Id, m.Encode())
 
 	switch m.Action.State {
@@ -448,10 +462,30 @@ func (s *Topom) SlotsAssignGroup(slots []*models.SlotMapping) error {
 		return err
 	}
 
+	if err := ctx.checkProxyRouting(); err != nil {
+		return err
+	}
 	for _, m := range slots {
-		_, err := ctx.getSlotMapping(m.Id)
+		old, err := ctx.getSlotMapping(m.Id)
 		if err != nil {
 			return err
+		}
+		if err := s.checkSlotMaintenance(old); err != nil {
+			return err
+		}
+		if err := s.checkSlotMaintenance(m); err != nil {
+			return err
+		}
+		for _, gid := range []int{old.GroupId, old.Action.TargetId, m.GroupId} {
+			if err := s.checkGroupAvailable(gid); err != nil {
+				return err
+			}
+			if ctx.isGroupPromoting(gid) {
+				return errors.Errorf("group-[%d] is promoting", gid)
+			}
+		}
+		if old.Action.Blocked != "" {
+			return errors.New("unconfirmed slot migration is suspended")
 		}
 		g, err := ctx.getGroup(m.GroupId)
 		if err != nil {
@@ -494,10 +528,30 @@ func (s *Topom) SlotsAssignOffline(slots []*models.SlotMapping) error {
 		return err
 	}
 
+	if err := ctx.checkProxyRouting(); err != nil {
+		return err
+	}
 	for _, m := range slots {
-		_, err := ctx.getSlotMapping(m.Id)
+		old, err := ctx.getSlotMapping(m.Id)
 		if err != nil {
 			return err
+		}
+		if err := s.checkSlotMaintenance(old); err != nil {
+			return err
+		}
+		if err := s.checkSlotMaintenance(m); err != nil {
+			return err
+		}
+		for _, gid := range []int{old.GroupId, old.Action.TargetId, m.GroupId} {
+			if err := s.checkGroupAvailable(gid); err != nil {
+				return err
+			}
+			if ctx.isGroupPromoting(gid) {
+				return errors.Errorf("group-[%d] is promoting", gid)
+			}
+		}
+		if old.Action.Blocked != "" {
+			return errors.New("unconfirmed slot migration is suspended")
 		}
 		if m.GroupId != 0 {
 			return errors.Errorf("group of slot-[%d] should be 0", m.Id)

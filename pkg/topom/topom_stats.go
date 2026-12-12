@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"reflect"
 	"slices"
 	"strconv"
 	"time"
@@ -33,8 +34,9 @@ const statsMaxmemoryPeriod = 30 * time.Second
 const statsProbeTimeout = 200 * time.Millisecond
 
 type RedisStats struct {
-	Stats map[string]string `json:"stats,omitempty"`
-	Error *rpc.RemoteError  `json:"error,omitempty"`
+	commandError bool
+	Stats        map[string]string `json:"stats,omitempty"`
+	Error        *rpc.RemoteError  `json:"error,omitempty"`
 
 	// RedisVersion mirrors INFO server redis_version for compatibility. Only
 	// ValkeyVersion is authoritative on the Valkey codis-server, which keeps
@@ -44,15 +46,19 @@ type RedisStats struct {
 
 	Sentinel map[string]*redis.SentinelGroup `json:"sentinel,omitempty"`
 
+	sampled  time.Time
 	UnixTime int64 `json:"unixtime"`
 	Timeout  bool  `json:"timeout,omitempty"`
 }
+
+type statsMember struct{ gid int }
 
 // statsRequest carries the deadline and the per-node budget of one stats
 // collection. The budget is also the per-command deadline of the client used
 // for the call, so a hung request is canceled by the same deadline instead of
 // outliving it.
 type statsRequest struct {
+	member *statsMember
 	ctx    stdcontext.Context
 	budget time.Duration
 }
@@ -78,6 +84,7 @@ func (s *Topom) newRedisStats(parent stdcontext.Context, addr string, timeout ti
 			// a timeout instead of an error, and let that goroutine finish.
 			stats.Timeout = true
 		default:
+			stats.commandError = redis.IsRedisCommandError(err)
 			stats.Error = rpc.NewRemoteError(err)
 		}
 		ch <- stats
@@ -96,10 +103,10 @@ func (s *Topom) newRedisStats(parent stdcontext.Context, addr string, timeout ti
 // that is already stuck is not additionally reported as an error.
 var errStatsCollectionInFlight = errors.New("stats collection is already in flight")
 
-func (s *Topom) beginStatsCollection(addr string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.stats.collecting[addr] {
+func (s *Topom) beginStatsCollection(addr string, member *statsMember) bool {
+	s.stats.poolMu.Lock()
+	defer s.stats.poolMu.Unlock()
+	if s.stats.collecting[addr] || s.closedFlag.Load() || member != nil && s.stats.live[addr] != member {
 		return false
 	}
 	s.stats.collecting[addr] = true
@@ -107,9 +114,10 @@ func (s *Topom) beginStatsCollection(addr string) bool {
 }
 
 func (s *Topom) endStatsCollection(addr string) {
-	s.mu.Lock()
+	s.stats.poolMu.Lock()
 	delete(s.stats.collecting, addr)
-	s.mu.Unlock()
+	delete(s.stats.retired, addr)
+	s.stats.poolMu.Unlock()
 }
 
 // collectRedisStats gathers the periodic stats of one group server. The
@@ -118,7 +126,7 @@ func (s *Topom) endStatsCollection(addr string) {
 // meaning: master_addr is derived from master_host/master_port exactly like
 // InfoFull does, and maxmemory comes from the last CONFIG GET.
 func (s *Topom) collectRedisStats(req *statsRequest, addr string) (*RedisStats, error) {
-	if !s.beginStatsCollection(addr) {
+	if !s.beginStatsCollection(addr, req.member) {
 		return nil, errStatsCollectionInFlight
 	}
 	defer s.endStatsCollection(addr)
@@ -159,10 +167,10 @@ func (s *Topom) newStatsClient(req *statsRequest, addr string) (*redis.Client, e
 // opened with a different budget is dropped so every request keeps exactly the
 // deadline it asked for.
 func (s *Topom) takeStatsClient(addr string, budget time.Duration) *redis.Client {
-	s.mu.Lock()
+	s.stats.poolMu.Lock()
 	c := s.stats.clients[addr]
 	delete(s.stats.clients, addr)
-	s.mu.Unlock()
+	s.stats.poolMu.Unlock()
 	if c != nil && c.Timeout != budget {
 		_ = c.Close()
 		return nil
@@ -182,14 +190,14 @@ func (s *Topom) putStatsClient(addr string, c *redis.Client, err error) {
 		_ = c.Close()
 		return
 	}
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
+	s.stats.poolMu.Lock()
+	if s.closedFlag.Load() || s.stats.retired[addr] {
+		s.stats.poolMu.Unlock()
 		_ = c.Close()
 		return
 	}
 	s.stats.clients[addr] = c
-	s.mu.Unlock()
+	s.stats.poolMu.Unlock()
 }
 
 func (s *Topom) readRedisStats(req *statsRequest, addr string, c *redis.Client) (*RedisStats, error) {
@@ -226,8 +234,8 @@ func newRedisStatsFromInfo(m map[string]string) *RedisStats {
 }
 
 func (s *Topom) statsMaxmemoryDue(addr string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.stats.poolMu.Lock()
+	defer s.stats.poolMu.Unlock()
 	at, ok := s.stats.maxmemory.at[addr]
 	return !ok || time.Since(at) >= statsMaxmemoryPeriod
 }
@@ -237,8 +245,11 @@ func (s *Topom) statsStoreMaxmemory(addr string, info map[string]string) {
 	if !ok {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.stats.poolMu.Lock()
+	defer s.stats.poolMu.Unlock()
+	if s.stats.retired[addr] || s.closedFlag.Load() {
+		return
+	}
 	if s.stats.maxmemory.at == nil {
 		s.stats.maxmemory.at = make(map[string]time.Time)
 		s.stats.maxmemory.val = make(map[string]string)
@@ -248,10 +259,27 @@ func (s *Topom) statsStoreMaxmemory(addr string, info map[string]string) {
 }
 
 func (s *Topom) statsCachedMaxmemory(addr string) (string, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.stats.poolMu.Lock()
+	defer s.stats.poolMu.Unlock()
 	v, ok := s.stats.maxmemory.val[addr]
 	return v, ok
+}
+
+// 退役时在同一把锁下摘除空闲连接、缓存和在途借用资格。
+func (s *Topom) retireStats(addr string) {
+	s.stats.poolMu.Lock()
+	c := s.stats.clients[addr]
+	delete(s.stats.clients, addr)
+	delete(s.stats.maxmemory.at, addr)
+	delete(s.stats.maxmemory.val, addr)
+	if s.stats.collecting[addr] {
+		s.stats.retired[addr] = true
+	}
+	s.stats.poolMu.Unlock()
+	if c != nil {
+		_ = c.Close()
+	}
+	delete(s.stats.servers, addr)
 }
 
 func (s *Topom) RefreshRedisStats(timeout time.Duration) (*sync2.Future, error) {
@@ -261,18 +289,24 @@ func (s *Topom) RefreshRedisStats(timeout time.Duration) (*sync2.Future, error) 
 	if err != nil {
 		return nil, err
 	}
+	snap := s.topo.Load()
 	var fut sync2.Future
 	goStats := func(addr string, do func(*statsRequest, string) (*RedisStats, error)) {
 		fut.Add()
 		go func() {
 			stats := s.newRedisStats(stdcontext.Background(), addr, timeout, do)
-			stats.UnixTime = time.Now().Unix()
+			stats.sampled = time.Now()
+			stats.UnixTime = stats.sampled.Unix()
 			fut.Done(addr, stats)
 		}()
 	}
 	for _, g := range ctx.group {
 		for _, x := range g.Servers {
-			goStats(x.Addr, s.collectRedisStats)
+			member := snap.members[x.Addr]
+			goStats(x.Addr, func(req *statsRequest, addr string) (*RedisStats, error) {
+				req.member = member
+				return s.collectRedisStats(req, addr)
+			})
 		}
 	}
 	for _, server := range ctx.sentinel.Servers {
@@ -286,7 +320,7 @@ func (s *Topom) RefreshRedisStats(timeout time.Duration) (*sync2.Future, error) 
 			if err != nil {
 				return nil, err
 			}
-			sentinel := redis.NewSentinel(s.config.ProductName, s.config.ProductAuth)
+			sentinel := redis.NewSentinelWithAuthIdentity(s.config.ProductName, s.config.BackendAuthIdentity())
 			p, err := sentinel.MastersAndSlavesClient(c)
 			if err != nil {
 				return nil, err
@@ -294,23 +328,33 @@ func (s *Topom) RefreshRedisStats(timeout time.Duration) (*sync2.Future, error) 
 			return &RedisStats{Stats: m, Sentinel: p}, nil
 		})
 	}
-	go func() {
+	return fut.Then(func(values map[string]any) {
 		stats := make(map[string]*RedisStats)
-		for k, v := range fut.Wait() {
+		for k, v := range values {
 			stats[k] = v.(*RedisStats)
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		cur := s.topo.Load()
+		for addr, v := range stats {
+			if (snap.members[addr] != nil && snap.members[addr] != cur.members[addr]) || (snap.members[addr] == nil && !slices.Contains(cur.sentinel.Servers, addr)) {
+				delete(stats, addr)
+				continue
+			}
+			if old := s.stats.servers[addr]; old != nil && old.sampled.After(v.sampled) {
+				stats[addr] = old
+			}
+		}
 		s.stats.servers = stats
 		s.publishStatsView()
-	}()
-	return &fut, nil
+	}), nil
 }
 
 type ProxyStats struct {
 	Stats *proxy.Stats     `json:"stats,omitempty"`
 	Error *rpc.RemoteError `json:"error,omitempty"`
 
+	sampled  time.Time
 	UnixTime int64 `json:"unixtime"`
 	Timeout  bool  `json:"timeout,omitempty"`
 }
@@ -389,22 +433,26 @@ func (s *Topom) fetchProxyStats(ctx stdcontext.Context, p *models.Proxy) (*proxy
 func (s *Topom) RefreshProxyStats(timeout time.Duration) (*sync2.Future, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ctx, err := s.newContext()
+	_, err := s.newContext()
 	if err != nil {
 		return nil, err
 	}
+	snap := s.topo.Load()
 	var fut sync2.Future
-	for _, p := range ctx.proxy {
+	for _, p := range snap.proxy {
 		fut.Add()
 		go func(p *models.Proxy) {
 			stats := s.newProxyStatsContext(stdcontext.Background(), p, timeout)
-			stats.UnixTime = time.Now().Unix()
+			stats.sampled = time.Now()
+			stats.UnixTime = stats.sampled.Unix()
 
 			switch x := stats.Stats; {
 			case x == nil:
-			case x.Closed || x.Online:
+			case x.Closed:
+			case x.Online && !p.ReinitRequired:
+				s.reconcileProxyConfig(p, x)
 			default:
-				if err := s.OnlineProxy(p.AdminAddr); err != nil {
+				if err := s.onlineProxy(p.AdminAddr, p.Token); err != nil {
 					log.WarnErrorf(err, "auto online proxy-[%s] failed", p.Token)
 				}
 			}
@@ -413,17 +461,25 @@ func (s *Topom) RefreshProxyStats(timeout time.Duration) (*sync2.Future, error) 
 			fut.Done(p.Token, stats)
 		}(p)
 	}
-	go func() {
+	return fut.Then(func(values map[string]any) {
 		stats := make(map[string]*ProxyStats)
-		for k, v := range fut.Wait() {
+		for k, v := range values {
 			stats[k] = v.(*ProxyStats)
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		for token, st := range stats {
+			if cur := s.topo.Load().proxy[token]; cur == nil || cur.AdminAddr != snap.proxy[token].AdminAddr {
+				delete(stats, token)
+				continue
+			}
+			if old := s.stats.proxies[token]; old != nil && old.sampled.After(st.sampled) {
+				stats[token] = old
+			}
+		}
 		s.stats.proxies = stats
 		s.publishStatsView()
-	}()
-	return &fut, nil
+	}), nil
 }
 
 // Health is the compact liveness view used by codis-ha for sub-second
@@ -447,6 +503,10 @@ type Health struct {
 
 // GroupHealth is one group's failover-relevant topology.
 type GroupHealth struct {
+	Maintenance bool `json:"maintenance,omitempty"`
+	Syncing     bool `json:"syncing,omitempty"`
+	Sentinel    bool `json:"sentinel,omitempty"`
+
 	Id      int      `json:"id"`
 	Servers []string `json:"servers"`
 	// Promoting mirrors models.Group.Promoting.State so a group the dashboard
@@ -456,6 +516,8 @@ type GroupHealth struct {
 
 // ProxyHealth is one proxy's topology plus its liveness class.
 type ProxyHealth struct {
+	SampledAt int64 `json:"sampled_at,omitempty"`
+
 	Token     string `json:"token"`
 	Id        int    `json:"id"`
 	AdminAddr string `json:"admin_addr"`
@@ -473,6 +535,15 @@ const (
 )
 
 type ServerHealth struct {
+	CommandError bool   `json:"command_error,omitempty"`
+	SampledAt    int64  `json:"sampled_at,omitempty"`
+	RunID        string `json:"run_id,omitempty"`
+	ReplID       string `json:"repl_id,omitempty"`
+	Offset       int64  `json:"repl_offset,omitempty"`
+	Loading      bool   `json:"loading,omitempty"`
+	Syncing      bool   `json:"syncing,omitempty"`
+	Probe        bool   `json:"probe,omitempty"`
+
 	Role                       string `json:"role"`
 	MasterAddr                 string `json:"master_addr"`
 	MasterLinkStatus           string `json:"master_link_status"`
@@ -488,10 +559,14 @@ func newServerHealth(stats *RedisStats) *ServerHealth {
 	if stats == nil {
 		return &ServerHealth{Missing: true}
 	}
-	h := &ServerHealth{}
+	h := &ServerHealth{MasterLinkDownSinceSeconds: -1, Offset: -1}
+	if !stats.sampled.IsZero() {
+		h.SampledAt = stats.sampled.UnixNano()
+	}
 	if stats.Error != nil {
 		h.Error = stats.Error.Cause
 	}
+	h.CommandError = stats.commandError
 	h.Timeout = stats.Timeout
 	if stats.Stats == nil && stats.Error == nil {
 		// No payload and no explicit error: keep the historical classification
@@ -500,6 +575,12 @@ func newServerHealth(stats *RedisStats) *ServerHealth {
 	}
 	if m := stats.Stats; m != nil {
 		h.Role = m["role"]
+		h.RunID, h.ReplID = m["run_id"], m["master_replid"]
+		h.Loading = m["loading"] != "0"
+		h.Syncing = m["master_sync_in_progress"] != "0"
+		if n, err := strconv.ParseInt(m["slave_repl_offset"], 10, 64); err == nil {
+			h.Offset = n
+		}
 		h.MasterAddr = m["master_addr"]
 		h.MasterLinkStatus = m["master_link_status"]
 		if n, err := strconv.ParseInt(m["master_link_down_since_seconds"], 10, 64); err == nil {
@@ -522,14 +603,21 @@ func (s *Topom) Health(gids []int, probe bool) (*Health, error) {
 	if err != nil {
 		return nil, err
 	}
-	if probe {
-		if addrs := healthProbeAddrs(snap.newContext(), gids); len(addrs) != 0 {
-			s.probeRedisServers(addrs)
-		}
+	if !probe {
+		return buildHealth(snap, s.readStatsView()), nil
 	}
-	// The probe only republishes the stats view; the topology snapshot is
-	// unchanged, so one snapshot load covers both paths.
-	return buildHealth(snap, s.readStatsView()), nil
+	addrs := healthProbeAddrs(snap.newContext(), gids)
+	results := s.collectProbeStats(addrs)
+	if err := s.publishProbeStats(snap, results); err != nil {
+		return nil, err
+	}
+	h := buildHealth(snap, s.readStatsView())
+	for addr, st := range results {
+		sh := newServerHealth(st)
+		sh.Probe = true
+		h.Servers[addr] = sh
+	}
+	return h, nil
 }
 
 // buildHealth renders the immutable snapshot and stats view into the compact
@@ -542,11 +630,14 @@ func buildHealth(snap *topoSnapshot, view *statsSnapshot) *Health {
 		Proxies: make([]*ProxyHealth, 0, len(snap.proxy)),
 	}
 	for _, g := range models.SortGroup(snap.group) {
-		gh := &GroupHealth{Id: g.Id, Promoting: g.Promoting.State}
+		gh := &GroupHealth{Id: g.Id, Promoting: g.Promoting.State, Maintenance: g.PitrJobID != "", Sentinel: snap.sentinel != nil && len(snap.sentinel.Servers) > 0}
 		gh.Servers = make([]string, 0, len(g.Servers))
 		for _, x := range g.Servers {
 			if x == nil {
 				continue
+			}
+			if x.Action.State == models.ActionSyncing || x.Action.State == models.ActionPending {
+				gh.Syncing = true
 			}
 			gh.Servers = append(gh.Servers, x.Addr)
 			h.Servers[x.Addr] = newServerHealth(view.servers[x.Addr])
@@ -560,6 +651,9 @@ func buildHealth(snap *topoSnapshot, view *statsSnapshot) *Health {
 			Id:        p.Id,
 			AdminAddr: p.AdminAddr,
 			ProxyAddr: p.ProxyAddr,
+		}
+		if st != nil && !st.sampled.IsZero() {
+			ph.SampledAt = st.sampled.UnixNano()
 		}
 		switch {
 		case st == nil:
@@ -608,14 +702,6 @@ func healthProbeAddrs(ctx *context, gids []int) []string {
 	return addrs
 }
 
-// probeRedisServers re-checks addrs for the on-demand health probe: the network
-// phase (collectProbeStats) takes no lock, and only the publication of the
-// result (publishProbeStats) enters the write serialization. A parent process
-// holding Topom.mu therefore delays the in-memory publish, never the recheck.
-func (s *Topom) probeRedisServers(addrs []string) {
-	s.publishProbeStats(s.collectProbeStats(addrs))
-}
-
 // collectProbeStats runs one real-time recheck per address concurrently with a
 // fresh short-lived connection each, so a black-holed node costs
 // statsProbeTimeout and never a pooled connection other callers depend on.
@@ -629,7 +715,8 @@ func (s *Topom) collectProbeStats(addrs []string) map[string]*RedisStats {
 		fut.Add()
 		go func(addr string) {
 			stats := s.newRedisStats(stdcontext.Background(), addr, statsProbeTimeout, s.probeRedisStats)
-			stats.UnixTime = time.Now().Unix()
+			stats.sampled = time.Now()
+			stats.UnixTime = stats.sampled.Unix()
 			fut.Done(addr, stats)
 		}(addr)
 	}
@@ -645,9 +732,19 @@ func (s *Topom) collectProbeStats(addrs []string) map[string]*RedisStats {
 // either the previous complete view or the new one. The section is pure
 // in-memory work, so a held Topom.mu delays it but never turns a probe into a
 // long lock hold.
-func (s *Topom) publishProbeStats(results map[string]*RedisStats) {
+func (s *Topom) publishProbeStats(snap *topoSnapshot, results map[string]*RedisStats) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// 用锁内的当前成员身份核对复探结果，禁止把旧地址的样本发布给新实例。
+	cur := s.topo.Load()
+	if s.closed || cur == nil || !reflect.DeepEqual(cur.sentinel, snap.sentinel) {
+		return errors.New("topology changed during health probe")
+	}
+	for addr := range results {
+		if prev := snap.members[addr]; prev == nil || cur.members[addr] != prev || !reflect.DeepEqual(cur.group[prev.gid], snap.group[prev.gid]) {
+			return errors.New("group changed during health probe")
+		}
+	}
 	for addr, stats := range results {
 		// A probe sends INFO only, so keep the cached CONFIG GET maxmemory
 		// value: the field must not disappear from Stats() between full
@@ -662,6 +759,7 @@ func (s *Topom) publishProbeStats(results map[string]*RedisStats) {
 		s.stats.servers[addr] = stats
 	}
 	s.publishStatsView()
+	return nil
 }
 
 // probeRedisStats re-checks one server for the probe path. It sends INFO only:

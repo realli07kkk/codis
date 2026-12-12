@@ -19,6 +19,7 @@ import (
 )
 
 type Client struct {
+	parent context.Context
 	client *goredis.Client
 	conn   *goredis.Conn
 
@@ -52,6 +53,10 @@ func NewClient(addr string, auth string, timeout time.Duration) (*Client, error)
 }
 
 func NewClientWithAuthIdentity(addr string, auth RedisAuthIdentity, timeout time.Duration) (*Client, error) {
+	return newClientWithContext(nil, addr, auth, timeout)
+}
+
+func newClientWithContext(parent context.Context, addr string, auth RedisAuthIdentity, timeout time.Duration) (*Client, error) {
 	if err := auth.Validate(); err != nil {
 		return nil, err
 	}
@@ -60,7 +65,7 @@ func NewClientWithAuthIdentity(addr string, auth RedisAuthIdentity, timeout time
 		AuthIdentity: auth,
 		LastUse:      time.Now(), Timeout: timeout,
 	}
-	c.client = goredis.NewClient(&goredis.Options{
+	opts := &goredis.Options{
 		Addr:            addr,
 		Username:        auth.Username,
 		Password:        auth.Password,
@@ -73,7 +78,22 @@ func NewClientWithAuthIdentity(addr string, auth RedisAuthIdentity, timeout time
 		WriteTimeout:    timeout,
 		PoolSize:        1,
 		MaxActiveConns:  1,
-	})
+	}
+	if parent != nil {
+		// Sentinel 的监控连接可能阻塞在握手、管线或订阅。取消只关闭
+		// net.Conn，客户端包装器仍由执行命令的协程清理。
+		c.parent = parent
+		dialer := net.Dialer{Timeout: opts.DialTimeout}
+		opts.Dialer = func(_ context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dialer.DialContext(parent, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			context.AfterFunc(parent, func() { _ = conn.Close() })
+			return conn, nil
+		}
+	}
+	c.client = goredis.NewClient(opts)
 	c.conn = c.client.Conn()
 	if _, err := c.Do("PING"); err != nil {
 		c.Close()
@@ -111,13 +131,18 @@ func (c *Client) isRecyclable() bool {
 }
 
 func (c *Client) context() (context.Context, context.CancelFunc) {
-	if c.Timeout == 0 {
-		return context.Background(), func() {}
+	parent := c.parent
+	if parent == nil {
+		parent = context.Background()
 	}
-	return context.WithTimeout(context.Background(), c.Timeout)
+	if c.Timeout == 0 {
+		return parent, func() {}
+	}
+	return context.WithTimeout(parent, c.Timeout)
 }
 
-func isRedisCommandError(err error) bool {
+// IsRedisCommandError 区分服务端明确回错和传输故障。
+func IsRedisCommandError(err error) bool {
 	var redisErr goredis.Error
 	return stderrors.As(err, &redisErr)
 }
@@ -128,7 +153,7 @@ func isRedisNil(err error) bool {
 
 func (c *Client) handleCommandError(err error) error {
 	c.LastUse = time.Now()
-	if isRedisCommandError(err) {
+	if IsRedisCommandError(err) {
 		return errors.Trace(err)
 	}
 	c.Close()
@@ -195,7 +220,7 @@ func (c *Client) Flush() error {
 	}
 	ctx, cancel := c.context()
 	defer cancel()
-	if _, err := c.pipe.Exec(ctx); err != nil && !isRedisCommandError(err) {
+	if _, err := c.pipe.Exec(ctx); err != nil && !IsRedisCommandError(err) {
 		return c.handleCommandError(err)
 	}
 	c.flushed = true

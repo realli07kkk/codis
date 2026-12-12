@@ -140,6 +140,8 @@ SLOTSRESTORE key ttlms serialized-value [...] -> +OK
 - **握手分步**：`codisSlotsmgrt()`（`src/slots.c:826`）用 `codisSlotsmgrtRoundTrip()`（`src/slots.c:782`）先写 AUTH 并读回复、再写 SELECT 并读回复，两步都是 `+OK` 后才发 `SLOTSRESTORE` payload；`pfd->db` 只在 SELECT `+OK` 后记录。这样目标拒绝 SELECT 时不会把恢复落到旧 DB。
 - **仅 `+OK` 后删源**：payload 的回复是 `+OK` 时才调用 `codisSlotsmgrtRemoveKeys()`，用 `dbSyncDelete` 删除并把删除传播为一条确定性 `DEL`（`alsoPropagate` + `preventCommandPropagation`，`src/slots.c:952-953`），副本与 AOF 都不会重放 `SLOTSMGRT*` 原命令。
 - 错误文案：目标拒连或超时报 `-IOERR error or timeout writing to target` / `-IOERR error or timeout reading from target`（Valkey 的 `connBlockingConnect` 在首次写时才报错，与上游 `MIGRATE` 一致）；握手失败报 `error on slotsrestore, auth failed` / `select failed` / `migration failed`。任何失败都关闭对应缓存 socket 并返回错误，**不删源端数据**。
+- 迁槽时空字符串 key 仍进入转发流程。半异步模式按整组 tag 判断归属，首个 key 缺失时还要检查源端同 tag 的现存 key 和待确认记录。已删除或已过期的待确认键也保留组归属。
+- 目标切主后，如果源端要求重试原目标，Dashboard 持久化 `action.blocked`（槽号、DB、当前目标和错误）与 `action.original_target`，跳过该槽并继续调度其它槽。先核对两端数据、复制历史以及原地址对应的实例。只有安全恢复原目标后才允许继续重试，不能直接向新主补删。旧源端未返回原地址时，人工核对并恢复原目标后，通过 `--slot-action --disabled=1` 暂停、再以 `--slot-action --disabled=0` 启用，触发一次复查。源端保护仍然有效。
 - `SLOTSMGRT-EXEC-WRAPPER` 返回 `[status, reply]`。`-1` 表示命令或权限检查失败，`0` 表示可转发给目标端，`1` 表示写入命中迁移围栏，`2` 表示已在源端执行。由内层命令决定传播内容，`SPOP` 和脚本产生的实际写入只传播一次。
 
 ### `SLOTSRESTORE` 的批量 TTL 与传播顺序

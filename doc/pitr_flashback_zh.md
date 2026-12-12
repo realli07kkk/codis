@@ -47,7 +47,9 @@ aof-timestamp-enabled yes
 
 ## 恢复流程
 
-PITR job 只存在于 dashboard 进程内存：UUID v7 id、目标 server、`truncate_ts`、状态机、步骤记录、snapshot 目录和错误信息；不写入 coordinator，dashboard 重启后 job 和锁都会消失。job 管理沿用 [Codis RDB Analysis](rdb_analysis_zh.md) 的进程内任务模式。
+Dashboard 在内存中保存任务详情和步骤记录，另将 `pitr_job_id` 持久化到目标组并向 Proxy 下发锁槽。维护期间不允许切主、迁槽、调整组成员或创建复制同步任务。存在 Sentinel、切主、同步、迁槽或待补发路由冲突时拒绝进入维护。
+
+恢复操作要求 Dashboard 和目标主库在同一主机、同一 PID 命名空间。仅挂载共享存储无法确认目标进程退出。开始前请暂停进程管理器的自动重启，确认有权核对主库 PID，并保存任务 ID。
 
 入口：
 
@@ -64,12 +66,12 @@ PITR job 只存在于 dashboard 进程内存：UUID v7 id、目标 server、`tru
 | validate（`validating`） | 对已创建的 job 检查目标是否属于当前 product 且为 master。 | 失败即 `failed`，此时尚未向目标发送 Redis 命令。 |
 | prereq（`checking_prereq`） | `CONFIG GET appendonly / aof-timestamp-enabled / dir / appendfilename / appenddirname`。 | 两个开关必须为 `yes`；只读这 5 个键，不读 port/bind。失败时 server 未被触碰。 |
 | feasibility（`checking_feasibility`） | 读 MP-AOF manifest 定位最后一个 segment，扫描 `#TS:` 得到 `[min,max]`；best-effort 检查可用空间。 | `truncate_ts` 必须在范围内；失败时 server 仍在线，绝大多数截断错误在停服前被拦截。 |
-| shutdown（`shutting_down`） | 发送 `SHUTDOWN NOSAVE`（避免退出时写 RDB 覆盖数据），然后用全新连接 `PING` 探活。 | 只有探活确认不可达才继续；仍能 PING 通则 `failed`，绝不进入 snapshot/truncate。 |
+| shutdown（`shutting_down`） | 复核主库身份，读取本机 PID 后发送 `SHUTDOWN NOSAVE`。 | 明确拒绝、超时或不能确认原 PID 已消失且端口拒绝连接时中止。快照和截断前再核对进程与组版本。 |
 | snapshot（`snapshotting`） | 把 manifest 和最后一个 segment 复制到与 AOF 目录同级的 `.pitr-snapshot-<jobid>/`，并记录 AOF 目录所有文件的 size+mtime。 | 只拷真实写入面，不做全目录 `cp -r`；失败时清理半成品，AOF 未被截断。 |
 | truncate（`truncating`） | 执行 `valkey-check-aof --truncate-to-timestamp <ts> <manifest>`（不附加 `--fix`）；退出后重扫 AOF 目录做 pre/post stat diff。 | 非 0 退出 → `failed` 并给出从 snapshot 恢复的指引；最后一个文件以外的文件变化 → 归“不确定”类 `failed`（model drift）。 |
 | restart（`restarting`） | 可选执行 `pitr_restart_command`，随后始终轮询 `INFO`。 | 不 fork valkey-server；轮询超时 → `failed`。 |
 | wait-load（`waiting_load`） | 轮询 `INFO` 中的 `loading` 字段，直到它不再为 1。 | 超时 → `failed`；此时 AOF 已被正确截断，server 可能仍在 loading 或未起来。 |
-| resync（`resyncing_replicas`） | 对 group 内其余 server 发送 `SLAVEOF <host> <port>`。已指向同一地址的副本可以直接返回 `OK`。 | 副本同步方式和完成时机由 Redis 决定。单个副本命令失败记为 warning，job 仍可进入 `succeeded`。 |
+| resync（`resyncing_replicas`） | 逐台核对组成员、主从角色后执行 `SLAVEOF`。 | 拓扑漂移、角色不明时中止。单个副本重挂命令失败记为 warning，恢复业务前仍需检查复制进度。 |
 
 创建请求先同步检查 `xauth`、功能开关、请求字段、工具路径、并发上限和同 server 锁。收到 job ID 后需继续查询状态，目标校验与恢复都在异步步骤执行。
 
@@ -80,7 +82,7 @@ PITR job 只存在于 dashboard 进程内存：UUID v7 id、目标 server、`tru
 - 只做单台 Codis Server 的恢复，不做跨 group 全局一致性恢复，也不做指定 key 子集恢复。
 - 不修改 Valkey C 源码，不新增 Redis 命令；复用原生 `aof-timestamp-enabled` 和 `valkey-check-aof`。
 - 不自动开启 AOF 或 `aof-timestamp-enabled`，不管理 AOF 保留策略、轮转或备份；能恢复到多久取决于运维既有策略。
-- 不实现跨机 AOF 文件操作（scp/rsync/NFS/共享存储探测）；首版要求 dashboard 与目标 server 同机或共享文件系统。
+- 只支持同机操作。远程主机或无法确认 PID 的环境会在停机前中止。
 - 不编排 proxy 只读切换，不迁移 slot；恢复期间该 group 的写入失败由业务自行承担。
 - 不在业务 Redis 协议路径暴露 PITR 命令；只能通过 dashboard API、FE 或 `codis-admin` 触发。
 - 不把 job 或截断产物写入 coordinator；job 只在 dashboard 进程内，重启后消失。
@@ -113,7 +115,7 @@ cancel 只是停止后续步骤并终止 `valkey-check-aof` 子进程的信号�
 | truncate | 可能已被 `ftruncate` 改坏 | 已停服 | 按 job error 的指引把 snapshot 中的 manifest 和最后 segment 拷回 AOF 目录，再启动；不要直接重启加载不确定的 AOF。 |
 | restart / wait-load | 已正确截断 | 可能 loading 或未启动 | 手动确认并启动；AOF 数据正确，可清理 job。 |
 
-**锁与 Remove**：同一 server 同时只允许一个 PITR job。per-server lock 不会在 job 到达终态时释放，而是持续到运维显式执行 `--pitr-remove --job=ID` 或 `PUT /api/topom/pitr/remove/:xauth/:id`。Remove 只接受终态 job；running job 必须先 cancel。Remove 会删除该 job 的 snapshot 目录并释放锁；清理失败只记 warning，不阻塞删除。忘记 Remove 会导致该 server 无法再创建新 job，直到 dashboard 重启清空进程内 registry。
+**锁与 Remove**　进入维护后，即使任务失败或被取消，组仍保持锁槽。先核对主库、AOF 和副本状态，需要留存的快照先另行备份。终态任务用 `--pitr-remove --job=ID` 解除维护，同时清理本进程记录的快照目录。运行中任务应先取消并等待终态。Dashboard 重启后，从组的 `pitr_job_id` 取回原任务 ID，确认旧进程已停止、数据已恢复后使用相同命令解锁。此时任务列表为空，遗留快照需要人工核对和清理。
 
 **监控要点**：轮询 `GET /api/topom/pitr/jobs/:xauth` 或 FE 任务列表，关注 `state`、`steps[].status`、`steps[].error`、`snapshot_dir`、`restart_kicked`。`state=failed`、`aof model drift detected`、`snapshot` 相关错误需要立即告警。dashboard 日志会记录 server、ts、bin 路径、退出码、snapshot 目录和耗时，不记录 AOF 内容或 `requirepass`。
 
@@ -127,7 +129,7 @@ cancel 只是停止后续步骤并终止 `valkey-check-aof` 子进程的信号�
 - **S17：truncate 中取消的语义未定稿**。cancel 落在 truncate 期间时，当前结果是 `failed`（server down、snapshot 保留），而设计语义期望 `cancelled`；当前实现遵循“AOF 状态不确定绝不静默标 cancelled”。该语义仍需定稿。
 - **cancel 跨 step 的终态**。cancel 在 step 之间会终止为 `cancelled`；如果 cancel 落在会响应 ctx 的步骤中（如 truncate/restart/wait-load），该步骤以错误结束，job 为 `failed`；如果当前步骤正常完成，`runSteps` 会在下一步前以 `cancelled` 终止。如果 API 长时间停在某个非终态且 `steps` 中没有 failed，应按状态机未收尾处理。cancel 不是回滚。
 - **`--fix` 与 `--truncate-to-timestamp` 互斥**。Valkey 9.2.1 的 `valkey-check-aof` 不能同时接受这两个参数；同时传 `--fix` 会打印 usage 并退出，不会截断。实现只传 `--truncate-to-timestamp`，运维手工排障时也不要把两者合并。
-- **`SHUTDOWN` 的返回值不可靠**。从客户端视角，`SHUTDOWN` 返回的 error 既可能是 server 拒绝命令（仍在线），也可能是 server 退出导致连接断开（已停）。实现忽略 error 类型，统一用新连接 `PING` 探活；只要还能 PING 通就判定 shutdown 失败，绝不 snapshot/truncate 一个仍在写的 AOF。
+- **停机确认**依赖系统进程状态及监听端口。PID 重用、权限不足或进程自动重启都会阻止继续。
 - **snapshot 模型依赖 `valkey-check-aof` 的写入面**。当前只快照 manifest 和最后一个 segment，前提是工具只对最后一个文件就地 `ftruncate`、不改更早文件、不重写 manifest。当前实现见 [valkey-check-aof.c](../extern/valkey-9.2.1/src/valkey-check-aof.c) 中的 `last_file` 检查，升级 Valkey 时需重新核对。pre/post stat diff 会在非最后文件发生变化时把 job 判为“不确定”失败并告警。
 - **job 不持久化**。dashboard 重启会丢失 job 历史、步骤记录、per-server lock 和轮询状态；已停服的 server 不会因此自动恢复。高危操作期间不要重启 dashboard。
 - **snapshot 清理是 best-effort**。Remove 删除 snapshot 目录失败时只记录 warning，需要人工清理残留目录。
