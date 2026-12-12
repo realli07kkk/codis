@@ -2440,8 +2440,7 @@ int freeClient(client *c) {
     slotsmgrtAsyncUnlinkClient(c);
 
     /* Codis: release the HTTP RDB export streaming state (file fd, response
-     * header, throttle resume timer) with the client, like the Redis 8
-     * freeClient() hook (src/codis_rdb_export.c). */
+     * header, throttle resume timer) with the client. */
     codisRdbExportCleanupClient(c);
 
     /* Free the query buffer */
@@ -6910,8 +6909,7 @@ int checkClientOutputBufferLimits(client *c) {
 int closeClientOnOutputBufferLimitReached(client *c, int async) {
     if (c->flag.fake) return 0; /* It is unsafe to free fake clients. */
     /* Codis: the cached migration client's output buffer is flow-controlled
-     * by maxbytes in slots_async.c; never free it from the obuf-limit path
-     * (same guard as the Redis 8 tree). */
+     * by maxbytes in slots_async.c; never free it from the obuf-limit path. */
     if (c->slotsmgrt_flags & CLIENT_SLOTSMGRT_ASYNC_CACHED_CLIENT) return 0;
     serverAssert(c->conn);
     serverAssert(c->reply_bytes < SIZE_MAX - (1024 * 64));

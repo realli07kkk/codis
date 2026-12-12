@@ -6,7 +6,7 @@
 
 ## 用途与边界
 
-- 覆盖：环境采集与集群生命周期、构建与 CLI 契约、功能 gate（默认 Valkey 9.2.1，Redis 8.6.3 基线可选）、依赖与供应链安全扫描、集群基础功能（拓扑 / 路由 / slot 迁移 / rebalance / 在线注册）、Proxy 能力（CLUSTER NODES / CLIENT LIST / Stream / 热 key 缓存 / AUTH 防暴破）、Codis ACL、Proxy QPS 限流、PITR 数据闪回、RDB Analysis、数据迁移控制台、codis-ha、性能基线（`valkey-benchmark` 基础 4 case，`--extended` 追加多分片直连 / 单·多 Proxy 容量 / pprof / 100-key MGET·MSET / QPS·ACL·HotKeyCache·Mirror 场景矩阵，只记录不判阈值）、FE 浏览器用例，以及把它们串起来的一键套件。
+- 覆盖：环境采集与集群生命周期、构建与 CLI 契约、Valkey 9.2.1 功能 gate、依赖与供应链安全扫描、集群基础功能（拓扑 / 路由 / slot 迁移 / rebalance / 在线注册）、Proxy 能力（CLUSTER NODES / CLIENT LIST / Stream / 热 key 缓存 / AUTH 防暴破）、Codis ACL、Proxy QPS 限流、PITR 数据闪回、RDB Analysis、数据迁移控制台、codis-ha、性能基线（`valkey-benchmark` 基础 4 case，`--extended` 追加多分片直连 / 单·多 Proxy 容量 / pprof / 100-key MGET·MSET / QPS·ACL·HotKeyCache·Mirror 场景矩阵，只记录不判阈值）、FE 浏览器用例，以及把它们串起来的一键套件。
 - 不覆盖：多机部署、coordinator 故障注入、性能阈值判定、Linux 专属行为（fork/RDB、复制）、多平台交叉构建与发布目录结构。完整清单见[限制](#限制)。
 - 脚本只做单机布局：dashboard、fe、proxy、codis-server、etcd（本地模式时）全部同机，coordinator 统一为 etcd 3.7（也可以用 `--etcd-endpoints` / `--etcd-config` 接外部 etcd）。ENV-01 那种双机布局没有脚本化。
 - 证据是本地 JSON 文件，默认落在 `.runtime/`（已 gitignore）；入库的只有文档，以及文档里引用的证据路径。
@@ -24,11 +24,10 @@ scripts/validation/
 │   └── teardown_cluster.py      # 停进程（pidfile 兜底）、等端口释放、删 workdir -> cleanup.json
 ├── build/
 │   └── run_build_contract.py    # build-all / 二进制 --version / 默认配置逐行一致 / CLI 契约 / 可选 gotest
-├── redis8/
-│   └── run_functional_gate.py   # build / gotest / gate-artifacts / Tcl / e2e；默认 Valkey gate，--gate redis8 走基线
 ├── security/
 │   └── run_dependency_audit.py  # govulncheck / go build / go test / npm audit / Redis 3 移除断言
 ├── valkey/
+│   ├── run_functional_gate.py   # build / gotest / gate-artifacts / e2e
 │   └── run_valkey_engine.py     # Valkey 9.2 引擎专项验收 A0-A8（使用 redis-py），11 个 case
 ├── cluster/
 │   └── run_cluster_functions.py # 拓扑 / 路由 / slot 迁移（含负载）/ rebalance / 在线注册，8 个 case
@@ -74,7 +73,7 @@ scripts/validation/
 
 仅传 `--etcd-endpoints` 时为全部组件生成统一地址文件。仅传 `--etcd-config` 时使用文件中的外部地址。若两者同时给出，文件中的非空地址必须与命令行一致。文件仅含认证或证书时，配合 `--etcd-endpoints` 使用，此时 Proxy 用 `--etcd` 上线，需要读本 product 的 `topom`。优先在连接文件中配置账号，临时预检身份可由环境变量 `CODIS_ETCDCTL_USER` 提供。避免在命令行中传入密码。
 
-前置：Python ≥ 3.10、git、Go 工具链与 make（`make build-all`）、`gcc`、`tclsh`（Redis Tcl gate）、`govulncheck` 在 `PATH`（本机实测在 `~/go/bin`，用 `PATH=$HOME/go/bin:$PATH`）；etcd 3.7.x 可通过 `--etcd-bin` / `ETCD_BIN` / `PATH` / `.runtime/tools/etcd-v3.7.x-linux-<arch>/etcd` 自动发现。浏览器用例另需 Node.js 20+（Playwright 1.65.1 的 `engines` 要求）与 Chromium。
+前置：Python ≥ 3.10、git、Go 工具链与 make（`make build-all`）、`gcc`、`govulncheck` 在 `PATH`（本机实测在 `~/go/bin`，用 `PATH=$HOME/go/bin:$PATH`）；etcd 3.7.x 可通过 `--etcd-bin` / `ETCD_BIN` / `PATH` / `.runtime/tools/etcd-v3.7.x-linux-<arch>/etcd` 自动发现。浏览器用例另需 Node.js 20+（Playwright 1.65.1 的 `engines` 要求）与 Chromium。
 
 ### 一键套件（推荐）
 
@@ -83,16 +82,11 @@ cd <repo>
 PATH=$HOME/go/bin:$PATH python3 scripts/validation/suite/run_suite.py
 ```
 
-默认自建一次性集群（product `codis-validation-suite`，2 group × 1 master + 1 replica、2 proxy、带 FE），按固定顺序跑全部场景脚本，最后自动拆集群，产物 `.runtime/realmachine/suite-<run-id>.json` 与 `suite-<run-id>.md`。常用开关：`--fast`、`--with-browser`、`--with-benchmark`、`--with-gotest`、`--skip/--only <step>`、`--stop-on-failure`、`--cluster <cluster.json>`、`--keep-cluster`、`--etcd-endpoints`/`--etcd-config`、`--no-fe`、`--gate`/`--baseline`、`--list`。步骤顺序、参数与结果解读见[真机整体功能回归手册](../../doc/validation/functional_regression_zh.md)第 4 节。
+默认自建一次性集群（product `codis-validation-suite`，2 group × 1 master + 1 replica、2 proxy、带 FE），按固定顺序跑全部场景脚本，最后自动拆集群，产物 `.runtime/realmachine/suite-<run-id>.json` 与 `suite-<run-id>.md`。常用开关：`--fast`、`--with-browser`、`--with-benchmark`、`--with-gotest`、`--skip/--only <step>`、`--stop-on-failure`、`--cluster <cluster.json>`、`--keep-cluster`、`--etcd-endpoints`/`--etcd-config`、`--no-fe`、`--list`。步骤顺序、参数与结果解读见[真机整体功能回归手册](../../doc/validation/functional_regression_zh.md)第 4 节。
 
-#### 功能 gate：默认 Valkey，Redis 8 仅作显式基线
+#### Valkey 功能 gate
 
-| gate | 入口 | 服务端 | CLI / 压测 | 服务端配置（e2e 的 base conf） | Tcl |
-| --- | --- | --- | --- | --- | --- |
-| `valkey`（默认） | `--gate valkey`（缺省即此值） | `bin/codis-server`（Valkey 9.2.1） | `bin/valkey-cli` / `bin/valkey-benchmark` | `config/valkey.conf` | 不适用（`extern/valkey-9.2.1` 没有 Codis Tcl 套件，case 记为 skipped 并注明） |
-| `redis8`（基线） | `--gate redis8` 或 `--baseline redis8` | `bin/codis-server-redis8` | `bin/redis-cli-redis8` / `bin/redis-benchmark-redis8` | `config/redis8.conf` | `extern/redis-8.6.3` 的 5 组 `unit/codis*` |
-
-基线 gate 不会自动构建遗留产物：先跑 `make codis-server-redis8`（`bin/` 里会出现 `codis-server-redis8` / `redis-cli-redis8` / `redis-benchmark-redis8` 与 `config/redis8.conf`），再执行 `run_suite.py --baseline redis8`。gate 的 `gate-artifacts` case 会逐项检查所选 gate 的二进制与配置，缺项直接 failed。`run_suite.py --list` 不执行任何步骤，只打印所选 gate 的 artifacts、prepare 提示与每个步骤的命令，用来核对默认计划只引用 Valkey 产物、redis8 计划只引用遗留产物。
+`gate-artifacts` 检查 `bin/codis-server`、`bin/valkey-cli`、`bin/valkey-benchmark` 和 `config/valkey.conf`，缺项会失败。`run_suite.py --list` 只打印计划、产物和命令。套件仍接受 `--gate valkey`，省略它即可。Redis 8 基线和对应的 Tcl 步骤已停用。
 
 ### 真机（Linux），分步执行
 
@@ -127,12 +121,11 @@ python3 scripts/validation/env/teardown_cluster.py --cluster <cluster.json>
 
 ```bash
 python3 scripts/validation/build/run_build_contract.py      # build-all / 二进制版本 / 默认配置 / CLI 契约
-python3 scripts/validation/redis8/run_functional_gate.py              # 默认 Valkey gate：build / gotest / artifacts / e2e（Tcl skipped）
-python3 scripts/validation/redis8/run_functional_gate.py --baseline redis8  # Redis 8.6.3 基线：legacy 二进制 + Tcl
+python3 scripts/validation/valkey/run_functional_gate.py   # build / gotest / artifacts / e2e
 python3 scripts/validation/security/run_dependency_audit.py # govulncheck / go build+test / npm audit / Redis 3 移除断言
 ```
 
-`run_functional_gate.py` 默认驱动 `bin/codis-server`（Valkey 9.2.1）+ `bin/valkey-cli` + `config/valkey.conf`，自己会跑 `make build-all`，并复用 [`../redis8_local_validation.py`](../redis8_local_validation.py)（默认 `--gate valkey`）跑 e2e；`--gate redis8` / `--baseline redis8` 时才切到 `bin/codis-server-redis8` + `bin/redis-cli-redis8` + `config/redis8.conf` 和 `extern/redis-8.6.3` 的 Tcl 套件。它的输出可以作为"构建 + 回归"的完整记录，需要复用已有 `bin/` 时加 `--skip-build`。
+`run_functional_gate.py` 顺序执行 `make build-all`、`make gotest`、产物检查和 [本地迁移验证](../valkey9_local_validation.py)。使用 `--skip-build` 可复用已构建的产物，`--only e2e` 仅检查产物并验证半异步和同步迁移。每个场景会启动独立的单成员 etcd。
 
 ### 本地 macOS 冒烟
 
@@ -160,7 +153,7 @@ CODIS_CLUSTER=<本地改写为 EIP 的 cluster.json> npx playwright test --repor
 | 工作目录 | 默认 `<repo>/.runtime/realmachine/<run-id>/`；`<run-id>` 是 UTC 时间戳，形如 `20261124T120000Z`（`vlib.new_run_id()`）。`setup_cluster.py --workdir` 可覆盖 |
 | 证据文件 | 默认 `<repo>/.runtime/realmachine/<脚本名>-<run-id>.json`，`--output` 可覆盖；各脚本默认名见下表 |
 | 场景脚本参数 | `--cluster <cluster.json>` 必填（唯一的例外是 `perf/run_benchmark.py --list`，只打印解析后的 case 列表）；`--output <evidence.json>` 可选；`--repo` 只在仓库根自动探测失败时需要 |
-| 完整参数 | 每个脚本都支持 `--help`，以它为准；例如 `run_acl.py --skip-restart`、`run_pitr.py --timeout`、`run_functional_gate.py --gate / --baseline / --only / --skip-build`、`perf/run_benchmark.py --extended / --list` |
+| 完整参数 | 每个脚本都支持 `--help`，以它为准；例如 `run_acl.py --skip-restart`、`run_pitr.py --timeout`、`run_functional_gate.py --only / --skip-build`、`perf/run_benchmark.py --extended / --list` |
 | 退出码 | 0 = 全部 case `passed`；1 = 有 `failed`（含脚本未捕获异常）；2 = 没有 failed，但有 `blocked` / `skipped`。`build/run_build_contract.py` 特例：操作者主动跳过（`--skip-build` / `--skip-platform` / 未给 `--with-gotest`）的 case 不降级，只有 failed / blocked 影响退出码 |
 | 证据结构 | 顶层 `script` / `feature` / `scope` / `cluster` / `generated_at` / `host` / `head` / `status` / `notes` / `cases[]`；每个 case 有 `id` / `title` / `status` / `steps` / `data` / `error` / `reason` / `duration_sec` |
 | 状态复位 | 场景脚本在 `finally` 中复位自己改动的状态（ACL 关闭、QPS 限流归 0、PITR/RDB 任务删除）；集群进程由 `teardown_cluster.py` 收尾 |
@@ -173,7 +166,7 @@ CODIS_CLUSTER=<本地改写为 EIP 的 cluster.json> npx playwright test --repor
 | `env/setup_cluster.py` | `<run-id>/cluster.json`（工作目录内） |
 | `env/teardown_cluster.py` | `<run-id>/cleanup.json` |
 | `build/run_build_contract.py` | `build-contract-<run-id>.json`（套件内为 `build-<suite-run-id>.json`） |
-| `redis8/run_functional_gate.py` | `redis8-gate-<run-id>.json`（文件名沿用历史命名，`--gate` 决定内容；套件内为 `gate-<suite-run-id>.json`） |
+| `valkey/run_functional_gate.py` | `valkey-gate-<run-id>.json`，套件内为 `gate-<suite-run-id>.json` |
 | `security/run_dependency_audit.py` | `security-audit-<run-id>.json` |
 | `valkey/run_valkey_engine.py` | `run_valkey_engine-<run-id>.json` |
 | `cluster/run_cluster_functions.py` | `run_cluster_functions-<run-id>.json` |
@@ -194,10 +187,10 @@ CODIS_CLUSTER=<本地改写为 EIP 的 cluster.json> npx playwright test --repor
 
 | 能力域 | 对应文档 | 真机脚本 | 浏览器用例 | 备注 |
 | --- | --- | --- | --- | --- |
-| 环境采集 · 集群搭建 · 清理 | [redis8_validation_zh.md](../../doc/redis8_validation_zh.md)（"必须记录的环境字段"）、[validation/README.md](../../doc/validation/README.md)（ENV 登记） | `env/collect_env.py`、`env/setup_cluster.py`、`env/teardown_cluster.py` | — | collect_env 覆盖 8 类字段（含 etcd 版本 / 健康 / 命名空间 / 拓扑锁探测）；setup 默认开启 aof / rdb-export / pitr，起本地单成员 etcd 或接 `--etcd-endpoints` / `--etcd-config` |
+| 环境采集 · 集群搭建 · 清理 | [validation/README.md](../../doc/validation/README.md)（ENV 登记） | `env/collect_env.py`、`env/setup_cluster.py`、`env/teardown_cluster.py` | — | collect_env 覆盖 8 类字段（含 etcd 版本 / 健康 / 命名空间 / 拓扑锁探测）；setup 默认开启 aof / rdb-export / pitr，起本地单成员 etcd 或接 `--etcd-endpoints` / `--etcd-config` |
 | 构建与 CLI 契约 | [build_and_release_zh.md](../../doc/build_and_release_zh.md) | `build/run_build_contract.py` | — | build-all / 各二进制 `--version` / `--default-config` 与 `config/*.toml` 逐行一致 / `--help` 无旧 coordinator 选项 token / `--filesystem`、`--zookeeper` 等已移除选项被拒 / host 平台 no-redis 产物；`gotest` 需 `--with-gotest` |
-| 功能 gate（默认 Valkey 9，Redis 8 基线可选） | [redis8_validation_zh.md](../../doc/redis8_validation_zh.md)（验证 Gate、必跑命令） | `redis8/run_functional_gate.py` | — | build / gotest / gate-artifacts / Tcl / e2e；默认 `--gate valkey` 用 `bin/codis-server` + `bin/valkey-cli` + `config/valkey.conf`（Valkey 树无 Codis Tcl，记为 skipped），Python gate |
-| 依赖与供应链安全 | [redis8_validation_zh.md](../../doc/redis8_validation_zh.md)（Redis 3 移除）、[build_and_release_zh.md](../../doc/build_and_release_zh.md) | `security/run_dependency_audit.py` | — | govulncheck / go build / go test / npm audit / Redis 3 移除断言 / codis-server 版本 |
+| Valkey 功能 gate | [构建与发布](../../doc/build_and_release_zh.md) | `valkey/run_functional_gate.py` | — | 构建、Go 测试、产物检查和两种迁移模式的端到端验证 |
+| 依赖与供应链安全 | [build_and_release_zh.md](../../doc/build_and_release_zh.md) | `security/run_dependency_audit.py` | — | govulncheck / go build / go test / npm audit / Redis 3 移除断言 / codis-server 版本 |
 | Valkey 9.2 引擎专项（A0–A8） | [valkey_codis_server_zh.md](../../doc/valkey_codis_server_zh.md)、[valkey9_codis_server_contract_zh.md](../../doc/valkey9_codis_server_contract_zh.md) | `valkey/run_valkey_engine.py` | — | `redis-py` 驱动的 11 项用例包括 A0 配置与互斥、A1 1000-key 对拍 / DB15 / SWAPDB / swapdb 全量同步、A2 同步迁移与 wrapper、A3 异步迁移、围栏、ACK 拆包与断连恢复、A4 `SLOTSRESTORE` 7 类型与 AOF 绝对 TTL、A5 混合 v81 RDB 导出分析、A6 `io-threads 4` 功能共存、A7 14 条 Valkey 新命令与 `MSETEX` 拒绝、A8 裸 Valkey 准入拒绝 |
 | 集群基础功能 | [architecture_zh.md](../../doc/architecture_zh.md)、[tutorial_zh.md](../../doc/tutorial_zh.md) | `cluster/run_cluster_functions.py` | — | 8 个 case：拓扑视图、路由与落点、单 slot / 32 slot 范围迁移（带负载）、rebalance、在线注册、proxy 删除 / 重上线；不做 coordinator 故障注入 |
 | Proxy 能力 | [proxy_protocol_extensions_zh.md](../../doc/proxy_protocol_extensions_zh.md)、[proxy_hot_key_cache_zh.md](../../doc/proxy_hot_key_cache_zh.md)、[proxy_session_auth_bruteforce_zh.md](../../doc/proxy_session_auth_bruteforce_zh.md) | `proxy/run_proxy_functions.py` | — | 7 个 case：CLUSTER NODES all/self/disabled、CLUSTER 其它子命令拒绝、CLIENT LIST、Stream 路由、热 key + 跨 proxy 失效、AUTH 防暴破 |
@@ -208,13 +201,13 @@ CODIS_CLUSTER=<本地改写为 EIP 的 cluster.json> npx playwright test --repor
 | RDB Analysis | [rdb_analysis_zh.md](../../doc/rdb_analysis_zh.md) | `rdb/run_rdb_analysis.py` | [tests/rdb-analysis.spec.js](browser/tests/rdb-analysis.spec.js) | 7 个 case；覆盖导出端、remote fetch、upload、workspace、拒绝类 |
 | 数据迁移控制台 | [data_migration_zh.md](../../doc/data_migration_zh.md) | `migration/run_migration.py` | [tests/migration.spec.js](browser/tests/migration.spec.js) | 8 个 case：precheck / 残留清理、参数拒绝、standalone → codis（scan/rdb/sync）、codis → standalone、cluster-mode → codis、任务生命周期与并发上限 |
 | codis-ha | [tutorial_zh.md](../../doc/tutorial_zh.md)（HA）、[architecture_zh.md](../../doc/architecture_zh.md) | `ha/run_ha.py` | — | 4 个 case：precheck、进程启动、SIGKILL master 后副本提升、拓扑恢复；必须最后跑 |
-| 性能基线 | [benchmark.md](../../doc/benchmark.md)、[redis8_validation_zh.md](../../doc/redis8_validation_zh.md)、[performance_10x_zh.md](performance_10x_zh.md) | `perf/run_benchmark.py` | — | 4 个基础 case（`perf-precheck` / `perf-direct` / `perf-proxy` / `perf-summary`）默认即跑，只记录吞吐与 p99 不判阈值；`--extended` 追加 11 个 opt-in case：`perf-direct-shards`（逐 group master + 聚合）、`perf-proxy-single` / `perf-proxy-multi`（`capacity_mode` 区分 Proxy 自身极限与集群端到端）、`perf-pprof`（proxy admin 的 `cpu.pprof` / `allocs.pprof` + `go tool pprof -top`）、`perf-multikey-100`（redis-py 的 100-key MGET/MSET，含预热成本）、`perf-scenario-qps` / `perf-scenario-acl`（topom API 动态开关并复位）、`perf-scenario-hotkey` / `perf-scenario-mirror`（静态配置 + 重启 proxy 0，`finally` 还原）、`perf-memtier`、`perf-extended-summary` |
+| 性能基线 | [benchmark.md](../../doc/benchmark.md)、[performance_10x_zh.md](../../doc/validation/performance_10x_zh.md) | `perf/run_benchmark.py` | — | 4 个基础 case（`perf-precheck` / `perf-direct` / `perf-proxy` / `perf-summary`）默认即跑，只记录吞吐与 p99 不判阈值；`--extended` 追加 11 个 opt-in case：`perf-direct-shards`（逐 group master + 聚合）、`perf-proxy-single` / `perf-proxy-multi`（`capacity_mode` 区分 Proxy 自身极限与集群端到端）、`perf-pprof`（proxy admin 的 `cpu.pprof` / `allocs.pprof` + `go tool pprof -top`）、`perf-multikey-100`（redis-py 的 100-key MGET/MSET，含预热成本）、`perf-scenario-qps` / `perf-scenario-acl`（topom API 动态开关并复位）、`perf-scenario-hotkey` / `perf-scenario-mirror`（静态配置 + 重启 proxy 0，`finally` 还原）、`perf-memtier`、`perf-extended-summary` |
 | FE 浏览器冒烟 | [validation/README.md](../../doc/validation/README.md)（ENV-01 "FE 控制台重设计"）、[cmd/fe/assets/README.md](../../cmd/fe/assets/README.md) | —（环境由 `env/setup_cluster.py --fe` 提供） | [tests/fe-smoke.spec.js](browser/tests/fe-smoke.spec.js) | 5 个页面（overview / security / analysis / recovery / migration）加载无 console error / HTTP >= 400 |
 | 一键套件 | [validation/functional_regression_zh.md](../../doc/validation/functional_regression_zh.md) | `suite/run_suite.py` | 经 `--with-browser` 触发 | 起一次性集群按序跑上述脚本，产出 `suite-<run-id>.json` + `.md` |
 
 ## 环境字段与证据
 
-- `env/collect_env.py` 输出的 8 个顶层 section 与 `doc/redis8_validation_zh.md` 的"必须记录的环境字段"一一对应：`repo`（仓库版本）、`os`（操作系统）、`hardware`（硬件）、`toolchain`（构建工具链）、`backend_binary`（后端二进制）、`runtime_config`（运行配置）、`test_resources`（测试资源）、`cleanup`（清理结果）。
+- `env/collect_env.py` 输出 8 类环境字段，包括`repo`（仓库版本）、`os`（操作系统）、`hardware`（硬件）、`toolchain`（构建工具链）、`backend_binary`（后端二进制）、`runtime_config`（运行配置）、`test_resources`（测试资源）、`cleanup`（清理结果）。
 - `collect_env.py` 始终以 0 退出：单条探测失败只降级为 `unsupported-on-<platform>` 或 `error` 字段，不会中断采集；采完再判断缺哪些字段，缺项按"未验证"处理。
 - 在 `doc/validation/README.md` 登记 ENV-xx 时，把 `env-<run-id>.json` 的路径（本地 `.runtime/` 证据）和关键字段写进"真机环境记录"；环境销毁后由 `cleanup.json` 的 `stopped` / `ports_released` / `workdir_removed` 支撑"已销毁"状态。
 - 场景脚本的 evidence 里同时带 `head`（commit / branch / dirty）和 `host`（hostname / OS / arch 等），详细文档引用时把这两项和 `cluster.json` 路径一起写出，避免"结论对哪次 HEAD 负责"说不清。
@@ -239,7 +232,7 @@ CODIS_CLUSTER=<本地改写为 EIP 的 cluster.json> npx playwright test --repor
 
 - 只覆盖单机布局（所有组件同机）；ENV-01 那种多机 / 双机布局未脚本化，多机结论要单独记录。
 - 不做 coordinator 故障注入：etcd 3.7 的 leader 切换、隔离成员、失去 / 恢复多数派、正常退出属于模块级验收（A6），见 [etcd 3.7 发布说明](../../doc/etcd_3_7_release_notes_zh.md) 与 [A6 真机验证](../../doc/validation/etcd_3_7_coordinator_a6_zh.md)，不在本目录脚本里。
-- 不判性能阈值：`perf/run_benchmark.py` 只记录吞吐、p50/p99 与场景前后比值，没有 pass/fail 门槛；正式 Linux 性能基线需要固定机器与基线另行记录。`--extended` 补齐了 V0-Pre/V3 的测量面（多分片直连、单/多 Proxy 容量、pprof、100-key MGET/MSET、QPS/ACL/HotKeyCache/Mirror 场景），但**不包含** ABAB 交替编排、`taskset` 绑核、30 分钟长稳与误差剔除，这些仍靠人工按 [performance_10x_zh.md](performance_10x_zh.md) §3/§5 执行。
+- 不判性能阈值：`perf/run_benchmark.py` 只记录吞吐、p50/p99 与场景前后比值，没有 pass/fail 门槛；正式 Linux 性能基线需要固定机器与基线另行记录。`--extended` 补齐了 V0-Pre/V3 的测量面（多分片直连、单/多 Proxy 容量、pprof、100-key MGET/MSET、QPS/ACL/HotKeyCache/Mirror 场景），但**不包含** ABAB 交替编排、`taskset` 绑核、30 分钟长稳与误差剔除，这些仍靠人工按 [performance_10x_zh.md](../../doc/validation/performance_10x_zh.md) §3/§5 执行。
 - `--extended` 的静态配置场景（`perf-scenario-hotkey`、`perf-scenario-mirror`）会改 `cluster.json` 里 proxy 0 的 TOML 并重启它，`finally` 里写回原始 TOML 再重启；`perf-scenario-mirror` 还会在 run 工作目录里起一个一次性 `codis-server` 作为镜像目标。只对一次性验证集群运行。
 - `perf-memtier` / `perf-multikey-100` 依赖外部能力：`memtier_benchmark` 不在 `PATH`（或 `MEMTIER_BENCHMARK`）时记 `blocked`；`redis-py` 缺失时 `perf-multikey-100` 记 `blocked` 并给安装命令。`perf-proxy-multi` 需要 ≥ 2 个 proxy，否则记 `blocked`。
 - 不覆盖 Linux 专属行为：fork/RDB、复制断连恢复与部署包装仍需在 Linux 真机确认（cgo/jemalloc 构建与发布目录结构已由 ENV-03 的 `build` 步骤和 `make build-platform-artifact` 覆盖）；多平台交叉构建（`linux/arm64`）不在脚本里。macOS 结果只证明脚本流程。
@@ -249,10 +242,10 @@ CODIS_CLUSTER=<本地改写为 EIP 的 cluster.json> npx playwright test --repor
 
 ## 一键套件
 
-`suite/run_suite.py` 把上面所有步骤串成一条命令：起一次性 etcd 3.7 验证集群（默认 product `codis-validation-suite`、2 group × 1 master + 1 replica、2 proxy、带 FE）→ 按固定顺序跑 `env-host / build / gate / security / env-cluster / valkey / cluster / proxy / acl / qps / mirror / pitr / rdb / migration / [browser] / [benchmark] / ha` → 拆集群，产出 `suite-<run-id>.json` 与 `suite-<run-id>.md`。其中 `gate` 默认是 Valkey gate（`--gate valkey`），Redis 8.6.3 只通过 `--gate redis8` / `--baseline redis8` 显式进入（此时 `valkey` 步骤自动跳过）；`--list` 打印计划（含 gate artifacts）但不执行。
+`suite/run_suite.py` 把上面所有步骤串成一条命令：起一次性 etcd 3.7 验证集群（默认 product `codis-validation-suite`、2 group × 1 master + 1 replica、2 proxy、带 FE）→ 按固定顺序跑 `env-host / build / gate / security / env-cluster / valkey / cluster / proxy / acl / qps / mirror / pitr / rdb / migration / [browser] / [benchmark] / ha` → 拆集群，产出 `suite-<run-id>.json` 与 `suite-<run-id>.md`。`--list` 打印计划（含 gate artifacts）但不执行。
 
 ```bash
-PATH=$HOME/go/bin:$PATH python3 scripts/validation/suite/run_suite.py [--fast] [--with-browser] [--with-benchmark] [--with-gotest] [--gate valkey|redis8] [--baseline redis8] [--list] [--skip <step>] [--only <step>] [--cluster <cluster.json>]
+PATH=$HOME/go/bin:$PATH python3 scripts/validation/suite/run_suite.py [--fast] [--with-browser] [--with-benchmark] [--with-gotest] [--list] [--skip <step>] [--only <step>] [--cluster <cluster.json>]
 ```
 
 `ha` 固定在最后（会 SIGKILL 一个 Group Master）；`browser` 在 `ha` 之前（用例会在集群里种数据）。迁移 / rebalance 会把接收组标 `out_of_sync`，套件在 `ha` 前按需执行 `codis-admin --resync-group --all` 并记录在 `pre_steps`。完整参数、步骤原因与结果解读见[真机整体功能回归手册](../../doc/validation/functional_regression_zh.md)，每次真机运行的记录也追加在那份手册的第 6 节。

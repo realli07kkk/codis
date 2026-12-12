@@ -86,10 +86,10 @@ PLATFORM_BINARIES = (
     "codis-fe",
     "codis-shake",
 )
-PLATFORM_FILES = ("dashboard.toml", "proxy.toml")
+PLATFORM_FILES = ("dashboard.toml", "proxy.toml", "valkey.conf", "sentinel.conf")
 PLATFORM_DIRS = ("assets",)
 
-VALKEY_VERSION = "9.2.1"
+VALKEY_VERSION = vlib.VALKEY_VERSION
 
 # Every server-side artifact must report the Valkey engine version; the tool
 # names are asserted too so a leftover redis-* copy cannot pass silently.

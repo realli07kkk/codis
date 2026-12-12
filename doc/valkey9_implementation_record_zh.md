@@ -21,16 +21,15 @@
 | P2 Go 侧与工具链 | 完成（含负责人四处修正） | `5fb7389e` `7e0d91fc` `f6d8e253` `2e15518b` `27692304` |
 | P3 文档 | 完成 | `611ed50d`（`valkey_codis_server_zh.md` 及索引/教程/边界/构建/架构/unsupported/AGENTS.md）；`bb97e47c`（proxy stream 表删 `XCFGSET`/`XIDMPRECORD`） |
 | **Linux 真机验证 A0–A8** | **功能与集成通过（2026-12-04，ENV-03）**；详见 [valkey9_codis_server_zh.md](validation/valkey9_codis_server_zh.md)（A6 30 分钟长稳与性能基线按要求延后） | 真机修复：`slots_async.c`（`alsoPropagate` 执行单元刷出）、`pkg/proxy/mapper.go`（`HELLO` 拒绝） |
-| 验收后收尾 | 待负责人拍板是否立即删除 `extern/redis-8.6.3/` | — |
+| 验收后收尾 | 2026-12-12 已移除内嵌 Redis 8 | [发布说明](valkey9_release_notes_zh.md) |
 
 实施分支 `valkey9-codis-server` 自 `master`（停在导入提交 `3334c550`）切出；默认引擎切换随本分支整体合入主线。
 
-### 未闭环事项
+### 验证边界与部署约定
 
 1. **Linux 真机验证 A0–A8（功能与集成已登记，ENV-03）**：2026-12-04 已在 Linux（Ubuntu 22.04.5 x86_64，Go 1.27.4，jemalloc-5.3.0）完成全量脚本回归（`valkey/run_valkey_engine.py` 10/10、全量功能套件 105 passed / 1 既有 Linux flaky `TestACLDBUnboundUserSelectTakesEffect`、FE 远端直连 10/10），详见 [valkey9_codis_server_zh.md](validation/valkey9_codis_server_zh.md)。验证期间发现并修复两处真实缺陷：`slots_async.c` 异步迁移完成回调缺少 `enterExecutionUnit/exitExecutionUnit` + `postExecutionUnitOperations()` 触发 `blocked.c:431` 断言中止；`pkg/proxy/mapper.go` 未禁止 `HELLO` 导致新版 SDK 透传 `HELLO 3` 污染 RESP2 后端连接。**仍未跑**：A6 30 分钟长稳压测与性能基线（本轮按要求跳过性能测试）、跨机网络布局、`linux/arm64`。
-2. **验收后收尾（是否立即执行待负责人拍板）**：删除 `extern/redis-8.6.3/`、`make codis-server-redis8` 目标与 `config/redis8.conf`/`sentinel8.conf`、`--baseline redis8` gate 与 `scripts/redis8_local_validation.py`、`doc/redis8_codis_server_zh.md`/`redis8_validation_zh.md`；`third_party/rdb` 的 `REDIS` 魔数分支按契约保留与否再定；`ansible` role 目录/inventory 名与 `{{ workdir }}/redis_{{ port }}` pidfile 命名统一改 valkey。
+2. **部署命名**　Ansible 的角色、inventory 名和 pidfile 路径沿用既有部署约定。实际使用 Valkey 二进制和配置。
 3. **已知缺口（不阻塞验收）**：proxy 14 条命令的 `ForwardSync`/`ForwardSemiAsync` 两条迁移路径断言（A7 部分）；shake 的 sentinel/cluster 读取器、`PreferReplica`、diskless EOF 帧 sync（A8 部分）；standalone 守卫实际覆盖 22/25（`SLOTSHASHKEY`、`SLOTSRESTORE`、`SLOTSMGRT-EXEC-WRAPPER` 不报 `codis mode is disabled`，已在行为文档标注）；forkless 在 Codis 模式被拒（`bgiteration.c` 桶判定未修，不推荐）。
-4. 沙箱限制备注：`make gotest` 在本机沙箱因禁止绑定 loopback 无法整套通过，各包测试已分别运行通过；真机以 `make gotest` 整套为准。
 
 ## P1 引擎
 
@@ -261,7 +260,7 @@
 
 ### 下一步
 
-P2 已完成（见下节与进度总览）；Linux 真机 A0–A8 已于 ENV-03（2026-12-04）完成功能与集成登记，剩余动作是验收后收尾（`extern/redis-8.6.3/` 遗留树的删除时点待负责人决策）。
+P2 已完成，Linux 真机 A0–A8 已于 ENV-03（2026-12-04）完成功能与集成登记。后续收尾见下文。
 
 ## P2 Go 侧与工具链（已提交，见进度总览）
 
@@ -319,6 +318,12 @@ P2 已完成（见下节与进度总览）；Linux 真机 A0–A8 已于 ENV-03�
 - 顺带按契约 §7 从 proxy stream 表删除 `XCFGSET`、`XIDMPRECORD`（Valkey 9.2.1 无此命令；`XACKDEL`/`XDELEX` 仍存在，保留）。
 - 文档与代码的差异以代码为准并已标注：standalone 守卫实际覆盖 22/25（`SLOTSHASHKEY`、`SLOTSRESTORE`、`SLOTSMGRT-EXEC-WRAPPER` 不报 `codis mode is disabled`）；`PHSCAN`/`PHPATHSCAN` 为 `FlagMasterOnly`。
 
+## 验收后收尾（2026-12-12）
+
+- Redis 8 内嵌引擎已停用。保留 [旧扩展说明](redis8_codis_server_zh.md) 和 [旧验证记录](redis8_validation_zh.md) 供查阅，前文所列旧目标与路径均为实施时记录。
+- 验证入口统一使用 Valkey。副本读取测试使用本地 `bin/codis-server`，跨引擎迁移测试通过 `CODIS_TEST_REDIS_SERVER` 显式指定外部程序。保留离线 RDB v13 解析及相应样本。
+- 本地 macOS arm64 回归通过 `make build-all`、`make gotest`、本机完整包与不含服务端的包、半异步与同步迁移、RDB 分析及独立解析器测试。外部兼容版本的双向迁移与 Stream 限制见[数据迁移文档](data_migration_zh.md)。本轮结果不替代 ENV-03 的 Linux 验证。
+
 ## 验收表状态
 
 | 编号 | 状态 | 说明 |
@@ -332,5 +337,5 @@ P2 已完成（见下节与进度总览）；Linux 真机 A0–A8 已于 ENV-03�
 | A6 | **Linux 部分通过（ENV-03）** | `valkey-a6-iothreads-coexistence`：`io-threads 4`、`io_threads_active=1` 下并发 HTTP 导出 + RESP 读写 + 400 key 异步迁移 + PubSub 收发 0 错、`SLOTSCHECK` OK；30 分钟长稳压测本轮按要求跳过 |
 | A7 | **Linux 通过（ENV-03）** | `valkey-a7-proxy-valkey-commands`（14 条新命令路由与 slot 迁移回读、`MSETEX` 拒绝）通过；真机补充 `HELLO` 拒绝防止新版 SDK 污染 RESP2 后端连接；`ForwardSync`/`ForwardSemiAsync` 单测断言仍待补 |
 | A8 | **Linux 通过（功能，ENV-03）** | `valkey-a8-node-admission`（裸 Valkey 准入拒绝、`valkey_version=9.2.1`）与全量套件 `cluster`/`proxy`/`acl`/`qps`/`pitr`(`valkey-check-aof`)/`rdb`/`migration`(scan/rdb/sync)/`ha` + FE 远端直连全绿；shake sentinel/cluster 读取器、`PreferReplica`、diskless EOF 帧未验证 |
-| A9 | 进行中 | 文档索引与 Linux 验收记录 [valkey9_codis_server_zh.md](validation/valkey9_codis_server_zh.md) 已落盘；删除 `extern/redis-8.6.3/` 遗留树待负责人确认后执行 |
+| A9 | 2026-12-12 完成 | 旧引擎与专用构建、脚本入口已移除，历史文档已标记停用，当前入口见[发布说明](valkey9_release_notes_zh.md)。 |
 | A0–A8 真机 | **功能与集成已登记（ENV-03）** | 详见 [valkey9_codis_server_zh.md](validation/valkey9_codis_server_zh.md)；A6 30 分钟长稳压测、性能基线、`linux/arm64` 与多机跨网段待后续专项窗口 |

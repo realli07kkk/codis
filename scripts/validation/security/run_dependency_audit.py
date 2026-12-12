@@ -33,11 +33,7 @@ GOVULNCHECK_HINT = (
 
 NPM_REGISTRY = "https://registry.npmjs.org"
 
-# bin/codis-server must report the Valkey engine version; the marker pair
-# mirrors VERSION_MARKERS in scripts/validation/build/run_build_contract.py so
-# a leftover Redis 8 build cannot pass silently. The legacy Redis 8.6.3
-# baseline (``make codis-server-redis8``) is deliberately not audited here.
-VALKEY_VERSION = "9.2.1"
+VALKEY_VERSION = vlib.VALKEY_VERSION
 SERVER_VERSION_MARKERS = ("Valkey", "v={}".format(VALKEY_VERSION))
 
 NETWORK_ERROR_CODES = (

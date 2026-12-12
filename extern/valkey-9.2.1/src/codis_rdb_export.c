@@ -2,8 +2,7 @@
  * Codis: read-only HTTP export of the latest completed RDB file
  * (GET /codis/rdb/latest on the normal client port).
  *
- * Ported from the Redis 8 codis-server tree (src/codis_rdb_export.c) through
- * the Valkey 9.2 threading model:
+ * Valkey 9.2 threading model:
  *   - recognition is a per-connection state machine
  *     (client.codis_rdb_export_probe: UNDETERMINED -> EXPORT | NOT_EXPORT)
  *     that is decided once, on the connection's first request. The HTTP
@@ -27,9 +26,7 @@
  *     "%03d" RDB version written by rdbWriteHeader() (rdb.c), e.g.
  *     "VALKEY081" for RDB_VERSION 81 — not just a 5-byte prefix (D10).
  *
- * The HTTP bytes, the streaming protocol (status line, headers, Content-Length
- * body framing, Connection: close) and the token-bucket rate limit are
- * byte-for-byte identical to the Redis 8 implementation: the Codis dashboard
+ * The Codis dashboard
  * (pkg/topom/topom_rdb_analysis_remote_fetch.go) issues GET /codis/rdb/latest
  * with an X-Codis-RDB-Auth header and parses status code, Content-Length and
  * Content-Disposition verbatim.
@@ -200,8 +197,7 @@ static int codisRdbExportFindHeader(const char *headers, size_t len,
 }
 
 /* Codis: Valkey keeps time_independent_strcmp() static inside acl.c, so the
- * constant-time comparison is reproduced here verbatim (same semantics as the
- * Redis 8 acl.c helper used by the original patch). */
+ * constant-time comparison is reproduced here. */
 static int codisRdbExportTimeIndependentStrEqual(const char *a, const char *b, int len) {
     int diff = 0;
     for (int j = 0; j < len; j++) {
@@ -336,9 +332,7 @@ static sds codisRdbExportAppendHeaderFilename(sds out, const char *filename) {
 
 static void codisRdbExportAccountWritten(client *c, ssize_t nwritten) {
     if (nwritten <= 0) return;
-    /* Codis: the export write handler only runs on the main thread (the
-     * client is pinned), so the plain update used by the Valkey networking
-     * code replaces the Redis 8 atomicIncr(). */
+    /* 导出连接固定在主线程上，写回字节数沿用 Valkey 的普通计数更新。 */
     server.stat_net_output_bytes += nwritten;
     c->net_output_bytes += nwritten;
     c->last_interaction = server.unixtime;
@@ -538,8 +532,7 @@ static int codisRdbExportStartState(client *c, codisRdbExportState *state) {
     c->qb_pos = 0;
     c->qb_applied = 0;
 
-    /* Codis: no Redis 8 CLIENT_IO_READ_ENABLED io_flag exists on Valkey.
-     * Dropping the read handler stops the socket reads, and the active export
+    /* Codis: Dropping the read handler stops the socket reads, and the active export
      * state keeps the client out of IO-thread dispatch through
      * clientMustStayOnMainThread() (src/io_threads.c). */
     if (c->conn) connSetReadHandler(c->conn, NULL);
@@ -784,7 +777,6 @@ static void codisRdbExportResumeClient(client *c, codisRdbExportState *state,
         codisRdbExportAbort(c, "rate-limit resume failed");
 }
 
-/* Codis: Valkey's aeTimeProc returns long long (Redis 8 used int). */
 static long long codisRdbExportResumeTimeProc(struct aeEventLoop *eventLoop,
                                               long long id, void *clientData)
 {

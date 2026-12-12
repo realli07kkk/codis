@@ -438,7 +438,11 @@ python3 scripts/validation/migration/run_migration.py --cluster <cluster.json>
 
 ## 端到端验证
 
-`go test -count=1 ./pkg/topom -run TestDataMigrationRealWorker` 在临时目录构建 worker 并启动隔离的本地实例。需要已有的 `bin/codis-server`，跨引擎和 Redis 副本用例还需 `extern/redis-8.6.3/src/redis-server`，缺失时相应用例跳过。以下是早期 8.x 冒烟记录，耗时仅供参考。
+`go test -count=1 ./pkg/topom -run TestDataMigrationRealWorker` 在临时目录构建 worker 并启动隔离实例。先运行 `make codis-server`。常规用例（含副本读取）只依赖 `bin/codis-server`。
+
+跨引擎用例需要将 `CODIS_TEST_REDIS_SERVER` 设为外部 `redis-server` 可执行文件路径。未设置时跳过这四项，显式指定错误路径会失败。用例覆盖含字段过期时间的 Hash 和带消费组的 Stream。已在本地验证 Redis RDB v13（Stream 类型 26）与 Valkey v81 的双向 `scan`、`rdb`。Redis 8.12.0 生成的 Stream 类型 27 暂不支持，作为源时上述两种模式均会报错。
+
+以下是早期 8.x 冒烟记录，耗时仅供参考。
 
 - `scan`：standalone → standalone。
 - `standalone` → 2 分片 Codis 静态目标：5000 个 key 全部按 `crc32(hashTagOrKey) % 1024` 落到正确分片，0 误路由。

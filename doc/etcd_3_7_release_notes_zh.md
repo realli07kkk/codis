@@ -52,7 +52,7 @@
 | `ansible/` | **已适配** | 角色变量与模板改为 etcd 连接参数 |
 | `example/` | **已适配** | 示例配置与启动命令按新线再生 |
 | `deploy/Makefile` | **未动** | 按仓库约定本次未改 |
-| `scripts/validation/vlib.py`、`scripts/validation/env/*`（含 `setup_cluster.py`）、`scripts/redis8_local_validation.py` | **已适配** | 统一生成 etcd 3.7 连接配置（`--etcd-config` 连接文件 / 本地单成员 etcd / `--etcd-endpoints` 外部 etcd），不再写旧线 coordinator 配置；2026-11-28 macOS 本地冒烟通过（HEAD `bcfc31e9` + 未提交脚本改动，etcd 3.7.4 darwin-arm64 单成员）；Linux 真机已在 ENV-02（三成员 etcd A6）与 ENV-03（单成员套件全量回归）执行。脚本总表与运行记录见[真机整体功能回归手册](validation/functional_regression_zh.md)（§3 总表、§6.6、§6.7） |
+| `scripts/validation/vlib.py`、`scripts/validation/env/*`（含 `setup_cluster.py`）、`scripts/valkey9_local_validation.py` | **已适配** | 统一生成 etcd 3.7 连接配置（`--etcd-config` 连接文件 / 本地单成员 etcd / `--etcd-endpoints` 外部 etcd），不再写旧线 coordinator 配置；2026-11-28 macOS 本地冒烟通过（HEAD `bcfc31e9` + 未提交脚本改动，etcd 3.7.4 darwin-arm64 单成员）；Linux 真机已在 ENV-02（三成员 etcd A6）与 ENV-03（单成员套件全量回归）执行。脚本总表与运行记录见[真机整体功能回归手册](validation/functional_regression_zh.md)（§3 总表、§6.6、§6.7） |
 
 脚本已全部适配 etcd 3.7（不再生成旧线 coordinator 配置）；逐文件状态、一键套件与冒烟清单见[真机整体功能回归手册](validation/functional_regression_zh.md)：2026-11-28 macOS 冒烟通过后，Linux 真机已在 ENV-02（三成员 A6，2026-11-28）与 ENV-03（单成员全量套件，2026-12-04）执行，记录见该手册 §6.2、§6.6、§6.7。
 

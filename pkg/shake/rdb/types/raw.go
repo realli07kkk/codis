@@ -73,7 +73,7 @@ func ConsumeStream(rd io.Reader, typ byte) {
 	}
 }
 
-// ConsumeIDMP 返回 Redis 8.6 的附加信息能否无损省略。默认值见 Redis config.c。
+// ConsumeIDMP 判断 RDB v13 的 Stream IDMP 元数据能否无损省略。
 func ConsumeIDMP(rd io.Reader) bool {
 	duration, size := structure.ReadLength(rd), structure.ReadLength(rd)
 	producers := structure.ReadLength(rd)

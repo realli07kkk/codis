@@ -68,7 +68,7 @@ func (dec *Decoder) readStreamListPacks(version uint) (*model.StreamObject, erro
 	return stream, nil
 }
 
-// readStreamIDMP consumes Redis 8.6 RDB_TYPE_STREAM_LISTPACKS_4 metadata.
+// readStreamIDMP consumes RDB_TYPE_STREAM_LISTPACKS_4 metadata.
 // Format: duration, max_entries, num_producers, then per producer:
 // pid, count, and count * (iid, stream_id_ms, stream_id_seq), then
 // iids_added and iids_duplicates.

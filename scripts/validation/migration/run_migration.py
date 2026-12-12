@@ -195,7 +195,7 @@ class ExtraServer(object):
             ]
         vlib.render_redis_conf(self.conf, port, self.dir, extra=extra)
         if cluster_mode:
-            # codis-server (Redis 8) refuses to start otherwise:
+            # codis-server refuses to start otherwise:
             # "codis-enabled and cluster-enabled are mutually exclusive".
             text = self.conf.read_text(encoding="utf-8")
             self.conf.write_text(text.replace("codis-enabled yes", "codis-enabled no"), encoding="utf-8")

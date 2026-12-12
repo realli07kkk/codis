@@ -57,7 +57,7 @@ session_auth_bruteforce_enabled = false
 session_auth_bruteforce_max_failures = 5
 session_auth_bruteforce_lock_duration = "60s"
 
-# Enable Codis-managed Redis 8 ACL for client sessions. Disabled by default.
+# Enable Codis-managed Valkey ACL for client sessions. Disabled by default.
 codis_acl_enabled = false
 
 # Set backend service auth. Empty values keep using product_auth.

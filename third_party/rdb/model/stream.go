@@ -6,7 +6,7 @@ import "strconv"
 type StreamObject struct {
 	*BaseObject
 	// Version 2 means is RDB_TYPE_STREAM_LISTPACKS_2, 3 means is RDB_TYPE_STREAM_LISTPACKS_3,
-	// 4 means is RDB_TYPE_STREAM_LISTPACKS_4 (Redis 8.6).
+	// 4 means RDB_TYPE_STREAM_LISTPACKS_4 (RDB v13).
 	Version uint `json:"version,omitempty"`
 	// Entries stores messages in stream
 	Entries []*StreamEntry `json:"entries,omitempty"`
@@ -22,7 +22,7 @@ type StreamObject struct {
 	MaxDeletedId *StreamId `json:"maxDeletedId,omitempty"`
 	// AddedEntriesCount is count of elements added in all time. only valid in V2
 	AddedEntriesCount uint64 `json:"addedEntriesCount,omitempty"`
-	// IDMP metadata is present since RDB version 13 (Redis 8.6). IDMP entries
+	// IDMP metadata is present since RDB version 13. IDMP entries
 	// themselves are not needed for memory analysis and are skipped by the parser.
 	IDMPDuration   uint64 `json:"idmpDuration,omitempty"`
 	IDMPMaxEntries uint64 `json:"idmpMaxEntries,omitempty"`

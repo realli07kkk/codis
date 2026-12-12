@@ -69,9 +69,7 @@
 #include "dict.h"       /* Hash tables (old implementation) */
 #include "hashtable.h"  /* Hash tables (new implementation) */
 #include "kvstore.h"    /* Slot-based hash table */
-/* Codis: ordered (score, element) index used by the per-DB Codis tag index. Valkey 9
- * replaced zskiplists with the fbtree-backed OrderedIndex, so the Codis tag index
- * (a zskiplist in the Redis 8 patch) is built on it. */
+/* Codis 各 DB 的 tag 索引按 (score, element) 排序。 */
 #include "ordered_index.h"
 #include "adlist.h"     /* Linked lists */
 #include "zmalloc.h"    /* total memory usage aware version of malloc/free */
@@ -374,8 +372,7 @@ typedef enum blocking_type {
 
 /* Codis: per-DB async slot migration client state (src/slots_async.c). The
  * array lives in server.slotsmgrt_cached_clients and is allocated in
- * initServer() after server.db (never in initServerConfig()), exactly like
- * the Redis 8 tree. */
+ * initServer() after server.db (never in initServerConfig()). */
 #define CLIENT_SLOTSMGRT_ASYNC_CACHED_CLIENT (1 << 0) /* Outbound migration client. */
 #define CLIENT_SLOTSMGRT_ASYNC_NORMAL_CLIENT (1 << 1) /* User client fenced in ac->blocked_list. */
 /* Codis: a fence queue waiter queued by SLOTSMGRTONE/TAGONE/SLOT/TAGSLOT-ASYNC
@@ -2487,9 +2484,7 @@ struct valkeyServer {
     unsigned int watching_clients; /* # of clients are watching keys */
     /* Cluster */
     int cluster_enabled;                                   /* Is cluster enabled? */
-    /* Codis: codis-* config surface ported from the Redis 8 codis-server patch.
-     * Names, defaults and flags match Redis 8. codis_enabled and
-     * cluster_enabled are mutually exclusive (checked at config load). */
+    /* 加载配置时检查 codis_enabled 与 cluster_enabled 互斥。 */
     int codis_enabled;                                     /* Is Codis 1024-slot mode enabled? */
     int codis_rdb_export_enabled;                          /* Is Codis RDB HTTP export enabled? */
     char *codis_rdb_export_auth;                           /* Auth token for Codis RDB HTTP export */
@@ -3949,7 +3944,7 @@ void createDumpPayload(rio *payload, robj *o, robj *key, int dbid);
 int verifyDumpPayload(unsigned char *p, size_t len, uint16_t *rdbver_ptr);
 
 /* Codis SLOTS* commands (src/slots.c). Names, arities, flags, ACL categories
- * and reply shapes come from src/commands/slots*.json, like the Redis 8 tree. */
+ * and reply shapes come from src/commands/slots*.json. */
 void slotscheckCommand(client *c);
 void slotsdelCommand(client *c);
 void slotsscanCommand(client *c);
@@ -4017,9 +4012,8 @@ int codisMigrationPending(serverDb *db, robj *key);
 int codisSetMigrationPending(serverDb *db, robj *key, const char *target);
 
 /* Codis: HTTP RDB export of the latest completed RDB file (dbfilename) on the
- * normal client port (src/codis_rdb_export.c). Request/response bytes are
- * identical to the Redis 8 codis-server patch (D10 magic check aside): the
- * dashboard fetch (pkg/topom/topom_rdb_analysis_remote_fetch.go) issues
+ * normal client port (src/codis_rdb_export.c). The dashboard fetch
+ * (pkg/topom/topom_rdb_analysis_remote_fetch.go) issues
  * GET /codis/rdb/latest with an X-Codis-RDB-Auth header and expects
  * 200/403/404 with Connection: close. */
 #define CODIS_RDB_EXPORT_NOT_HTTP 0  /* Input is not the export request. */

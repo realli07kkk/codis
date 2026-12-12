@@ -1,8 +1,8 @@
-# Codis Server（内嵌 Redis 8）扩展
+# Codis Server 内嵌 Redis 8 扩展（已停用）
 
-> 当前引擎文档为 [valkey_codis_server_zh.md](valkey_codis_server_zh.md)；本文描述 `make codis-server-redis8` 产出的 Redis 8 遗留基线。Linux 真机 A0–A8 已于 ENV-03（2026-12-04）登记完成，该树与目标的删除时点由负责人决策。
+> **历史文档，2026-12-12 已停用。** 仓库已移除 Redis 8 源码、构建目标、配置和验证入口。下文中的路径和命令仅供查阅旧版本。当前引擎见 [Valkey 9.2.1 Codis Server](valkey_codis_server_zh.md)。
 
-`make codis-server-redis8` 从 `extern/redis-8.6.3` 构建内嵌 Redis 8，产物是切换期的行为基准，不是当前默认的 `bin/codis-server`（默认已切换为 Valkey 9.2.1）。配置 `codis-enabled yes` 后 Redis 8 进入 Codis 1024 slot 模式，本文描述该模式下的配置、slot 模型、扩展命令、tag 索引、RDB HTTP 导出和内部实现约束。历史背景：项目早期曾使用 Redis 3.2 内核，相关支持已移除；Redis 8 只是遗留基线。
+切换期间，内嵌 Redis 8 用作行为基准。配置 `codis-enabled yes` 后，服务进入 Codis 1024 slot 模式。本文记录当时的配置、slot 模型、扩展命令、tag 索引、RDB HTTP 导出和内部实现约束。
 
 ## 启用与配置
 

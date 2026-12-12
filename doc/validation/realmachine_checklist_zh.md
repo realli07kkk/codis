@@ -18,7 +18,7 @@
 
 | 能力域 | 未验证范围 | 验证脚本 | 依赖 | 对应契约 / 文档 |
 |---|---|---|---|---|
-| **Valkey 9.2.1 引擎专项（A0–A8）** | `extern/valkey-9.2.1` 无旧 Tcl 套件，原 gate 会跳过 `tcl-codis`。新脚本补齐 10 个 case：A0 配置与互斥守卫、A1 1000-key `SLOTSHASHKEY` 对拍 + DB15 + `SWAPDB`/`RELOAD` + `repl-diskless-load swapdb` 全量同步、A2 同步迁移与 `EXEC-WRAPPER`(-1/0/2)、A3 异步迁移 + `-DUMP` + key-aware 围栏(1/2) + ACK 中断保源、A4 `SLOTSRESTORE` 7 种类型（含 HFE / `btree` zset / Path Hash）与 AOF 绝对 TTL、A5 `VALKEY081` 导出限速与混合 v81 RDB 分析、A6 `io-threads 4` 功能并发共存、A7 Proxy 14 条 Valkey 新命令与 `MSETEX` 拒绝、A8 裸 Valkey 准入拒绝与 `valkey_version` 展示 | `scripts/validation/valkey/run_valkey_engine.py`（**本次补齐**） | `redis>=5.0`（Python SDK） | [valkey_codis_server_zh.md](../valkey_codis_server_zh.md)、[valkey9_codis_server_contract_zh.md](../valkey9_codis_server_contract_zh.md) |
+| **Valkey 9.2.1 引擎专项（A0–A8）** | ENV-03 当时覆盖 10 个 case：A0 配置与互斥守卫、A1 1000-key `SLOTSHASHKEY` 对拍 + DB15 + `SWAPDB`/`RELOAD` + `repl-diskless-load swapdb` 全量同步、A2 同步迁移与 `EXEC-WRAPPER`(-1/0/2)、A3 异步迁移 + `-DUMP` + key-aware 围栏(1/2) + ACK 中断保源、A4 `SLOTSRESTORE` 7 种类型（含 HFE / `btree` zset / Path Hash）与 AOF 绝对 TTL、A5 `VALKEY081` 导出限速与混合 v81 RDB 分析、A6 `io-threads 4` 功能并发共存、A7 Proxy 14 条 Valkey 新命令与 `MSETEX` 拒绝、A8 裸 Valkey 准入拒绝与 `valkey_version` 展示 | `scripts/validation/valkey/run_valkey_engine.py`（**本次补齐**） | `redis>=5.0`（Python SDK） | [valkey_codis_server_zh.md](../valkey_codis_server_zh.md)、[valkey9_codis_server_contract_zh.md](../valkey9_codis_server_contract_zh.md) |
 | **Proxy 命令镜像（Mirror 一期）** | `proxy.toml` 静态配置镜像从未上真机。新脚本覆盖 6 个 case：未启用隐身 + 自回环启动拒绝 + `mirror_password` 脱敏、`mode=write`+`trigger=success`+AUTH+多 DB 零丢失基线与 `ResetStats`、denylist/本地拒绝/`WRONGTYPE`（`success` vs `dispatch`）/`mode=all`+热 key 缓存过滤、`SIGKILL` 故障隔离与陈旧队列排空/重连、`SIGSTOP` 背压丢弃与 `mirror_io_timeout`、`codis_acl_enabled` 下 `NOPERM` 不镜像与 `ForcedDB` 路由 | `scripts/validation/mirror/run_mirror.py`（**本次补齐**） | `redis>=5.0`（Python SDK） | [proxy_mirror_zh.md](../proxy_mirror_zh.md)、[proxy_mirror_design_zh.md](../proxy_mirror_design_zh.md) |
 
 ### 1.2 P1：既有能力在 Valkey 9.2.1 + etcd 3.7 主线上的全量复验（同时清零索引中"未验证 / 待确认"项）
@@ -26,7 +26,7 @@
 | 能力域 | 原索引状态 | 本次复验重点 | 验证脚本 / 用例 |
 |---|---|---|---|
 | 构建、CLI 契约与 Go 现代化改造 | 未验证（Go 现代化未签收） | Linux 原生 `make build-all`（cgo/jemalloc、工作树零污染）、Valkey 9.2.1 二进制版本、`--default-config` 逐行一致、旧 coordinator 选项拒绝、host 平台 `build-no-redis-platform` | `build/run_build_contract.py` |
-| Valkey 功能 Gate | 未验证（仅 macOS 预检） | `make gotest`（Linux 全量单测）、Valkey 产物检查、`e2e-local`（semi-async + sync） | `redis8/run_functional_gate.py --gate valkey` |
+| Valkey 功能 Gate | 未验证（仅 macOS 预检） | `make gotest`（Linux 全量单测）、Valkey 产物检查、`e2e-local`（semi-async + sync） | `valkey/run_functional_gate.py` |
 | 依赖与供应链安全 | 需在当前 HEAD 复验 | `govulncheck`、`go build`/`go test`、`npm audit`（官方源）、Redis 3 移除断言、Valkey 9.2.1 断言 | `security/run_dependency_audit.py` |
 | 集群基础功能 | 仅 Redis 8 跑过 | 拓扑视图、hash tag/多库路由、单 slot 与 32-slot 范围迁移（带持续负载）、rebalance、proxy 在线注册与重上线（Valkey 9.2.1 后端） | `cluster/run_cluster_functions.py` |
 | Proxy 能力 5 项 | 索引仍标"待确认" | `CLUSTER NODES`(all/self/disabled)、`CLIENT LIST`、Stream 路由、热 key 缓存 + 跨 proxy 广播失效、AUTH 防暴力破解 | `proxy/run_proxy_functions.py` |
@@ -43,7 +43,6 @@
 | 项 | 说明 | 命令 / 方式 |
 |---|---|---|
 | 完整平台发布目录（`linux/amd64`） | 校验含 `codis-server` 的完整发布打包目录结构（`build` 步骤默认只跑 `build-no-redis-platform`） | `make build-platform-artifact`（若有 `linux/arm64` 机器再另验 arm64） |
-| 遗留基线对照（仅排障需要） | 仅当 Valkey 某项行为需与 Redis 8.6.3 对比时再执行，不作为主线必需项 | `make codis-server-redis8 && python3 scripts/validation/redis8/run_functional_gate.py --baseline redis8` |
 | 多机跨网段布局 | 现有脚本均为单机集群；若本次只有 1 台 Linux 机，多机部署/跨机网络迁移在结论中标注为"单机覆盖，多机未测" | 手工或后续多机窗口 |
 
 ---
@@ -86,11 +85,11 @@ PATH="$HOME/go/bin:$PATH" python3 scripts/validation/suite/run_suite.py --skip b
 |---:|---|---|---|---|
 | 1 | `env-host` | `env/collect_env.py` | 采集 Linux 主机 8 类环境字段 | `passed` |
 | 2 | `build` | `build/run_build_contract.py` | `make build-all`（jemalloc/cgo）、版本断言、默认配置逐行一致、CLI 契约、host no-redis 产物 | `passed`（7/0/0/1） |
-| 3 | `gate` | `redis8/run_functional_gate.py --gate valkey` | `make gotest` + Valkey 产物检查 + `e2e-local`（semi-async / sync）；`tcl-codis` 预期跳过且不降级 | `passed`（3/0/0/2） |
+| 3 | `gate` | `valkey/run_functional_gate.py` | `make gotest`、Valkey 产物检查与 `e2e-local`（semi-async / sync） | `passed`（3/0/0/1，套件已构建） |
 | 4 | `security` | `security/run_dependency_audit.py` | `govulncheck`、`go build`/`test`、`npm audit`（官方源）、Redis 3 移除、Valkey 9.2.1 断言 | `passed`（6/0/0/0） |
 | 5 | `setup` | `env/setup_cluster.py` | 本地单成员 etcd 3.7 拉起 2 group × (1 master + 1 replica)、2 proxy、FE | `passed` |
 | 6 | `env-cluster` | `env/collect_env.py --cluster ...` | 采集集群运行配置与 etcd 状态 | `passed` |
-| 7 | **`valkey`** | **`valkey/run_valkey_engine.py`** | **Valkey 9.2.1 引擎专项验收 A0–A8（10 个 case）** | **`passed`（10/0/0/0）** |
+| 7 | **`valkey`** | **`valkey/run_valkey_engine.py`** | **Valkey 9.2.1 引擎专项验收 A0–A8（11 个 case）** | **`passed`（11/0/0/0）** |
 | 8 | `cluster` | `cluster/run_cluster_functions.py` | 拓扑 / 路由 / 单 slot 与 32-slot 带负载迁移 / rebalance / 在线注册 | `passed`（8/0/0/0） |
 | 9 | `proxy` | `proxy/run_proxy_functions.py` | `CLUSTER NODES` / `CLIENT LIST` / Stream / 热 key 广播 / AUTH 防暴破 | `passed`（7/0/0/0） |
 | 10 | `acl` | `acl/run_acl.py` | Codis ACL 全流程（18 case，起始 revision=0） | `passed`（18/0/0/0） |
@@ -153,4 +152,4 @@ ls -la bin/linux-amd64/
 2. **新建** `doc/validation/proxy_mirror_zh.md`：记录 `run_mirror.py` 6 个 case 结果与证据路径（注明延迟对比未执行）。
 3. **更新** [doc/validation/README.md](README.md)：登记新 ENV 编号；把 Valkey A0–A8、Proxy 命令镜像一期、数据迁移控制台、Go 现代化改造、Proxy 能力 5 项、`codis-ha` 的状态改为实测结果并挂上详细文档链接。
 4. **更新** [doc/validation/functional_regression_zh.md](functional_regression_zh.md) 第 6 节：追加本次 Linux 套件 Markdown 表格与远端 Playwright 结果。
-5. **更新** [doc/valkey9_implementation_record_zh.md](../valkey9_implementation_record_zh.md)：回填「验收表状态」A0–A8；确认 A0–A8（含后续是否补长稳）满足条件后，方可进入删除 `extern/redis-8.6.3/` 的 P3 验收后收尾。
+5. 在[实施记录](../valkey9_implementation_record_zh.md)回填 A0–A8 验收状态。Redis 8 内嵌引擎已于 2026-12-12 停用。

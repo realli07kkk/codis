@@ -26,8 +26,7 @@ void lazyfreeFreeDatabase(void *args[]) {
     kvstore *da1 = args[0];
     kvstore *da2 = args[1];
     kvstore *da3 = args[2];
-    /* Codis: the discarded DB's tag index is freed off the main thread, like
-     * the Redis 8 patch did. */
+    /* Codis: the discarded DB's tag index is freed off the main thread. */
     codisTagIndexFree((OrderedIndex *)args[3]);
 
     size_t numkeys = kvstoreSize(da1);

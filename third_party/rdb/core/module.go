@@ -113,7 +113,7 @@ func moduleTypeEncVersionByID(moduleId uint64) uint64 {
 	return moduleId & 1023
 }
 
-// skipKeyMetadata skips Redis 8 RDB_OPCODE_KEY_META payloads. The payload is:
+// skipKeyMetadata skips Redis RDB_OPCODE_KEY_META payloads. The payload is:
 // num_classes, then for each class a 4-byte CLASS_SPEC followed by a module
 // value terminated by RDB_MODULE_OPCODE_EOF. RDB analysis does not need module
 // metadata, but must consume it before the actual object type.

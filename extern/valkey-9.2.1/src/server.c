@@ -3191,7 +3191,7 @@ void initServer(void) {
     /* Codis: per-DB async migration state used by the SLOTSMGRT*-ASYNC*
      * family and the key-aware SLOTSMGRT-EXEC-WRAPPER fence. Allocated here,
      * after server.db and server.dbnum are final, and never in
-     * initServerConfig() (same placement as the Redis 8 tree). */
+     * initServerConfig(). */
     server.slotsmgrt_cached_clients = zcalloc(sizeof(slotsmgrtAsyncClient) * server.dbnum);
 
     /* Set object metadata size before creating any database key objects */

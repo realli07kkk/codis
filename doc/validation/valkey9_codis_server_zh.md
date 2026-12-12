@@ -93,4 +93,4 @@ make build-platform-artifact && ls -la bin/linux-amd64/
 - **性能基线与 A6 30 分钟长稳压测**：本次按要求未执行（`perf/run_benchmark.py` 跳过、A6 仅验证 `io-threads 4` 功能并发共存）。
 - **既有 Linux flaky 单测**：`pkg/proxy` `TestACLDBUnboundUserSelectTakesEffect` 在 Linux 上纯 HEAD 与修复树均呈 7/10 通过率，建议单开 issue 修复测试状态残留。
 - **单机与架构边界**：本次仅在单机 `linux/amd64` 上验证；`linux/arm64` 交叉/原生发布构建、多机跨网段迁移以及 RedisShake 的 sentinel/cluster 读取器、`PreferReplica`、diskless EOF 帧未在真机覆盖。
-- **遗留 Redis 8 基线清理**：功能验收 A0–A8 已在 Linux 登记完成；是否保留 `extern/redis-8.6.3/` 至补完 A6 长稳/性能基线后再删，由负责人决策。
+- **2026-12-12 补记**　Redis 8 源码与构建入口已移除，当前功能验证入口为 `scripts/validation/valkey/run_functional_gate.py`。上表沿用 ENV-03 执行时的脚本名与结果。

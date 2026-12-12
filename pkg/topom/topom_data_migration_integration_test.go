@@ -85,7 +85,7 @@ func TestDataMigrationRealWorker(t *testing.T) {
 		t.Skip("真实 worker 需要临时 Redis 进程")
 	}
 	valkey := "../../bin/codis-server"
-	legacy := "../../extern/redis-8.6.3/src/redis-server"
+	externalRedis := os.Getenv("CODIS_TEST_REDIS_SERVER")
 	if _, err := os.Stat(valkey); err != nil {
 		t.Skip("make codis-server to enable migration integration tests")
 	}
@@ -350,13 +350,10 @@ func TestDataMigrationRealWorker(t *testing.T) {
 			t.Fatalf("source FLUSHDB spread to another shard: %s", j.ConsoleTail)
 		}
 	})
-	t.Run("prefer-redis-replica", func(t *testing.T) {
-		if _, err := os.Stat(legacy); err != nil {
-			t.Skip("legacy Redis engine not built")
-		}
-		s := startMigrationRedis(t, legacy)
+	t.Run("prefer-replica", func(t *testing.T) {
+		s := startMigrationRedis(t, valkey)
 		host, port, _ := net.SplitHostPort(s.addr)
-		replica := startMigrationRedis(t, legacy, "--replicaof", host, port)
+		replica := startMigrationRedis(t, valkey, "--replicaof", host, port)
 		d := startMigrationRedis(t, valkey)
 		m := manager(t)
 		s.do("SET", "copy", "v")
@@ -365,7 +362,7 @@ func TestDataMigrationRealWorker(t *testing.T) {
 		req.Source.PreferReplica = true
 		end(t, m, create(t, m, req), DataMigrationStateSucceeded)
 		if d.get("copy") != "v" || !strings.Contains(fmt.Sprint(replica.do("INFO", "commandstats")), "cmdstat_dump:") {
-			t.Fatal("SCAN did not use Redis replica")
+			t.Fatal("SCAN did not use the replica")
 		}
 		req.Mode = "sync"
 		id := create(t, m, req)
@@ -415,10 +412,10 @@ func TestDataMigrationRealWorker(t *testing.T) {
 		})
 		for _, fromRedis := range []bool{false, true} {
 			t.Run(fmt.Sprintf("cross-%s-redis-source-%t", mode, fromRedis), func(t *testing.T) {
-				if _, err := os.Stat(legacy); err != nil {
-					t.Skip("legacy Redis engine not built")
+				if externalRedis == "" {
+					t.Skip("设置 CODIS_TEST_REDIS_SERVER 指向外部 redis-server 可执行文件以测试跨引擎迁移")
 				}
-				a, b := valkey, legacy
+				a, b := valkey, externalRedis
 				if fromRedis {
 					a, b = b, a
 				}

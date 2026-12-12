@@ -72,7 +72,7 @@ func (s *Topom) admitValkeyCodisServer(pool *redis.Pool, addr string, force bool
 
 // checkSlotActionServers applies the admission check to the source and target
 // master of a slot migration, so a node that never passed group admission (for
-// example a leftover Redis 8 entry in the coordinator store) cannot enter a
+// example a stale server entry in the coordinator store) cannot enter a
 // replication, HA or migration flow. force is set by SlotActionPrepare, which
 // must validate in real time; the migration loop passes false to reuse a warm
 // verdict. Callers must not hold Topom.mu.

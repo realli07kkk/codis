@@ -53,12 +53,12 @@ const (
 	// Note: type 22 and 23 have different meanings in Valkey:
 	//   - Valkey 9.0: 22 = RDB_TYPE_HASH_2 (field, value, 8-byte ms expiry)
 	//   - Valkey 9.2: 23 = RDB_TYPE_PATH_HASH (path hash)
-	// Redis 8.0/7.4 rc reuse those codes for hash metadata variants.
+	// Redis RDBs reuse those codes for hash metadata variants.
 	// See: https://github.com/redis/redis/pull/13391
 	rdbTypeHashWithExpiry22 = 22
 	rdbTypeHashWithExpiry23 = 23 // Valkey: RDB_TYPE_PATH_HASH, Redis: RDB_TYPE_HASH_LISTPACK_EX_PRE_GA
 	rdbTypeHashWithExpiry24 = 24 // Redis: RDB_TYPE_HASH_METADATA
-	rdbTypeStreamListpacks4 = 26 // Redis 8.6 Stream，末尾带 IDMP
+	rdbTypeStreamListpacks4 = 26 // RDB v13 Stream，末尾带 IDMP
 	rdbTypeHashWithExpiry25 = 25 // Redis: RDB_TYPE_HASH_LISTPACK_EX
 
 	moduleTypeNameCharSet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"

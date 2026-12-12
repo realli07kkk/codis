@@ -1,22 +1,11 @@
 /* ==========================================================================
  * Codis: asynchronous slot migration family.
  *
- * Ported from the Redis 8 codis-server tree (src/slots_async.c) through the
- * Valkey 9 object/kvstore API:
- *   - outbound connections use the connection API (connCreate() +
- *     connConnect()), the Redis 8 anet path does not exist (D7);
- *   - fenced user clients block through the Valkey blocked.c machinery
- *     (BLOCKED_SLOTSMGRT) instead of the Redis 8 client flags (D12);
- *   - clients taking part in a migration are pinned to the main thread via
- *     clientMustStayOnMainThread() in io_threads.c (D9);
- *   - keyspace access goes through objectGetVal()/objectGetKey() and the
- *     per-slot kvstore hashtables; the tag walk uses the batch-2
- *     OrderedIndex instead of the Redis 8 zskiplist;
- *   - SLOTSRESTORE-ASYNC reuses the batch-3 absolute-expiry propagation
- *     (codisSlotsrestorePropagateItem(), src/slots.c).
- *
- * Command names, arities and reply shapes match the Redis 8 tree: the Codis proxy/dashboard
- * (pkg/utils/redis/client.go, pkg/topom/topom_slots.go) parses them verbatim.
+ * 迁移连接由 connCreate() / connConnect() 创建，clientMustStayOnMainThread()
+ * 将迁移相关客户端固定在主线程。围栏通过 BLOCKED_SLOTSMGRT 阻塞客户端。
+ * 按 slot 读取 kvstore，按 tag 遍历 OrderedIndex。异步恢复与同步恢复共用
+ * codisSlotsrestorePropagateItem()，传播绝对过期时间。
+ * pkg/utils/redis/client.go 和 pkg/topom/topom_slots.go 依赖命令参数和回复结构。
  *
  * Codis: the source side of the migration connection is NOT a command
  * client. The cached outbound client never reaches processCommand(): its
@@ -147,7 +136,7 @@ static void batchedObjectIteratorAddTagged(serverDb *db, batchedObjectIterator *
     orderedIndexResetIterator(&iter);
 }
 
-/* Codis: the fence check is tag-aware (Redis 8 slots_async.c semantics) — a
+/* Codis: the fence check is tag-aware. A
  * key is part of the batch when it is batched itself or shares the hash tag
  * of a batched key. */
 static int batchedObjectIteratorContains(batchedObjectIterator *it, robj *key) {
@@ -871,8 +860,7 @@ static int slotsmgrtAsyncParseSlot(client *c, robj *obj, int *slot) {
     return C_OK;
 }
 
-/* Codis: pick the first numkeys keys of a slot from its kvstore hashtable
- * (the Redis 8 tree walked the same per-slot dict). */
+/* Codis: pick the first numkeys keys of a slot from its kvstore hashtable. */
 static void slotsmgrtAsyncCollectSlotKeys(serverDb *db, batchedObjectIterator *it, int slot,
                                           long long numkeys, int usetag)
 {
@@ -1275,8 +1263,7 @@ void slotsmgrtAsyncStatusCommand(client *c) {
 /* SLOTSMGRT-EXEC-WRAPPER hash-key command [args...] lives in src/slots.c;
  * its status-1 fence consults codisAsyncMigrationInProgress() above. */
 
-/* Codis: per-DB timeout sweep, called from serverCron() every second like
- * the Redis 8 tree (together with the sync family's slotsmgrt_cleanup()). */
+/* Codis: per-DB timeout sweep, called from serverCron() every second. */
 void slotsmgrtAsyncCleanup(void) {
     if (server.slotsmgrt_cached_clients == NULL) return;
     for (int i = 0; i < server.dbnum; i++) {
@@ -1567,8 +1554,7 @@ void slotsrestoreAsyncSelectCommand(client *c) {
 }
 
 /* Codis: delete the delivered source keys and propagate the removal as one
- * DEL so the replica and the AOF replay the same deletion (Redis 8
- * semantics; the sync family's codisSlotsmgrtRemoveKeys() does the same). */
+ * DEL so the replica and the AOF replay the same deletion, as in codisSlotsmgrtRemoveKeys(). */
 static void slotsmgrtAsyncDeleteSourceKeys(client *c, batchedObjectIterator *it) {
     unsigned long keycount = listLength(it->removed_keys);
     robj **propargv = keycount ? zmalloc(sizeof(robj *) * (keycount + 1)) : NULL;

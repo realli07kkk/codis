@@ -129,22 +129,22 @@ Stream 支持是 proxy 的**受控路由子集**：命令属性写进 `pkg/proxy
 - 被拒绝的请求由 proxy 直接返回 Redis error，不转发到任何后端 slot，也不关闭连接。
 - `XGROUP HELP`、`XINFO HELP` 和未知 Stream 子命令返回 `ERR unsupported Stream subcommand for '<cmd>'`，不为静态 help 文本随机挑一个后端。
 - Stream 支持不改变 `MULTI` / `EXEC`、`EVAL` / `EVALSHA`、`SCRIPT`、pub/sub、Redis Cluster 和 Codis 迁移命令的既有 allow/deny 策略，不扩大危险命令面。
-- 后端必须是 Redis 8 Codis Server；其他旧版后端不在支持范围，proxy 不伪造成功响应。
+- 后端需使用基于 Valkey 9.2.1 的 Codis Server。
 
 ## 已知路由缺口
 
-`opTable` 是手写命令表，没有消费 Redis 8 的 command metadata。未命中时 `getOpInfo` 返回大写命令名和 `FlagMayWrite`，`getHashKey` 默认把第 1 参数当 key。这个 fallback 决定了剩余缺口：key 恰好在第 1 参数的命令“看起来能用”，但读写语义、缓存失效和运维统计失真；key 不在第 1 参数或带 keynum 的命令会错路由。
+`opTable` 是手写命令表，没有使用 Valkey 的命令元数据。未命中时 `getOpInfo` 返回大写命令名和 `FlagMayWrite`，`getHashKey` 默认把第 1 参数当 key。这个 fallback 决定了剩余缺口：key 恰好在第 1 参数的命令“看起来能用”，但读写语义、缓存失效和运维统计失真；key 不在第 1 参数或带 keynum 的命令会错路由。
 
 | 能力 | 现状 | 影响 |
 | --- | --- | --- |
 | Vector Set（`VADD`、`VSIM`、`VCARD`、`VDIM` 等） | 中风险：未进入 `opTable` | key 基本在第 1 参数，slot 通常正确；但 `VSIM` / `VCARD` / `VDIM` 等只读命令被当成 `FlagMayWrite`，不能走 replica 读，启用热 key 缓存时会触发 DB 级保守清理 |
-| Redis Stack 模块（RedisJSON / RedisBloom / RedisTimeSeries / RediSearch） | 默认不构建：`Makefile` 构建 `codis-server` 时未打开 `BUILD_WITH_MODULES`；proxy 也没有模块 key-spec 支持 | 启用后模块命令按未知命令处理，只有 key 恰好在第 1 参数时才碰巧正确；模块命令自带的 key spec 不会被消费 |
+| Redis Stack 模块（RedisJSON / RedisBloom / RedisTimeSeries / RediSearch） | 当前构建不包含这些模块，proxy 也没有模块 key-spec 支持 | 启用后模块命令按未知命令处理，只有 key 恰好在第 1 参数时才碰巧正确；模块命令自带的 key spec 不会被消费 |
 | Hash field expiration 及 Hash 新命令（`HEXPIRE`、`HPEXPIRE`、`HTTL`、`HGETEX`、`HSETEX`） | 属“现有数据结构的新命令未同步” | key 在第 1 参数，路由大体可用，但读写 flag 不准：写命令被当成 `FlagMayWrite`，缓存失效退化为 DB 级保守清理 |
 | 其他多 key / keynum 新命令（`LMPOP`、`ZMPOP`、`SINTERCARD`、`ZINTER`、`ZDIFF`、`ZRANGESTORE` 等） | 未进入 `opTable` | 第 1 参数常是 key 数量或目标 key，可能错路由；多 key 形态既不做同 slot 校验，也不拆分或合并 |
 
 Stream 缺口已修复：Stream 命令不再走未知命令 fallback，而由上文“Stream 命令”的受控子集覆盖——`XGROUP` / `XINFO` 按子命令后的 stream key 路由、`XREAD` / `XREADGROUP` 解析 `STREAMS`、阻塞与跨 hash tag 请求被拒绝。仍未覆盖的是 Vector Set、Stack 模块以及 Hash/多 key 新命令。
 
-这些缺口统一的收敛方向是补齐 Redis 8 command metadata 或等价的受控 key spec，而不是把未知命令 fallback 当作正式支持。当前没有逐个打开这些命令的配置开关，也没有模块 key-spec 的动态加载机制。
+这些命令需要补齐命令元数据或等价的受控 key spec 后才能正式支持。当前没有逐个打开这些命令的配置开关，也没有模块 key-spec 的动态加载机制。
 
 ## 真机验证脚本
 

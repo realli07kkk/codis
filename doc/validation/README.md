@@ -6,10 +6,10 @@
 
 ## 口径
 
-- **真机**指 Linux 真实部署环境（云 ECS 或等价的物理机/虚拟机），不是 macOS 本机。macOS 上的单测、`make gotest`、`scripts/redis8_local_validation.py` e2e、Playwright headless 都只算本地回归，不计入真机验证。
+- **真机**指 Linux 真实部署环境（云 ECS 或等价的物理机/虚拟机），不是 macOS 本机。macOS 上的单测、`make gotest`、`scripts/valkey9_local_validation.py` e2e、Playwright headless 都只算本地回归，不计入真机验证。
 - 真机结论只对**执行时的 HEAD** 负责。之后新增的提交不继承旧结论：改动到已通过能力的代码时，状态回到"待确认"，或在备注里注明"基于 HEAD xxx 验证"。
-- 真机报告、日志和截图保存在本地 `.runtime/`（`.gitignore` 忽略，不入库）；入库的只有本目录的文档。引用 `.runtime/` 路径时注明是本地证据。脚本默认把工作目录与 evidence JSON 放在 `.runtime/realmachine/` 下：集群工作目录是 `<run-id>/`，evidence 是 `<脚本名>-<run-id>.json`（gate 类为 `redis8-gate-` / `security-audit-`）。
-- 环境销毁后不可复现，所以每次真机验证都必须在详细文档里写清环境字段（参见 `../redis8_validation_zh.md` 的"必须记录的环境字段"）。
+- 真机报告、日志和截图保存在本地 `.runtime/`（`.gitignore` 忽略，不入库）；入库的只有本目录的文档。引用 `.runtime/` 路径时注明是本地证据。脚本默认把工作目录与 evidence JSON 放在 `.runtime/realmachine/` 下：集群工作目录是 `<run-id>/`，evidence 是 `<脚本名>-<run-id>.json`（gate 类为 `valkey-gate-` / `security-audit-`）。
+- 环境销毁后不可复现，所以每次真机验证都必须在详细文档里写清环境字段（字段见[验证脚本索引](../../scripts/validation/README.md)中的 `env/collect_env.py` 说明）。
 
 ## 状态定义
 
@@ -101,7 +101,7 @@
 | A7 Proxy | 14 条 Valkey 命令路由、`MSETEX` 与 `HELLO` 拒绝 | **已通过（ENV-03）** | `valkey-a7-proxy-valkey-commands`（14 条新命令落点与 slot 迁移回读、`MSETEX` 拒绝）；新增 `HELLO` 拒绝防止新版 SDK 污染 RESP2 后端连接 | `ForwardSync`/`ForwardSemiAsync` 迁移路径单测断言待补 | 同上 |
 | A8 Go 组件集成 | 准入、迁移前校验、HA、PITR、ACL、数据迁移控制台、RedisShake | **已通过（功能，ENV-03）** | `valkey-a8-node-admission`（裸 Valkey 准入拒绝、`valkey_version=9.2.1`）、全量套件 `cluster`/`proxy`/`acl`/`qps`/`pitr`(`valkey-check-aof`)/`rdb`/`migration`(scan/rdb/sync)/`ha` 全绿、FE 远端直连 10/10 | shake sentinel/cluster 读取器、`PreferReplica`、diskless EOF 帧；`TestACLDBUnboundUserSelectTakesEffect` 既有 Linux flaky | 同上 |
 
-A0–A8 功能与集成面已在 ENV-03 登记完成（见 [valkey9_codis_server_zh.md](valkey9_codis_server_zh.md)）；A6 30 分钟长稳与性能基线按要求延后，`make codis-server-redis8` 与 `extern/redis-8.6.3/` 是否清理交由负责人确认。
+A0–A8 功能与集成面已在 ENV-03 登记完成（见 [Linux 真机记录](valkey9_codis_server_zh.md)）。Redis 8 内嵌引擎及其验证入口已于 2026-12-12 移除。A6 30 分钟长稳与性能基线仍待验证。
 
 ## 全局未覆盖项（截至 ENV-03，2026-12-04）
 
@@ -123,7 +123,6 @@ A0–A8 功能与集成面已在 ENV-03 登记完成（见 [valkey9_codis_server
 | 功能 | Mirror Proxy→Proxy 目标、跨机抖动、二期动态开关 | 一期只验证同机 standalone 目标 | [proxy_mirror_zh.md](proxy_mirror_zh.md) §3 |
 | 功能 | HA 多副本选择策略、dashboard 的 server/proxy 修复路径 | 不在 `ha/run_ha.py` 范围 | [architecture_zh.md](../architecture_zh.md)「真机验证脚本」 |
 | 功能 | Valkey sentinel 模式（`config/sentinel.conf`） | 无真机记录；HA 走 codis-ha | — |
-| 基线 | `--gate redis8` / `make codis-server-redis8` | ENV-03 未复验；若删除 Redis 8 树则失效 | [redis8_validation_zh.md](../redis8_validation_zh.md) |
 | 测试债务 | `TestACLDBUnboundUserSelectTakesEffect` Linux flaky（7/10） | ENV-03 唯一 failed，已确认非本次回归 | [functional_regression_zh.md](functional_regression_zh.md) §6.7 |
 
 **不属于验证缺口的不支持项**：Codis 模式 forkless BGSAVE 在配置层拒绝；`MSETEX` 显式拒绝；Path Hash 的字段级 RDB 分析推迟到 P4（格式消费与 key 计数已覆盖）。
@@ -142,11 +141,10 @@ A0–A8 功能与集成面已在 ENV-03 登记完成（见 [valkey9_codis_server
 
 | 能力 | 脚本 | 浏览器用例 | 对应文档 |
 | --- | --- | --- | --- |
-| 环境搭建 · 采集 · 清理 | `scripts/validation/env/collect_env.py`、`scripts/validation/env/setup_cluster.py`、`scripts/validation/env/teardown_cluster.py` | — | [redis8_validation_zh.md](../redis8_validation_zh.md)（必须记录的环境字段）、本文件（ENV 登记） |
+| 环境搭建 · 采集 · 清理 | `scripts/validation/env/collect_env.py`、`scripts/validation/env/setup_cluster.py`、`scripts/validation/env/teardown_cluster.py` | — | [验证脚本索引](../../scripts/validation/README.md)（环境字段）、本文件（ENV 登记） |
 | 构建与 CLI 契约 | `scripts/validation/build/run_build_contract.py` | — | [build_and_release_zh.md](../build_and_release_zh.md) |
-| Valkey 9.2 功能 gate（默认） | `scripts/validation/redis8/run_functional_gate.py --gate valkey` | — | [valkey_codis_server_zh.md](../valkey_codis_server_zh.md)、[redis8_validation_zh.md](../redis8_validation_zh.md) |
-| Redis 8 功能 gate（遗留基线） | `scripts/validation/redis8/run_functional_gate.py --gate redis8` | — | [redis8_validation_zh.md](../redis8_validation_zh.md) |
-| 依赖安全扫描 | `scripts/validation/security/run_dependency_audit.py` | — | [redis8_validation_zh.md](../redis8_validation_zh.md)、[build_and_release_zh.md](../build_and_release_zh.md) |
+| Valkey 9.2 功能 gate | `scripts/validation/valkey/run_functional_gate.py` | — | [构建与发布](../build_and_release_zh.md)、[整体回归](functional_regression_zh.md) |
+| 依赖安全扫描 | `scripts/validation/security/run_dependency_audit.py` | — | [build_and_release_zh.md](../build_and_release_zh.md) |
 | Valkey 9.2 引擎专项验收（A0–A8） | `scripts/validation/valkey/run_valkey_engine.py` | — | [valkey_codis_server_zh.md](../valkey_codis_server_zh.md)、[valkey9_codis_server_contract_zh.md](../valkey9_codis_server_contract_zh.md) |
 | 集群基础功能（拓扑 / 路由 / 迁移 / rebalance / 在线注册） | `scripts/validation/cluster/run_cluster_functions.py` | — | [architecture_zh.md](../architecture_zh.md)、[tutorial_zh.md](../tutorial_zh.md) |
 | Proxy 能力（CLUSTER NODES / CLIENT LIST / Stream / 热 key / AUTH 防暴破） | `scripts/validation/proxy/run_proxy_functions.py` | — | [proxy_protocol_extensions_zh.md](../proxy_protocol_extensions_zh.md)、[proxy_hot_key_cache_zh.md](../proxy_hot_key_cache_zh.md)、[proxy_session_auth_bruteforce_zh.md](../proxy_session_auth_bruteforce_zh.md) |
@@ -166,7 +164,7 @@ A0–A8 功能与集成面已在 ENV-03 登记完成（见 [valkey9_codis_server
 ## 详细文档约定
 
 - 放在本目录，命名 `<topic>_zh.md`，例如 `data_migration_zh.md`、`go_modernization_zh.md`；一个能力一份，多次验证在同一份里按日期追加章节。
-- 至少包含：环境字段（机器规格、OS、Go / Redis 版本、coordinator 类型、部署布局）、执行时 HEAD、场景与命令、结果、证据路径、遗留项。
+- 至少包含：环境字段（机器规格、OS、Go / Valkey 版本、coordinator 类型、部署布局）、执行时 HEAD、场景与命令、结果、证据路径、遗留项。
 - 必须列出本次使用的脚本路径（相对仓库根，例如 `scripts/validation/acl/run_acl.py`）与 evidence JSON 路径；脚本实测行为与文档描述不一致时，在详细文档写明实测值。
 - 结论要区分"通过 / 可观测失败 / 未执行"；未执行就是未验证，不能用本地结果补位。
 - 开好后在上面总表对应行填上链接。

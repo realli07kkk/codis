@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """Real-machine functional acceptance checks for the Valkey 9.2.1 codis-server engine (A0-A8).
 
-``extern/valkey-9.2.1/`` does not carry the legacy Redis 8 Codis Tcl suites, so
-``redis8/run_functional_gate.py --gate valkey`` skips ``tcl-codis``. This script
-fills that gap on Linux real machines using the official ``redis`` Python SDK
+Run these checks on Linux real machines using the official ``redis`` Python SDK
 (``pip3 install -r scripts/validation/requirements.txt``).
 
 Scope: functional correctness and engine/Go integration for A0-A8 (excluding
@@ -62,7 +60,7 @@ INSTALL_HINT = (
     "pip3 install -r scripts/validation/requirements.txt"
 )
 
-VALKEY_VERSION = "9.2.1"
+VALKEY_VERSION = vlib.VALKEY_VERSION
 EXPORT_PATH = "/codis/rdb/latest"
 EXPORT_HEADER = "X-Codis-RDB-Auth"
 EXPORT_SECRET = "valkey-engine-export-secret"

@@ -3464,7 +3464,7 @@ static int applyClientMaxMemoryUsage(const char **err) {
 /* Codis: recompute the process-level export token bucket whenever
  * codis-rdb-export-rate-limit changes via CONFIG SET, and resume exports that
  * were paused waiting for budget, so an in-flight download picks up the new
- * limit immediately (same hook position as the Redis 8 tree). */
+ * limit immediately. */
 static int applyCodisRdbExportRateLimit(const char **err) {
     UNUSED(err);
     codisRdbExportRateLimitChanged();

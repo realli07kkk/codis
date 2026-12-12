@@ -4,19 +4,10 @@
 /* ==========================================================================
  * Codis: CRC32/1024 slot model support.
  *
- * Only the tag-index half of src/slots.c lives here yet; the SLOTS* commands
- * are ported in a later batch. The keyspace itself is partitioned by
- * getKVStoreIndexForKey() returning the Codis slot under slot_count_bits = 10,
- * so the only extra per-DB state is serverDb.codis_tagged_keys: keys carrying
- * a {...} hash tag, ordered by the full CRC32 of the tag-or-key with an owned
- * sds copy of the key as element.
- *
- * The Redis 8 patch used a zskiplist here. Valkey 9 replaced zskiplists with
- * the fbtree-backed OrderedIndex (src/ordered_index.c), so the equivalent
- * ordered (score, element) index is used instead. Semantics are unchanged:
- * score = full CRC32, element = key name, duplicates are suppressed by the
- * caller-side existence check, and every helper is a no-op when Codis mode is
- * disabled.
+ * Codis 模式下 getKVStoreIndexForKey() 按 10 位 slot 切分键空间。
+ * 每个 DB 的 codis_tagged_keys 只收录带 {...} 的 key。OrderedIndex
+ * 按 tag 的完整 CRC32 和 key 名排序，持有 key 的 sds 副本。
+ * 写入前先检查是否存在，避免重复。关闭 Codis 模式时不维护索引。
  *
  * Every helper here is called from the main thread only, except
  * codisTagIndexFree(), which may also run on a lazy-free BIO thread.
@@ -25,7 +16,7 @@
 /* --------------------------------------------------------------------------
  * CRC32 (IEEE, reflected polynomial 0xEDB88320). This must match Go's
  * crc32.ChecksumIEEE, which is what pkg/proxy/mapper.go Hash() uses to derive
- * the 1024 slots, so the table is built exactly like the Redis 8 crc32.c.
+ * the 1024 slots.
  * -------------------------------------------------------------------------- */
 #define CODIS_CRC32_IEEE_POLY 0xedb88320
 
@@ -52,7 +43,7 @@ uint32_t codisCrc32Checksum(const char *buf, size_t len) {
      * always on the main thread (startup, command execution or RDB load). */
     if (!codisCrc32tabReady) codisCrc32TabInit();
 
-    uint32_t crc = 0xffffffffu; /* same as ~0 passed to the Redis 8 update */
+    uint32_t crc = 0xffffffffu;
     for (size_t i = 0; i < len; i++) {
         crc = codisCrc32tab[(uint8_t)(crc ^ (uint8_t)buf[i])] ^ (crc >> 8);
     }
@@ -64,8 +55,7 @@ uint32_t codisCrc32Checksum(const char *buf, size_t len) {
  * Codis: every key of one hash tag shares the score (the tag's full CRC32), so
  * a score-range seek followed by an element walk would touch every same-tag
  * key -- O(K) per delete with K same-tag keys, O(K^2) for deleting all of them.
- * Seek by (score, element) instead: one descent, no scan (Redis 8 does the same
- * with zslDeleteByScoreAndElement). */
+ * Seek by (score, element) instead: one descent, no scan. */
 static OrderedIndexItem *codisTagIndexFind(OrderedIndex *index, sds key, uint32_t crc) {
     if (!index) return NULL;
 
@@ -263,15 +253,9 @@ int codisTagIndexAssert(serverDb *db, sds *err) {
 /* ==========================================================================
  * Codis: SLOTS* commands, synchronous family.
  *
- * Ported from the Redis 8 codis-server tree (src/slots.c) through the Valkey
- * 9 object/kvstore API. Command names, arities, flags, ACL categories, reply
- * shapes and error strings stay byte-identical: the Codis proxy
- * (pkg/utils/redis/client.go, pkg/proxy/session.go) parses them verbatim.
- * The asynchronous family (SLOTSMGRT*-ASYNC*, SLOTSRESTORE-ASYNC*) is out of
- * scope here and lives in a later batch.
+ * pkg/utils/redis/client.go 和 pkg/proxy/session.go 依赖命令的参数、
+ * 回复结构与错误文案。异步迁移命令见 slots_async.c。
  * ========================================================================== */
-
-/* Codis: reply/argument errors must stay identical to the Redis 8 tree. */
 static int codisParseSlot(client *c, robj *obj, int *slot) {
     long long val;
 
@@ -332,8 +316,7 @@ static void codisSlotCollectKeyCallback(void *privdata, void *entry, int didx) {
     listAddNodeTail(keys, createStringObject(key, sdslen(key)));
 }
 
-/* Codis: key access required by the migration and bulk-delete commands, matching
- * the RW/ACCESS/DELETE key specs of the Redis 8 tree. */
+/* Codis: key access required by the migration and bulk-delete commands. */
 #define CODIS_KEY_MIGRATE_PERM (CMD_KEY_RW | CMD_KEY_ACCESS | CMD_KEY_DELETE)
 
 /* Codis: the slot/tag commands act on keys the command arguments never name (a
@@ -530,7 +513,7 @@ void slotsdelCommand(client *c) {
     /* Codis: collect every key of every requested slot before deleting
      * anything, so an ACL key denial can still leave the keyspace untouched.
      * The scan callbacks stay read-only: the deletions happen once the whole
-     * key set is known and authorized (same split as the Redis 8 tree). */
+     * key set is known and authorized. */
     list *keys = listCreate();
     listSetFreeMethod(keys, codisRobjDecrRefCountVoid);
     for (int i = 0; i < nslots; i++) {
@@ -589,7 +572,7 @@ void slotscheckCommand(client *c) {
         return;
     }
 
-    /* Codis: codisTagIndexAssert() covers both halves of the Redis 8 check:
+    /* Codis: codisTagIndexAssert() checks two invariants:
      * every key sits in the hashtable of its own Codis slot, and the tag index
      * agrees with the keyspace (membership, score and cardinality). */
     sds err = NULL;
@@ -603,7 +586,6 @@ void slotscheckCommand(client *c) {
 
 /* ===================== Sync migration: common helpers ===================== */
 
-/* Codis: argument parsing matched to the Redis 8 tree, error strings included. */
 static int codisParseInt(client *c, robj *obj, int *p) {
     long long v;
     if (getLongLongFromObjectOrReply(c, obj, &v, NULL) != C_OK) return -1;
@@ -640,8 +622,6 @@ static int codisParsePort(client *c, robj *obj, int *p) {
 #define SLOTSMGRT_SOCKET_CACHE_ITEMS 64
 #define SLOTSMGRT_SOCKET_CACHE_TTL 15
 
-/* Codis: same shape as the Redis 8 slotsmgrt_sockfd, but the raw fd is a
- * Valkey connection so TLS/proc-title style configuration keeps working. */
 typedef struct codisSlotsmgrtSocket {
     connection *conn;
     int db;         /* Target DB currently selected on this connection, -1 if unknown. */
@@ -649,9 +629,7 @@ typedef struct codisSlotsmgrtSocket {
     time_t lasttime;
 } codisSlotsmgrtSocket;
 
-/* Codis: file-local cache. The Redis 8 tree initializes it in initServer() and
- * sweeps it from serverCron(); here ownership stays in this file and the sweep
- * is lazy (on every cache lookup) so no other translation unit is touched. */
+/* 同步迁移连接缓存由 serverCron 定期清理，插入新连接前也清理过期项。 */
 static dict *codisSlotsmgrtSockets = NULL;
 
 static void codisSlotsmgrtFreeSocketValue(void *privdata, void *val) {
@@ -676,7 +654,6 @@ static dictType codisSlotsmgrtDictType = {
     .entryDestructor = codisSlotsmgrtDictEntryFree,
 };
 
-/* Exported so a later batch can hook it from serverCron() like Redis 8. */
 void slotsmgrt_cleanup(void) {
     if (codisSlotsmgrtSockets == NULL) return;
 
@@ -721,7 +698,6 @@ static void codisSlotsmgrtEvictOldestSocket(dict *cache) {
 }
 
 static codisSlotsmgrtSocket *codisSlotsmgrtGetSocket(client *c, sds host, int port, int timeout) {
-    /* Client is unused: the Redis 8 signature is kept so the call sites match. */
     UNUSED(c);
     dict *cache = codisSlotsmgrtSocketCache();
     sds name = codisSlotsmgrtSocketName(host, port);
@@ -733,7 +709,6 @@ static codisSlotsmgrtSocket *codisSlotsmgrtGetSocket(client *c, sds host, int po
         return pfd;
     }
 
-    /* Lazy replacement for the serverCron() sweep of the Redis 8 tree. */
     slotsmgrt_cleanup();
     if (dictSize(cache) >= SLOTSMGRT_SOCKET_CACHE_ITEMS) codisSlotsmgrtEvictOldestSocket(cache);
 
@@ -933,7 +908,7 @@ static int codisSlotsmgrt(client *c, sds host, int port, codisSlotsmgrtSocket *p
 }
 
 /* Drop the migrated keys locally and propagate the removal as a single DEL so
- * the replica and the AOF replay the same deletion (Redis 8 semantics). */
+ * the replica and the AOF replay the same deletion. */
 static void codisSlotsmgrtRemoveKeys(client *c, robj **keys, int n) {
     robj **propargv = zmalloc(sizeof(robj *) * (n + 1));
     int propargc = 0;
@@ -1388,8 +1363,8 @@ void slotsmgrtExecWrapperCommand(client *c) {
      * for a real command -- command, keys and pub/sub channels -- before any
      * key lookup happens. CMD_WRITE implies the @write category for every
      * registered command (commands.def is generated with those implicit
-     * categories, Redis 8's setImplicitACLCategories() equivalent), so a user
-     * restricted with '-@write' is denied here just like a top-level write. */
+     * categories), so a user restricted with '-@write' is denied here just
+     * like a top-level write. */
     acl_errpos = 0;
     acl_retval = ACLCheckAllPerm(c, &acl_errpos);
     if (acl_retval != ACL_OK) {

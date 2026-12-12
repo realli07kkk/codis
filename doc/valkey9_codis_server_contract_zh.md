@@ -2,7 +2,7 @@
 
 本文是 codis-server 内核从 Redis 8.6.3 切换为 **Valkey 9.2.1** 的实施交接契约：锁定基线与范围、记录决策、给出补丁移植矩阵、proxy 新命令接入清单、实施顺序与验收表。实施 Agent 按本文执行；实施过程中产生的偏差与验收结果写入 [valkey9_implementation_record_zh.md](valkey9_implementation_record_zh.md)，真机验证状态写入 [validation/README.md](validation/README.md)。
 
-现状文档 [redis8_codis_server_zh.md](redis8_codis_server_zh.md) 描述的 Codis 行为契约（25 条 `SLOTS*` 命令、1024 slot 模型、tag 索引、RDB HTTP 导出、线程约束）在切换后**保持不变**；本文附录 A 列出不变量，P3 会把该文档改写为 Valkey 9.2 版本。
+> **2026-12-12 收尾完成。** 以下保留切换阶段的决策与历史路径。内嵌 Redis 8 已停用，现行构建与验证入口见[发布说明](valkey9_release_notes_zh.md)，命令与运行边界见 [Valkey Codis Server](valkey_codis_server_zh.md)。
 
 ## 0. 结论与范围
 
@@ -193,7 +193,7 @@ Proxy 规则回顾（`pkg/proxy/mapper.go`）：`opTable` 只有 `Name` 与 `Fla
 | A8 | Go 组件集成 | 建群、添加 server（裸 Valkey 与旧 Redis 8 codis-server 都被准入拒绝，且不会进入复制 / HA 流程）、slot 迁移（迁移前校验）、HA 主从切换、PITR（`valkey-check-aof`）、ACL 同步、数据迁移控制台 scan 模式全流程通过；RedisShake sync 模式对 Valkey 源是唯一允许"部分通过"的项，结果如实记录 | 真机 |
 | A9 | 文档与清理 | 文档改写/改名与索引完成；实施记录与发布说明就位；删除 Redis 8 树；非历史文档中 `grep -r "redis-8.6.3\|codis-server-redis8\|redis8.conf"` 零引用 | 本机 |
 
-> **执行状态（2026-12-04）**：A0–A8 的功能与集成面已在 ENV-03 完成 Linux 真机登记（记录见 [validation/valkey9_codis_server_zh.md](validation/valkey9_codis_server_zh.md)，索引见 [validation/README.md](validation/README.md)）；A6 的 30 分钟长稳压测与性能基线延后。A9 中「删除 Redis 8 树」的动作条件已满足，实际执行时点由负责人决策。
+> **执行状态（2026-12-04）**：A0–A8 的功能与集成面已在 ENV-03 完成 Linux 真机登记（记录见 [validation/valkey9_codis_server_zh.md](validation/valkey9_codis_server_zh.md)，索引见 [validation/README.md](validation/README.md)）；A6 的 30 分钟长稳压测与性能基线延后。A9 中的引擎清理条件已满足，后续执行情况见[实施记录](valkey9_implementation_record_zh.md)。
 
 ## 10. 风险
 

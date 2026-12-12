@@ -9,7 +9,7 @@ Codis Dashboard 支持在浏览器中启动 RDB 文件分析任务，用于查�
 3. 在 `RDB Analysis` 区域选择一种输入：
    - `Upload`：从浏览器上传一个 RDB 文件。
    - `Workspace`：填写 dashboard 主机上 `rdb_analysis_workspace` 目录内的相对路径。
-   - `Remote Server`：从当前 product 内某个 Redis 8 Codis Server 拉取该 server 本机已有的 RDB（见下文“远程拉取”）。
+   - `Remote Server`：从当前 product 内某个 Codis Server（Valkey 9.2.1） 拉取该 server 本机已有的 RDB（见下文“远程拉取”）。
 4. 设置 `TopN`、`Depth`、`Sep`、`Regex` 和是否包含已过期 key。
 5. 启动任务后，页面会轮询 dashboard API 并展示进度和分析结果。
 
@@ -29,7 +29,7 @@ rdb_analysis_max_top_n = 100
 
 ## 远程拉取
 
-`Remote Server` 输入把 dashboard 和 Redis 8 Codis Server 的 RDB HTTP 导出接口接起来：dashboard 代表当前 product 向目标 server 的 Redis 端口发起 `GET /codis/rdb/latest`，把响应 body 流式写入受控临时文件，下载完整后再复用现有分析流程创建任务。Redis 8 Codis Server 侧的导出配置与限制见 [redis8_codis_server_zh.md](redis8_codis_server_zh.md)。
+`Remote Server` 通过 [Codis Server 的 RDB HTTP 导出接口](valkey_codis_server_zh.md)拉取快照。dashboard 向当前 product 内目标节点的服务端口发送 `GET /codis/rdb/latest`，将响应流式写入临时文件，再创建分析任务。
 
 ```toml
 rdb_analysis_remote_fetch_enabled = false
@@ -39,7 +39,7 @@ rdb_analysis_remote_fetch_max_concurrent = 1
 ```
 
 - `rdb_analysis_remote_fetch_enabled`：默认关闭。FE 仍显示 `Remote Server` 选项，dashboard 会拒绝远程拉取请求；`Upload` 和 `Workspace` 可继续使用。
-- `rdb_analysis_remote_fetch_auth`：dashboard 持久化的 Redis export 密钥，用于生成发往 Redis 的 `X-Codis-RDB-Auth` header。开启远程拉取时必须非空，否则 dashboard 配置校验失败；该字段不出现在 dashboard 配置的 JSON 输出中。
+- `rdb_analysis_remote_fetch_auth`：dashboard 持久化的导出密钥，用于生成发往 Codis Server 的 `X-Codis-RDB-Auth` header。开启远程拉取时必须非空，否则 dashboard 配置校验失败；该字段不出现在 dashboard 配置的 JSON 输出中。
 - `rdb_analysis_remote_fetch_timeout`：整个 HTTP 请求的超时，包含建连、等待响应和读取响应 body。
 - `rdb_analysis_remote_fetch_max_concurrent`：并发拉取上限，与 `rdb_analysis_max_concurrent_jobs` 控制的解析并发相互独立。
 - 文件大小上限复用 `rdb_analysis_max_upload_size`。
@@ -49,7 +49,7 @@ rdb_analysis_remote_fetch_max_concurrent = 1
 - `server_addr` 必须精确匹配当前 product 拓扑中的 server 地址，不接受任意 URL、scheme、path 或跨 product 目标。
 - 目标 server 必须已开启 RDB HTTP 导出并配置了同样的密钥；导出返回 `403` 表示密钥不匹配或缺失，`404` 表示导出未开启或没有有效的 `dbfilename` 文件。
 - dashboard 不跟随 redirect，避免把 `X-Codis-RDB-Auth` 发给其他 host；失败或取消时删除未完成的临时文件。
-- 不执行 `SAVE`、`BGSAVE`，也不使用 `scp`、`rsync`、tus 或断点续传；需要新快照时先在 Redis 侧完成备份流程。
+- 不执行 `SAVE`、`BGSAVE`，也不使用 `scp`、`rsync`、tus 或断点续传；需要新快照时先在 Codis Server 侧完成备份流程。
 - 任务 `source` 记为 `remote-http:<server>/<filename>` 形式的安全摘要，不包含密钥和 dashboard 本地路径。
 - `codis-admin --dashboard=ADDR --rdb-analysis-remote-fetch --server=ADDR` 是同一 dashboard API 的命令行入口，密钥同样只来自 dashboard 配置。
 
@@ -57,14 +57,14 @@ rdb_analysis_remote_fetch_max_concurrent = 1
 
 分析任务使用 `third_party/rdb`：这是 `github.com/hdt3213/rdb v1.3.2` 的最小 fork，由根 `go.mod` 的 `replace` 指向本地目录，包路径保持 `github.com/hdt3213/rdb/parser` 和 `github.com/hdt3213/rdb/model`。
 
-上游 v1.3.2 不能解析 Redis 8.6 生成的 `REDIS0013`（报 `cannot parse version: 13`），fork 在其基础上补齐：
+本地 fork 支持当前引擎生成的 `VALKEY081` 和历史 `REDIS0013` 文件。主要扩展如下。
 
-- 接受 RDB version 13；
+- 识别 Valkey 的 `VALKEY` 文件头、v81 格式、带字段过期的 Hash 和 Path Hash，也接受 Redis RDB v13。
 - 解码 `RDB_TYPE_STREAM_LISTPACKS_4`（类型 26）并消费 Redis 8.6 追加的 IDMP 元数据；
 - 跳过 Redis 8 的 `RDB_OPCODE_KEY_META`（243）和 `RDB_OPCODE_SLOT_INFO`（244）；
 - 为 stream 补齐 `GetElemCount()`，big key 表中的 stream 元素数不再显示为 0。
 
-这些补丁是解析 Redis 8 RDB 的前提。升级上游版本时需要重新评估并重放它们，不能直接去掉本地 `replace`；`Upload`、`Workspace` 和 `Remote Server` 三个入口共用同一个解析器，因此 Redis 8 RDB 的解析行为在三条路径上一致。
+升级上游时需保留这些解析能力，并用两种格式的样本回归。`Upload` 和 `Workspace` 仍可分析旧文件。当前内嵌引擎的远程导出只提供 `VALKEY081`。
 
 ## 边界
 

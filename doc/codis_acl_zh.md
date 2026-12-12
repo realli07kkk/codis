@@ -1,6 +1,6 @@
 # Codis ACL 管理
 
-Codis 支持由 dashboard/topom 统一管理 Redis 8 的 ACL 用户与规则，并让客户端继续连接 `codis-proxy`、使用 Redis 8 风格的多账号认证（`AUTH password` 或 `AUTH username password`）。该能力默认关闭；未启用时沿用 `session_auth` 单密码行为。
+Codis 支持由 dashboard/topom 统一管理 Valkey 的 ACL 用户与规则，并让客户端继续连接 `codis-proxy`、使用多账号认证（`AUTH password` 或 `AUTH username password`）。该能力默认关闭；未启用时沿用 `session_auth` 单密码行为。
 
 ## 配置
 
@@ -17,7 +17,7 @@ backend_auth_username = ""
 backend_auth_password = ""
 ```
 
-Codis Server 的迁移认证配置在 `config/valkey.conf`（当前引擎 Valkey 9.2.1，见 [valkey_codis_server_zh.md](valkey_codis_server_zh.md)；Redis 8 基线为 `config/redis8.conf`）：
+Codis Server 的迁移认证配置在 `config/valkey.conf`（当前引擎 Valkey 9.2.1，见 [valkey_codis_server_zh.md](valkey_codis_server_zh.md)）：
 
 ```text
 codis-migration-auth-user ""
@@ -27,9 +27,9 @@ codis-migration-auth-pass ""
 配置含义：
 
 - `codis_acl_enabled`：proxy 是否启用 Codis ACL 客户端认证，默认 `false`。为 `false` 时完全走 `session_auth`；该键只在 proxy 侧生效，修改后需要重启 proxy。
-- `backend_auth_username` / `backend_auth_password`：dashboard 和 proxy 连接 Redis 8 Codis Server 时使用的服务身份。两者都为空时沿用 `product_auth`（发送单参数 `AUTH <product_auth>`）；只配 password 时按 `default` 用户发送 `AUTH <password>`；两者都配时发送 `AUTH <username> <password>`；只配 username 时配置校验失败。该身份用于 `INFO`、slot 迁移、`ACL SETUSER`、`ACL DRYRUN`、stats 等内部动作，不等同于业务账号。
+- `backend_auth_username` / `backend_auth_password`：dashboard 和 proxy 连接 Codis Server 时使用的服务身份。两者都为空时沿用 `product_auth`（发送单参数 `AUTH <product_auth>`）；只配 password 时按 `default` 用户发送 `AUTH <password>`；两者都配时发送 `AUTH <username> <password>`；只配 username 时配置校验失败。该身份用于 `INFO`、slot 迁移、`ACL SETUSER`、`ACL DRYRUN`、stats 等内部动作，不等同于业务账号。
 - `backend_number_databases`：proxy 允许的后端 db 数量。绑定 db 的 ACL 用户认证时用它做上限校验，越界时 fail-closed。
-- `codis-migration-auth-user` / `codis-migration-auth-pass`：Redis 8 Codis Server 同步/异步迁移连接目标时使用的认证。两者都为空时保持 `requirepass` 兼容；只配 password 时按 `default` 用户认证；两者都配时使用 `AUTH user pass` 或 `SLOTSRESTORE-ASYNC-AUTH2 user pass`。
+- `codis-migration-auth-user` / `codis-migration-auth-pass`：Codis Server 同步/异步迁移连接目标时使用的认证。两者都为空时保持 `requirepass` 兼容；只配 password 时按 `default` 用户认证；两者都配时使用 `AUTH user pass` 或 `SLOTSRESTORE-ASYNC-AUTH2 user pass`。
 - coordinator 没有额外的 ACL 配置键；ACL 目标状态保存在 `/codis3/{product}/acl`。
 
 topom 会拒绝与 `backend_auth_username` 同名的业务 ACL 用户。
@@ -41,7 +41,7 @@ topom 会拒绝与 `backend_auth_username` 同名的业务 ACL 用户。
 | coordinator | 保存 ACL 目标状态和单调递增的 revision，路径为 `/codis3/{product}/acl`。 |
 | dashboard/topom | ACL 的唯一配置源：校验用户、同步 Redis Server、写 coordinator、下发 proxy。 |
 | codis-proxy | 用本地 snapshot 校验客户端 `AUTH`，按用户身份选择后端连接并执行 `ACL DRYRUN`。 |
-| Redis 8 Codis Server | 保存 runtime ACL 用户，执行期按 Redis ACL 规则判断命令和 key 权限。 |
+| Codis Server | 保存 runtime ACL 用户，执行期按 Redis ACL 规则判断命令和 key 权限。 |
 | Codis FE / codis-admin | 只调用 dashboard/topom ACL API 的配置界面和脚本入口，不直连 proxy 或 Redis。 |
 
 ACL 模型：

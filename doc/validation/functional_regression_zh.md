@@ -21,7 +21,6 @@
 | --- | --- | --- |
 | etcd | 3.7.x | 按 `--etcd-bin` / 环境变量 `ETCD_BIN` / `PATH` / `<repo>/.runtime/tools/etcd-v3.7.x-linux-<arch>/etcd` 的顺序发现（`vlib.find_etcd_binary`，`setup_cluster.py` 自动发现）；也可用 `--etcd-endpoints` / `--etcd-config` 接已有 etcd |
 | Go 工具链 + gcc/make | 能跑 `make build-all`（含 codis-server） | Linux 构建依赖（jemalloc autogen 需要 `autoconf`/`automake`/`libtool`/`gawk`）见 [build_and_release_zh.md](../build_and_release_zh.md) |
-| `tclsh` | Redis Tcl gate（`extern/redis-8.6.3/runtest`） | `redis8/run_functional_gate.py` 的 `tcl-codis` case |
 | node + Playwright chromium | **只装在本地开发机**：`scripts/validation/browser` 下 `npm install` + `npx playwright install chromium`，只需一次 | 浏览器用例从本地发起、直连 EIP（2.5）；服务器不需要 node/playwright |
 | 安全组规则（仅远端真机） | 对本机出口 IP `/32` 开放 FE 端口与 dashboard 端口 | 本地 Playwright 直连真实地址（2.5）；验证结束撤销 |
 | `govulncheck` | 在 `PATH` 中 | 安全审计步骤；本机实测安装在 `~/go/bin`，需要 `PATH=$HOME/go/bin:$PATH` |
@@ -42,7 +41,7 @@ PATH=$HOME/go/bin:$PATH python3 scripts/validation/suite/run_suite.py
 | `--fast` | 复用已有 `bin/`：build 步骤加 `--skip-build --skip-platform`，gate 只跑 `--only e2e` |
 | `--with-browser` | 在**本机**跑 Playwright 全部 spec（仅适用于集群与 Playwright 同机的情况）；远端 Linux 真机不要开，改走 2.5 |
 | `--with-benchmark` | 跑 `perf/run_benchmark.py` |
-| `--with-gotest` | build 步骤额外跑 `make gotest`（默认套件已经由 `redis8-gate` 跑过一次 gotest，只有 `--fast` 才需要它） |
+| `--with-gotest` | 在 build 步骤额外运行 `make gotest`。默认 gate 已包含该检查，`--fast` 时会略过。 |
 | `--skip <step>` / `--only <step>` | 按步骤裁剪（可重复） |
 | `--stop-on-failure` | 首个 failed 之后剩余步骤标记 skipped |
 | `--cluster <cluster.json>` | 复用已有集群，跳过 setup / teardown，也不拆集群 |
@@ -72,7 +71,7 @@ python3 scripts/validation/ha/run_ha.py                   --cluster <cluster.jso
 python3 scripts/validation/env/teardown_cluster.py --cluster <cluster.json>
 ```
 
-场景脚本顺序与套件一致，`ha` 最后（它会 SIGKILL master 并恢复拓扑）。不依赖集群的脚本（`env/collect_env.py`、`build/run_build_contract.py`、`redis8/run_functional_gate.py`、`security/run_dependency_audit.py`）可以先单独跑。
+场景脚本顺序与套件一致，`ha` 最后（它会 SIGKILL master 并恢复拓扑）。不依赖集群的脚本（`env/collect_env.py`、`build/run_build_contract.py`、`valkey/run_functional_gate.py`、`security/run_dependency_audit.py`）可以先单独跑。
 
 ### 2.4 退出码语义
 
@@ -101,9 +100,9 @@ python3 scripts/validation/env/teardown_cluster.py --cluster <cluster.json>
 | --- | --- | --- | --- | --- | --- |
 | 环境与集群生命周期 | 8 类环境字段采集（etcd 版本 / 健康 / 命名空间 / 拓扑锁探测）；本地单成员 etcd 或外部 etcd 拉起集群、proxy 在线注册 + CLUSTER NODES compat=all、`sync-action` + `resync-group` 收尾；按 pid/pidfile 停进程（etcd 本地模式一并停）并写 cleanup.json | `env/collect_env.py`、`env/setup_cluster.py`、`env/teardown_cluster.py` | — | `env-<run-id>.json`、`<run-id>/cluster.json`、`<run-id>/cleanup.json` | 多机部署布局；etcd 三成员运维（TLS / 鉴权轮换 / 备份） |
 | 构建与 CLI 契约 | `make build-all`、各二进制 `--version`、`--default-config` 与 `config/*.toml` 逐行一致、`--help` 无旧 coordinator 选项 token、`--filesystem` / `--zookeeper` 被拒、host 平台 no-redis 产物清单、可选 `make gotest` | `build/run_build_contract.py` | — | `build-contract-<run-id>.json`（套件内 `build-<suite-run-id>.json`） | 运行时行为、性能、交叉 C 工具链构建 |
-| Redis 8 功能 gate | `make build-all`（可 `--skip-build`）、`make gotest`、Redis 8 Codis Tcl 五组套件（codis / codis_migration / codis_slotsrestore / codis_async_migration / codis_rdb_export）、e2e（semi-async + sync） | `redis8/run_functional_gate.py` | — | `redis8-gate-<run-id>.json` | 性能 gate；Linux fork/RDB、复制、部署包装 |
+| Valkey 功能 gate | `make build-all`（可 `--skip-build`）、`make gotest`、产物检查、e2e（semi-async + sync） | `valkey/run_functional_gate.py` | — | `valkey-gate-<run-id>.json`，套件内为 `gate-<suite-run-id>.json` | 性能、Linux 长稳、部署包装 |
 | 安全依赖审计 | `govulncheck`、`go build`、`go test`、`npm audit`、Redis 3 移除断言、codis-server 版本 | `security/run_dependency_audit.py` | — | `security-audit-<run-id>.json` | 供应链以外的运行安全；AngularJS 1.8.3 high 为已知残留 |
-| Valkey 9.2 引擎专项（A0–A8） | 10 case（使用 `redis-py` SDK）：A0 配置与启动互斥守卫、A1 1000-key `SLOTSHASHKEY` 对拍 + DB15 + `SWAPDB`/`RELOAD` + `repl-diskless-load swapdb` 全量同步、A2 同步迁移与 `EXEC-WRAPPER`、A3 异步迁移 + `-DUMP` + key-aware 围栏 + ACK 失败保源、A4 `SLOTSRESTORE` 7 类型（含 HFE / `btree` zset / Path Hash）与 AOF 绝对 TTL、A5 `VALKEY081` 导出限速与混合 v81 RDB 分析、A6 `io-threads 4` 功能并发共存、A7 Proxy 14 条 Valkey 新命令与 `MSETEX` 拒绝、A8 裸 Valkey 准入拒绝 | `valkey/run_valkey_engine.py` | — | `run_valkey_engine-<run-id>.json` | 性能基线与 30 分钟长稳压测；`--gate redis8` 时自动跳过 |
+| Valkey 9.2 引擎专项（A0–A8） | 11 case（使用 `redis-py` SDK）：A0 配置与启动互斥守卫、A1 1000-key `SLOTSHASHKEY` 对拍 + DB15 + `SWAPDB`/`RELOAD` + `repl-diskless-load swapdb` 全量同步、A2 同步迁移与 `EXEC-WRAPPER`、A3 异步迁移 + `-DUMP` + key-aware 围栏 + ACK 失败保源与重试、A4 `SLOTSRESTORE` 7 类型（含 HFE / `btree` zset / Path Hash）与 AOF 绝对 TTL、A5 `VALKEY081` 导出限速与混合 v81 RDB 分析、A6 `io-threads 4` 功能并发共存、A7 Proxy 14 条 Valkey 新命令与 `MSETEX` 拒绝、A8 裸 Valkey 准入拒绝 | `valkey/run_valkey_engine.py` | — | `run_valkey_engine-<run-id>.json` | 性能基线与 30 分钟长稳压测 |
 | 集群基础功能 | 8 case：precheck（dashboard 应答、各组 synced、1024 slot 已分配、proxy 在线）、拓扑视图、hash tag / 多库路由与 key 落点（master + replica）、单 slot 迁移、32 slot 范围迁移 + 持续负载零错误、rebalance、proxy 在线注册 + CLUSTER NODES all、proxy 删除 / 重上线（`--dashboard` 重启自动上线） | `cluster/run_cluster_functions.py` | — | `run_cluster_functions-<run-id>.json` | coordinator 故障注入（属 A6）；ACL / QPS / PITR / RDB / 迁移（各有脚本） |
 | proxy 能力 | 7 case：CLUSTER NODES all / self / disabled、CLUSTER 其它子命令拒绝、CLIENT LIST、Stream 单 key / 同 tag 多 key / 跨 tag CROSSSLOT 与 BLOCK 拒绝、热 key 缓存 + 跨 proxy 广播失效、AUTH 防暴破锁定 / 解锁 | `proxy/run_proxy_functions.py` | — | `run_proxy_functions-<run-id>.json` | ACL、QPS 限流、命令镜像、slot 路由（各自脚本） |
 | ACL | 18 case：多账号、db 绑定、管理命令拒绝、revision 切换、`--acl-sync`、Redis 重启后重同步、明文密码拒绝等 | `acl/run_acl.py` | `browser/tests/acl.spec.js`（新增 + 删除用户） | `run_acl-<run-id>.json` | 浏览器只覆盖部分交互；proxy 认证路径的其它分支 |
@@ -216,6 +215,8 @@ python3 scripts/validation/env/teardown_cluster.py --cluster <cluster.json>
 - `.runtime/realmachine/`（已 gitignore）；套件内子证据为 `<step>-<suite-run-id>.json`；日志在 `<workdir>/logs/`。
 
 ## 6. 验证记录（长期追加）
+
+> 本节保留各轮执行时的脚本名称与结果。Redis 8 验证入口已停用，复跑请使用第 3 节的当前路径。
 
 ### 6.1 记录模板
 
@@ -422,16 +423,17 @@ python3 scripts/validation/env/teardown_cluster.py --cluster <cluster.json>
 6. 改 case id 要谨慎：详细文档与 ENV 记录会引用 case id；改名时同步所有引用。
 7. 浏览器用例**不得在服务器内运行，也不走 SSH 端口转发**：新增 spec 必须保证本地 Playwright 直连 `EIP:端口` 可跑通（只依赖 FE/dashboard 的 HTTP 端口，安全组对本机 `/32` 开放）；若 spec 需要一个 dashboard 可达的一次性实例（如迁移源）或依赖集群机上的 `redis-cli` / `127.0.0.1:<server port>`，必须在标题打 `@serverOnly` 标签，并在用例内对远端模式（`cluster.listen == "0.0.0.0"` 或 `CODIS_REMOTE=1`）显式 `test.skip` 写清原因，且在 2.5 登记。验证集群脚本必须支持 FE/dashboard 监听 `0.0.0.0`，否则真实用户无法访问。
 
-## 8. 与 `doc/redis8_validation_zh.md` 验证 Gate 的关系
+## 8. 当前功能验证的覆盖范围
 
-[redis8_validation_zh.md](../redis8_validation_zh.md) 的验证 Gate 是 Redis 8 迁移的**模块级**门禁；本手册是**整体回归**，覆盖其中可在单机验证集群上复现的部分：
+Redis 8 的验证步骤已停用，第 6 节保留各轮执行时的命令与结果。当前套件分开运行构建检查、Valkey 功能 gate 和引擎专项测试。
 
 | Gate 项 | 本手册覆盖情况 | 说明 |
 | --- | --- | --- |
 | default-build | 覆盖 | `build/run_build_contract.py` 的 `build-all` / `binaries-version` / 默认配置逐行一致 |
-| go-regression | 覆盖 | 默认经 `redis8-gate` 的 `gotest` case 跑 `make gotest`（`--fast` 时跳过）；build 步骤的 `--with-gotest` 只是重复的可选项 |
-| redis-tcl-codis-suite | 覆盖 | `redis8/run_functional_gate.py` 的 `tcl-codis` |
-| e2e-local-codis-cluster | 覆盖 | 同脚本的 `e2e-local`（semi-async + sync） |
+| go-regression | 覆盖 | 默认经 `gate` 的 `gotest` case 跑 `make gotest`（`--fast` 时跳过）；build 步骤的 `--with-gotest` 只是重复的可选项 |
+| gate-artifacts | 覆盖 | `valkey/run_functional_gate.py` 检查 Codis Server、Valkey 工具和配置 |
+| e2e-local | 覆盖 | `scripts/valkey9_local_validation.py` 验证半异步和同步迁移 |
+| Valkey A0–A8 | 功能覆盖 | `valkey/run_valkey_engine.py`，不含 30 分钟长稳压测 |
 | linux-formal-handoff | **不覆盖** | 多机部署、Linux fork/RDB 与复制、部署包装要单独记录 |
 | cutover-runbook-draft | **不覆盖** | 文档评审项，不在脚本范围 |
 | （Gate 之外）A6 故障注入 | **不覆盖** | 见 [etcd_3_7_coordinator_a6_zh.md](etcd_3_7_coordinator_a6_zh.md) |

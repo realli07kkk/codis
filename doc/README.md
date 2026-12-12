@@ -23,7 +23,8 @@ Codis 是基于代理的高性能 Redis 集群方案。本目录是项目的全�
 - [valkey_codis_server_zh.md](valkey_codis_server_zh.md)：**当前引擎的行为与运维文档**：内嵌 Valkey 9.2.1（`extern/valkey-9.2.1/`）的配置面、1024 slot 模型、tag 索引、25 条 `SLOTS*` 命令、同步/异步迁移、ACL、RDB HTTP 导出、线程约束、与 Redis 8 的差异清单与运维提示
 - [valkey9_codis_server_contract_zh.md](valkey9_codis_server_contract_zh.md)：Valkey 9.2.1 引擎替换实施契约（基线与范围、决策 D1–D15、补丁移植矩阵、proxy 新命令接入、实施顺序、验收表 A0–A9、未兼容清单）
 - [valkey9_implementation_record_zh.md](valkey9_implementation_record_zh.md)：Valkey 9.2 引擎替换实施记录（进度总览与闭环状态、各阶段提交、验证命令与结果、偏差、验收表状态；Linux 真机功能与集成 A0–A8 已于 ENV-03 登记）
-- [redis8_codis_server_zh.md](redis8_codis_server_zh.md)：内嵌 Redis 8 codis-server 扩展（遗留基线：切换期行为基准；A0–A8 已于 ENV-03 登记，是否删除待负责人决策）
+- [valkey9_release_notes_zh.md](valkey9_release_notes_zh.md) 说明内嵌 Redis 8 停用后的构建、部署、数据边界与验证入口。
+- [redis8_codis_server_zh.md](redis8_codis_server_zh.md) 记录已停用的 Redis 8 内嵌引擎及 Codis 扩展，仅供历史查阅。
 - [rdb_analysis_zh.md](rdb_analysis_zh.md)：Dashboard RDB 分析（本地/远程拉取、RDB 解析器 fork）
 
 ## 历史背景
@@ -49,7 +50,7 @@ Codis 是基于代理的高性能 Redis 集群方案。本目录是项目的全�
 
 - [build_and_release_zh.md](build_and_release_zh.md)：构建与发布指南（常用命令、Go modules 约定、codis-server 编译排障、多平台发布、测试约定）
 - [go_modernization_zh.md](go_modernization_zh.md)：历史文档。Go 现代化改造计划、行为兼容边界与逐项回归矩阵（含 etcd 移除前的历史约束）；etcd 3.7 新线以 [发布说明](etcd_3_7_release_notes_zh.md) 与新线文档为准
-- [redis8_validation_zh.md](redis8_validation_zh.md)：Redis 8 迁移验证与切换（遗留基线口径：验证 gate、Linux 正式验证、切换手顺、Go 组件兼容矩阵；当前引擎见 [valkey_codis_server_zh.md](valkey_codis_server_zh.md)）
+- [redis8_validation_zh.md](redis8_validation_zh.md) 保留已停用的 Redis 8 验证流程与切换记录。现行流程见[验证脚本索引](../scripts/validation/README.md)。
 - [zookeeper_sdk_migration_zh.md](zookeeper_sdk_migration_zh.md)：历史文档（仅旧线 ≤ `c635ade0424a1448fb251f32b88d64ca7cf9a555` 适用）。ZooKeeper Go SDK 迁移说明
 
 ## 真机验证
@@ -73,8 +74,9 @@ Codis 是基于代理的高性能 Redis 集群方案。本目录是项目的全�
 
 不在 `doc/` 下但承载专项知识的文档：
 
+- [../extern/README.md](../extern/README.md) 说明内嵌引擎目录和构建入口。
 - [../pkg/shake/README.md](../pkg/shake/README.md)：内嵌 RedisShake 内核的来源版本、与上游的差异、为什么每个迁移任务一个进程、升级上游的流程
-- [../third_party/rdb/README.md](../third_party/rdb/README.md)：RDB 解析器 fork 相对上游 v1.3.2 的改动（RDB v13、stream/IDMP、KEY_META/SLOT_INFO 跳过）
+- [../third_party/rdb/README.md](../third_party/rdb/README.md) 说明 RDB 解析器对 Valkey v81 与 Redis v13 文件的支持。
 - [../cmd/fe/assets/README.md](../cmd/fe/assets/README.md)：codis-fe 前端的结构、部署到真实集群、内置 Mock 预览、状态与监控数据
 - [../scripts/validation/README.md](../scripts/validation/README.md)：真机验证脚本总索引（环境搭建 / 采集 / 清理、各能力场景脚本、Playwright 浏览器用例、证据约定）
 - [../tools/codis-bench/README.md](../tools/codis-bench/README.md)：独立 Go 性能压测组件（`codis-bench`）：零依赖跨平台编译、1024-slot 覆盖自证、噪声与持久化干扰检测、11 个测量项与 ABAB 交替对比

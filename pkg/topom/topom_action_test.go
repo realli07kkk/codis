@@ -22,16 +22,16 @@ func TestSlotActionPrepareRejectsNonValkeyServer(x *testing.T) {
 	t := openTopom(x)
 	defer t.Close()
 
-	redis8 := newFakeServerWithHandler(x, func(args []string) *redis.Resp {
+	stockRedis := newFakeServerWithHandler(x, func(args []string) *redis.Resp {
 		switch strings.ToUpper(args[0]) {
 		case "INFO":
-			return redis.NewBulkBytes([]byte("# Server\r\nserver_name:redis\r\nredis_version:8.6.3\r\n"))
+			return redis.NewBulkBytes([]byte("# Server\r\nserver_name:redis\r\n"))
 		case "SLOTSINFO":
 			return redis.NewError([]byte("ERR unknown command 'SLOTSINFO'"))
 		}
 		return nil
 	})
-	defer redis8.Close()
+	defer stockRedis.Close()
 
 	valkey := newFakeServer(x)
 	defer valkey.Close()
@@ -41,7 +41,7 @@ func TestSlotActionPrepareRejectsNonValkeyServer(x *testing.T) {
 	const gid2 = 300
 
 	contextUpdateGroup(x, t, &models.Group{Id: gid1, Servers: []*models.GroupServer{
-		{Addr: redis8.Addr},
+		{Addr: stockRedis.Addr},
 	}})
 	contextUpdateGroup(x, t, &models.Group{Id: gid2, Servers: []*models.GroupServer{
 		{Addr: valkey.Addr},
@@ -111,7 +111,7 @@ func TestSlotAction(x *testing.T) {
 	assert.Must(x, m.GroupId == gid)
 }
 
-func TestSlotActionExecutorSemiAsyncRedis8Response(x *testing.T) {
+func TestSlotActionExecutorSemiAsyncResponse(x *testing.T) {
 	t := openTopom(x)
 	defer t.Close()
 

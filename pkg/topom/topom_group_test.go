@@ -101,19 +101,19 @@ func TestGroupAddServerRequiresValkeyCodisServer(x *testing.T) {
 
 	assert.MustNoError(x, t.CreateGroup(1))
 
-	// Stock Redis 8: reports server_name:redis and has no SLOTSINFO.
-	redis8 := newFakeServerWithHandler(x, func(args []string) *redis.Resp {
+	// 原生 Redis 报告 server_name:redis，且不支持 SLOTSINFO。
+	stockRedis := newFakeServerWithHandler(x, func(args []string) *redis.Resp {
 		switch strings.ToUpper(args[0]) {
 		case "INFO":
-			return redis.NewBulkBytes([]byte("# Server\r\nserver_name:redis\r\nredis_version:8.6.3\r\n"))
+			return redis.NewBulkBytes([]byte("# Server\r\nserver_name:redis\r\n"))
 		case "SLOTSINFO":
 			return redis.NewError([]byte("ERR unknown command 'SLOTSINFO'"))
 		}
 		return nil
 	})
-	defer redis8.Close()
+	defer stockRedis.Close()
 
-	err := t.GroupAddServer(1, "", redis8.Addr)
+	err := t.GroupAddServer(1, "", stockRedis.Addr)
 	assert.Must(x, err != nil)
 	assert.Must(x, strings.Contains(err.Error(), `is not a Valkey codis-server (server_name="redis")`))
 

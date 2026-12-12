@@ -1,6 +1,6 @@
 # PITR 数据闪回
 
-Dashboard 支持编排单台 Redis 8 Codis Server 的 AOF 时间点截断恢复（PITR / 数据闪回）：把 keyspace 恢复到指定 unix 秒时间点，用于误删、误改、误 `FLUSH` 后的快速回滚。该能力默认关闭，复用 Redis 8 原生的 `aof-timestamp-enabled` 和 `valkey-check-aof --truncate-to-timestamp`，不修改 Redis C 源码。
+Dashboard 支持编排单台 Codis Server（Valkey 9.2.1）的 AOF 时间点截断恢复（PITR / 数据闪回）：把 keyspace 恢复到指定 unix 秒时间点，用于误删、误改、误 `FLUSH` 后的快速回滚。该能力默认关闭，复用 Valkey 原生的 `aof-timestamp-enabled` 和 `valkey-check-aof --truncate-to-timestamp`，不修改 Valkey C 源码。
 
 ## 配置
 
@@ -14,7 +14,7 @@ pitr_job_timeout = "30m"
 pitr_restart_command = ""
 ```
 
-Redis 8 Codis Server 的 `valkey.conf` 由运维预先开启：
+运维需预先在 Codis Server 的 `valkey.conf` 中启用以下设置。
 
 ```text
 appendonly yes
@@ -77,8 +77,8 @@ PITR job 只存在于 dashboard 进程内存：UUID v7 id、目标 server、`tru
 
 ## 行为边界
 
-- 只做单 Redis 8 Codis Server 级恢复，不做跨 group 全局一致性恢复，也不做指定 key 子集恢复。
-- 不修改 Redis 8 C 源码，不新增 Redis 命令；复用原生 `aof-timestamp-enabled` 和 `valkey-check-aof`。
+- 只做单台 Codis Server 的恢复，不做跨 group 全局一致性恢复，也不做指定 key 子集恢复。
+- 不修改 Valkey C 源码，不新增 Redis 命令；复用原生 `aof-timestamp-enabled` 和 `valkey-check-aof`。
 - 不自动开启 AOF 或 `aof-timestamp-enabled`，不管理 AOF 保留策略、轮转或备份；能恢复到多久取决于运维既有策略。
 - 不实现跨机 AOF 文件操作（scp/rsync/NFS/共享存储探测）；首版要求 dashboard 与目标 server 同机或共享文件系统。
 - 不编排 proxy 只读切换，不迁移 slot；恢复期间该 group 的写入失败由业务自行承担。
@@ -126,9 +126,9 @@ cancel 只是停止后续步骤并终止 `valkey-check-aof` 子进程的信号�
 - **S16：副本重同步未闭环**。`stepResync` 发送 `SLAVEOF` 后即进入收尾，同步进度与数据一致性需按运维手顺核对。
 - **S17：truncate 中取消的语义未定稿**。cancel 落在 truncate 期间时，当前结果是 `failed`（server down、snapshot 保留），而设计语义期望 `cancelled`；当前实现遵循“AOF 状态不确定绝不静默标 cancelled”。该语义仍需定稿。
 - **cancel 跨 step 的终态**。cancel 在 step 之间会终止为 `cancelled`；如果 cancel 落在会响应 ctx 的步骤中（如 truncate/restart/wait-load），该步骤以错误结束，job 为 `failed`；如果当前步骤正常完成，`runSteps` 会在下一步前以 `cancelled` 终止。如果 API 长时间停在某个非终态且 `steps` 中没有 failed，应按状态机未收尾处理。cancel 不是回滚。
-- **`--fix` 与 `--truncate-to-timestamp` 互斥**。Redis 8.6.3 的 `valkey-check-aof` 不能同时接受这两个参数；同时传 `--fix` 会打印 usage 并退出，不会截断。实现只传 `--truncate-to-timestamp`，运维手工排障时也不要把两者合并。
+- **`--fix` 与 `--truncate-to-timestamp` 互斥**。Valkey 9.2.1 的 `valkey-check-aof` 不能同时接受这两个参数；同时传 `--fix` 会打印 usage 并退出，不会截断。实现只传 `--truncate-to-timestamp`，运维手工排障时也不要把两者合并。
 - **`SHUTDOWN` 的返回值不可靠**。从客户端视角，`SHUTDOWN` 返回的 error 既可能是 server 拒绝命令（仍在线），也可能是 server 退出导致连接断开（已停）。实现忽略 error 类型，统一用新连接 `PING` 探活；只要还能 PING 通就判定 shutdown 失败，绝不 snapshot/truncate 一个仍在写的 AOF。
-- **snapshot 模型依赖 `valkey-check-aof` 的写入面**。当前只快照 manifest 和最后一个 segment，前提是工具只对最后一个文件就地 `ftruncate`、不改更早文件、不重写 manifest。该前提已在 vendored Redis 8.6.3 上核对；升级 Redis 后需要重新核对。pre/post stat diff 会在非最后文件发生变化时把 job 判为“不确定”失败并告警。
+- **snapshot 模型依赖 `valkey-check-aof` 的写入面**。当前只快照 manifest 和最后一个 segment，前提是工具只对最后一个文件就地 `ftruncate`、不改更早文件、不重写 manifest。当前实现见 [valkey-check-aof.c](../extern/valkey-9.2.1/src/valkey-check-aof.c) 中的 `last_file` 检查，升级 Valkey 时需重新核对。pre/post stat diff 会在非最后文件发生变化时把 job 判为“不确定”失败并告警。
 - **job 不持久化**。dashboard 重启会丢失 job 历史、步骤记录、per-server lock 和轮询状态；已停服的 server 不会因此自动恢复。高危操作期间不要重启 dashboard。
 - **snapshot 清理是 best-effort**。Remove 删除 snapshot 目录失败时只记录 warning，需要人工清理残留目录。
 - **单 server、秒级、依赖外部进程管理**。不做跨 group 全局恢复、指定 key 恢复、跨机文件操作、自动 AOF 开启、AOF 轮转/备份管理或 proxy 只读切换；恢复窗口内该 group 的写入失败不会被自动兜底。

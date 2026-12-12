@@ -126,7 +126,7 @@ behavior; `all` mode requires `etcd_register_online = true` and reads the etcd
 online records (`/codis3/{product}/online-proxies`), filtering duplicate or
 invalid records before building the fake node list.
 
-Redis Stream commands are supported as a constrained Redis 8 proxy-routing
+Redis Stream commands are supported as a constrained proxy-routing
 subset. Single-key commands such as `XADD`, `XDEL`, `XTRIM`, `XACK`, `XLEN`,
 `XPENDING`, `XRANGE`, and `XREVRANGE` are routed by their stream key. `XGROUP`
 supports `CREATE`, `SETID`, `DESTROY`, `CREATECONSUMER`, and `DELCONSUMER`,

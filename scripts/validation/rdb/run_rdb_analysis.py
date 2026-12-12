@@ -46,10 +46,7 @@ DEFAULT_OPTIONS = {
 WORKSPACE_RE = re.compile(r'^\s*rdb_analysis_workspace\s*=\s*"([^"]*)"', re.M)
 REMOTE_ENABLED_RE = re.compile(r"^\s*rdb_analysis_remote_fetch_enabled\s*=\s*true\s*$", re.M)
 REMOTE_AUTH_RE = re.compile(r'^\s*rdb_analysis_remote_fetch_auth\s*=\s*"([^"]*)"', re.M)
-# Valkey writes the RDB header as "VALKEY" + a 3-digit RDB version, e.g.
-# "VALKEY081" for RDB version 8. The legacy Redis 8.6.3 baseline
-# (``make codis-server-redis8``, "REDIS0013") is a different binary that this
-# script never starts, so only the Valkey header is accepted.
+# Valkey 文件头含三位 RDB 版本号，如版本 81 对应 VALKEY081。
 RDB_MAGIC_RE = re.compile(r"VALKEY\d{3}")
 
 

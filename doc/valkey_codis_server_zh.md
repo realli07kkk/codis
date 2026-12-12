@@ -2,7 +2,7 @@
 
 `make codis-server` 现在构建 **Valkey 9.2.1 + Codis 补丁** 的 `bin/codis-server`，它是 Codis 的后端 slot server：配置 `codis-enabled yes` 后进程进入 Codis 1024 slot 模式。本文是该引擎的行为与运维文档，描述配置面、slot 模型、tag 索引、25 条 `SLOTS*` 命令、同步/异步迁移、ACL、RDB HTTP 导出、线程约束、与 Redis 8 版本的差异以及运维提示。
 
-来源：决策与不变量见 [Valkey 9.2 实施契约](valkey9_codis_server_contract_zh.md)（D1–D15、§4、§7、附录 A/B），实际落地与偏差见 [实施记录](valkey9_implementation_record_zh.md)。`extern/redis-8.6.3` 与 `make codis-server-redis8` 只作为**切换期行为基准**保留，见 [Redis 8 Codis Server 扩展（遗留基线）](redis8_codis_server_zh.md)。
+来源：决策与不变量见 [Valkey 9.2 实施契约](valkey9_codis_server_contract_zh.md)（D1–D15、§4、§7、附录 A/B），实际落地与偏差见 [实施记录](valkey9_implementation_record_zh.md)。Redis 8 内嵌引擎已停用，原有实现见[历史文档](redis8_codis_server_zh.md)。
 
 验证状态：**2026-12-04 已在 ENV-03 完成 Linux 真机 A0–A8 功能与集成验证**（A6 30 分钟长稳与性能基线延后，见[真机验证记录](validation/valkey9_codis_server_zh.md)与[真机验证索引](validation/README.md)）。macOS 上的构建、Tcl 级与 e2e 冒烟只作预检，不计入真机结论。
 
@@ -284,4 +284,4 @@ Dashboard 侧配置键（`rdb_analysis_remote_fetch_enabled` / `_auth` / `_timeo
   ```
 - 当前 11 项用例包括 `valkey-a0-config-and-guards`、`valkey-a1-slot-hash-and-tagindex`、`valkey-a1-replication-swapdb`、`valkey-a2-sync-migration-wrapper`、`valkey-a3-async-migration-fence`、`valkey-a3-async-retry`、`valkey-a4-slotsrestore-types-ttl`、`valkey-a5-mixed-rdb-export-parse`、`valkey-a6-iothreads-coexistence`、`valkey-a7-proxy-valkey-commands`、`valkey-a8-node-admission`。
 
-相关文档：[valkey9_codis_server_contract_zh.md](valkey9_codis_server_contract_zh.md)（契约与验收表）、[valkey9_implementation_record_zh.md](valkey9_implementation_record_zh.md)（实施记录与偏差）、[redis8_codis_server_zh.md](redis8_codis_server_zh.md)（遗留基线）、[rdb_analysis_zh.md](rdb_analysis_zh.md)（dashboard RDB 分析）、[unsupported_cmds.md](unsupported_cmds.md)（proxy 命令边界）、[tutorial_zh.md](tutorial_zh.md)（集群部署与运维）。
+相关文档：[valkey9_codis_server_contract_zh.md](valkey9_codis_server_contract_zh.md)（契约与验收表）、[valkey9_implementation_record_zh.md](valkey9_implementation_record_zh.md)（实施记录与偏差）、[redis8_codis_server_zh.md](redis8_codis_server_zh.md)（已停用）、[rdb_analysis_zh.md](rdb_analysis_zh.md)（dashboard RDB 分析）、[unsupported_cmds.md](unsupported_cmds.md)（proxy 命令边界）、[tutorial_zh.md](tutorial_zh.md)（集群部署与运维）。

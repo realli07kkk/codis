@@ -45,7 +45,7 @@ func (o *HashObject) Rewrite() <-chan RedisCmd {
 			if o.isValkey {
 				o.readHashValkey() // Valkey 9.0 HASH_2 format: field, value, TTL (8-byte ms)
 			} else {
-				o.readHashTtl(true) // Redis 8.0 format: TTL (length), field, value
+				o.readHashTtl(true) // Redis 哈希字段依次存储变长 TTL、字段名和值
 			}
 		case rdbTypeHashWithExpiry23:
 			o.readHashListpackTtl(true)

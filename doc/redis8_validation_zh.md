@@ -1,6 +1,6 @@
-# Redis 8 验证与切换（遗留基线）
+# Redis 8 验证与切换（已停用）
 
-> **遗留基线文档**：本文的 gate、Linux 正式验证要求与切换手顺针对 `make codis-server-redis8` 产出的 Redis 8.6.3 基线。当前默认引擎是 Valkey 9.2.1，其实机状态见[真机验证索引](validation/README.md)与 [valkey_codis_server_zh.md](valkey_codis_server_zh.md)；Redis 8 树与目标的删除时点由负责人决策。
+> **历史文档，2026-12-12 已停用。** Redis 8 构建与验证入口已移除。下文命令和验收结果只适用于当时的版本。现行入口见[验证脚本索引](../scripts/validation/README.md)，Linux 验证记录见[真机验证索引](validation/README.md)。
 
 本文给出 Redis 8 遗留基线的验证门槛、Linux 正式验证要求和切换手顺；本地 macOS 结果只能证明验证编排与协议协作路径，不能替代 Linux 上的性能、fork/RDB、复制和部署包装结论。
 

@@ -11,9 +11,9 @@ import (
 	"github.com/CodisLabs/codis/pkg/proxy/redis/redistest"
 )
 
-const redis8ClientTestSlotID = 42
+const clientTestSlotID = 42
 
-func TestClientRedis8InfoFullFields(t *testing.T) {
+func TestClientInfoFullFields(t *testing.T) {
 	const info = "# Replication\r\n" +
 		"role:slave\r\n" +
 		"master_host:127.0.0.1\r\n" +
@@ -54,7 +54,7 @@ func TestClientRedis8InfoFullFields(t *testing.T) {
 	}
 }
 
-func TestClientRedis8InfoFullStandaloneDoesNotInventMasterAddr(t *testing.T) {
+func TestClientInfoFullStandaloneDoesNotInventMasterAddr(t *testing.T) {
 	s := newRedisClientTestServer(t, func(args []string) *redistest.Resp {
 		switch strings.ToUpper(args[0]) {
 		case "INFO":
@@ -81,7 +81,7 @@ func TestClientRedis8InfoFullStandaloneDoesNotInventMasterAddr(t *testing.T) {
 	}
 }
 
-func TestClientRedis8SetMasterUsesSlaveof(t *testing.T) {
+func TestClientSetMasterUsesSlaveof(t *testing.T) {
 	s := newRedisClientTestServer(t, func(args []string) *redistest.Resp {
 		switch strings.ToUpper(args[0]) {
 		case "MULTI":
@@ -130,7 +130,7 @@ func TestClientRedis8SetMasterUsesSlaveof(t *testing.T) {
 	}
 }
 
-func TestClientRedis8SetMasterWritesMasterUserForNamedAuth(t *testing.T) {
+func TestClientSetMasterWritesMasterUserForNamedAuth(t *testing.T) {
 	s := newRedisClientTestServer(t, func(args []string) *redistest.Resp {
 		switch strings.ToUpper(args[0]) {
 		case "AUTH":
@@ -196,7 +196,7 @@ func TestClientSetMasterIgnoresUnsupportedMasterUserClear(t *testing.T) {
 	}
 }
 
-func TestClientRedis8SelectTracksDatabase(t *testing.T) {
+func TestClientSelectTracksDatabase(t *testing.T) {
 	s := newRedisClientTestServer(t, func(args []string) *redistest.Resp {
 		if strings.ToUpper(args[0]) != "SELECT" {
 			t.Fatalf("unexpected command: %v", args)
@@ -295,7 +295,7 @@ func redisCommandExists(commands [][]string, want []string) bool {
 	return false
 }
 
-func TestClientRedis8SlotsInfoStrictShape(t *testing.T) {
+func TestClientSlotsInfoStrictShape(t *testing.T) {
 	s := newRedisClientTestServer(t, func(args []string) *redistest.Resp {
 		if strings.ToUpper(args[0]) != "SLOTSINFO" {
 			t.Fatalf("unexpected command: %v", args)
@@ -321,7 +321,7 @@ func TestClientRedis8SlotsInfoStrictShape(t *testing.T) {
 	}
 }
 
-func TestClientRedis8SlotsInfoRejectsMalformedShape(t *testing.T) {
+func TestClientSlotsInfoRejectsMalformedShape(t *testing.T) {
 	s := newRedisClientTestServer(t, func(args []string) *redistest.Resp {
 		return redistest.Array(redistest.Array(redistest.Int("3")))
 	})
@@ -337,7 +337,7 @@ func TestClientRedis8SlotsInfoRejectsMalformedShape(t *testing.T) {
 	}
 }
 
-func TestClientRedis8MigrationResponsesReturnRemainingCount(t *testing.T) {
+func TestClientMigrationResponsesReturnRemainingCount(t *testing.T) {
 	s := newRedisClientTestServer(t, func(args []string) *redistest.Resp {
 		switch strings.ToUpper(args[0]) {
 		case "SLOTSMGRTTAGSLOT":
@@ -355,14 +355,14 @@ func TestClientRedis8MigrationResponsesReturnRemainingCount(t *testing.T) {
 	}
 	defer c.Close()
 
-	remaining, err := c.MigrateSlot(redis8ClientTestSlotID, "127.0.0.1:6380")
+	remaining, err := c.MigrateSlot(clientTestSlotID, "127.0.0.1:6380")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if remaining != 7 {
 		t.Fatalf("sync remaining = %d", remaining)
 	}
-	remaining, err = c.MigrateSlotAsync(redis8ClientTestSlotID, "127.0.0.1:6380", &MigrateSlotAsyncOption{
+	remaining, err = c.MigrateSlotAsync(clientTestSlotID, "127.0.0.1:6380", &MigrateSlotAsyncOption{
 		MaxBulks: 200,
 		MaxBytes: 1024,
 		NumKeys:  100,
@@ -376,7 +376,7 @@ func TestClientRedis8MigrationResponsesReturnRemainingCount(t *testing.T) {
 	}
 }
 
-func TestClientRedis8RoleUppercasesArrayShape(t *testing.T) {
+func TestClientRoleUppercasesArrayShape(t *testing.T) {
 	s := newRedisClientTestServer(t, func(args []string) *redistest.Resp {
 		if strings.ToUpper(args[0]) != "ROLE" {
 			t.Fatalf("unexpected command: %v", args)
@@ -442,7 +442,7 @@ func TestClientPipelineCountsDriveRecycle(t *testing.T) {
 	}
 }
 
-func TestClientRedis8AuthDefaultUserPath(t *testing.T) {
+func TestClientAuthDefaultUserPath(t *testing.T) {
 	s := newRedisClientTestServer(t, func(args []string) *redistest.Resp {
 		if strings.ToUpper(args[0]) != "AUTH" || len(args) != 2 || args[1] != "secret" {
 			t.Fatalf("unexpected command: %v", args)
@@ -457,7 +457,7 @@ func TestClientRedis8AuthDefaultUserPath(t *testing.T) {
 	defer c.Close()
 }
 
-func TestClientRedis8AuthNamedUserPath(t *testing.T) {
+func TestClientAuthNamedUserPath(t *testing.T) {
 	s := newRedisClientTestServer(t, func(args []string) *redistest.Resp {
 		if strings.ToUpper(args[0]) != "AUTH" || len(args) != 3 || args[1] != "svc" || args[2] != "secret" {
 			t.Fatalf("unexpected command: %v", args)

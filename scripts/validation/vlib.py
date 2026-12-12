@@ -26,6 +26,8 @@ import urllib.request
 from pathlib import Path
 
 TRUNCATE_LIMIT = 4000
+VALKEY_VERSION = "9.2.1"
+GATE_ARTIFACTS = ("bin/codis-server", "bin/valkey-cli", "bin/valkey-benchmark", "config/valkey.conf")
 
 
 class ValidationError(Exception):
@@ -1518,7 +1520,7 @@ def render_redis_conf(
     replicaof=None,
     extra=None,
 ):
-    """Render a codis-server (Redis 8) config for a validation instance."""
+    """Render a codis-server (Valkey) config for a validation instance."""
     port = int(port)
     lines = [
         "port {}".format(port),

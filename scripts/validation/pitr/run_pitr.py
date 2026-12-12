@@ -25,7 +25,7 @@ import vlib
 SCRIPT = "scripts/validation/pitr/run_pitr.py"
 FEATURE = "pitr-flashback"
 SCOPE = (
-    "single Redis 8 Codis Server PITR orchestrated by codis-dashboard on a local "
+    "single Valkey Codis Server PITR orchestrated by codis-dashboard on a local "
     "validation cluster; cross-group consistency, proxy read-only switching, "
     "performance and FE browser interaction are out of scope"
 )

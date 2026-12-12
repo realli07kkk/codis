@@ -21,8 +21,6 @@ endef
 VERSION_LDFLAGS = -ldflags "$$(cat bin/version.ldflags)"
 # Valkey 9.2.1 is the only engine built into codis-server (doc/valkey9_codis_server_contract_zh.md).
 VALKEY9_DIR ?= extern/valkey-9.2.1
-# Redis 8.6.3 is kept only for the legacy `codis-server-redis8` baseline target until P3.
-REDIS8_DIR ?= extern/redis-8.6.3
 TARGET_PLATFORMS ?= darwin/arm64 linux/amd64 linux/arm64
 HOST_OS := $(shell go env GOHOSTOS)
 HOST_ARCH := $(shell go env GOHOSTARCH)
@@ -45,11 +43,12 @@ endif
 TARGET_CC_VAR := PLATFORM_CC_$(TARGET_VAR)
 TARGET_CXX_VAR := PLATFORM_CXX_$(TARGET_VAR)
 TARGET_CGO_ENABLED_VAR := PLATFORM_CGO_ENABLED_$(TARGET_VAR)
-TARGET_REDIS_MAKE_ARGS_VAR := PLATFORM_REDIS_MAKE_ARGS_$(TARGET_VAR)
+# 保持已有平台构建参数名兼容，参数只传给 Valkey。
+TARGET_VALKEY_MAKE_ARGS_VAR := PLATFORM_REDIS_MAKE_ARGS_$(TARGET_VAR)
 TARGET_CC := $($(TARGET_CC_VAR))
 TARGET_CXX := $($(TARGET_CXX_VAR))
 TARGET_CGO_ENABLED := $(or $($(TARGET_CGO_ENABLED_VAR)),$(CGO_ENABLED),1)
-TARGET_REDIS_MAKE_ARGS := $($(TARGET_REDIS_MAKE_ARGS_VAR))
+TARGET_VALKEY_MAKE_ARGS := $($(TARGET_VALKEY_MAKE_ARGS_VAR))
 GO_BUILD_ENV = GOOS=$(TARGET_OS) GOARCH=$(TARGET_ARCH) CGO_ENABLED=$(TARGET_CGO_ENABLED) $(if $(TARGET_CC),CC="$(TARGET_CC)")
 # Optional PGO profile passed to the two hot-path binaries (codis-proxy,
 # codis-shake). `go build` defaults to -pgo=auto, which already picks up
@@ -64,9 +63,9 @@ PGO_PROFILE ?=
 PGO_FLAG = $(if $(strip $(PGO_PROFILE)),-pgo=$(strip $(PGO_PROFILE)))
 # PYTHON=python3 is explicit: upstream skips the commands.def generation rule entirely when
 # it cannot find an interpreter, which would silently build against a stale commands.def.
-REDIS_BUILD_ENV = $(if $(TARGET_CC),CC="$(TARGET_CC)") $(if $(TARGET_CXX),CXX="$(TARGET_CXX)") PYTHON=python3 $(TARGET_REDIS_MAKE_ARGS)
+VALKEY_BUILD_ENV = $(if $(TARGET_CC),CC="$(TARGET_CC)") $(if $(TARGET_CXX),CXX="$(TARGET_CXX)") PYTHON=python3 $(TARGET_VALKEY_MAKE_ARGS)
 
-.PHONY: build-all host-build-all build-host codis-deps jemalloc-config jemalloc-source-restore validate-target-platform check-target-platforms check-target-platform default-configs build-platforms release-platforms build-platform build-platform-artifact build-no-redis-platform codis-dashboard codis-proxy codis-admin codis-ha codis-fe codis-shake codis-server codis-server-redis8 server-configs check-server-toolchain check-pgo pgo-info clean-gotest clean distclean gotest gobench lint demo
+.PHONY: build-all host-build-all build-host codis-deps jemalloc-config jemalloc-source-restore validate-target-platform check-target-platforms check-target-platform default-configs build-platforms release-platforms build-platform build-platform-artifact build-no-redis-platform codis-dashboard codis-proxy codis-admin codis-ha codis-fe codis-shake codis-server server-configs check-server-toolchain check-pgo pgo-info clean-gotest clean distclean gotest gobench lint demo
 
 build-all: host-build-all
 
@@ -175,7 +174,7 @@ build-platform-artifact: codis-deps check-server-toolchain check-pgo
 	$(GO_BUILD_ENV) go build $(PGO_FLAG) $(VERSION_LDFLAGS) -o $(TARGET_DIR)/codis-shake ./cmd/shake
 	$(call copy-fe-assets,$(TARGET_DIR))
 	@$(MAKE) --no-print-directory --quiet -C $(VALKEY9_DIR) TARGET_OS= TARGET_ARCH= clean
-	$(REDIS_BUILD_ENV) $(MAKE) -j4 -C $(VALKEY9_DIR)/ TARGET_OS= TARGET_ARCH=
+	$(VALKEY_BUILD_ENV) $(MAKE) -j4 -C $(VALKEY9_DIR)/ TARGET_OS= TARGET_ARCH=
 	@cp -f $(VALKEY9_DIR)/src/valkey-server $(TARGET_DIR)/codis-server
 	@cp -f $(VALKEY9_DIR)/src/valkey-benchmark $(TARGET_DIR)/
 	@cp -f $(VALKEY9_DIR)/src/valkey-cli $(TARGET_DIR)/
@@ -286,8 +285,8 @@ server-configs:
 
 codis-server: check-server-toolchain
 	@mkdir -p bin config
-	@rm -f bin/codis-server bin/redis-server bin/redis-benchmark bin/redis-cli bin/redis-sentinel bin/redis-check-aof bin/redis-check-rdb
-	$(REDIS_BUILD_ENV) $(MAKE) -j4 -C $(VALKEY9_DIR)/ TARGET_OS= TARGET_ARCH=
+	@rm -f bin/codis-server
+	$(VALKEY_BUILD_ENV) $(MAKE) -j4 -C $(VALKEY9_DIR)/ TARGET_OS= TARGET_ARCH=
 	@cp -f $(VALKEY9_DIR)/src/valkey-server bin/codis-server
 	@cp -f $(VALKEY9_DIR)/src/valkey-benchmark bin/
 	@cp -f $(VALKEY9_DIR)/src/valkey-cli bin/
@@ -296,25 +295,6 @@ codis-server: check-server-toolchain
 	@cp -f $(VALKEY9_DIR)/src/valkey-check-rdb bin/
 	@$(MAKE) --no-print-directory server-configs
 	@bin/codis-server --version | grep -q 'v=9\.2\.1' || { echo "ERROR: bin/codis-server is not Valkey 9.2.1:"; bin/codis-server --version; exit 1; }
-
-# Legacy Redis 8 baseline for the Valkey 9.2 cutover. It builds from its own tree and
-# never depends on the Valkey-based `codis-server` target, so Valkey cannot be copied
-# as a Redis 8 artifact (D2 in doc/valkey9_codis_server_contract_zh.md). Removed in
-# P3 after the Linux real-machine gates pass.
-codis-server-redis8: check-server-toolchain
-	@mkdir -p bin config
-	@rm -f bin/codis-server-redis8 bin/redis-benchmark-redis8 bin/redis-cli-redis8 bin/redis-sentinel-redis8
-	$(REDIS_BUILD_ENV) $(MAKE) -j4 -C $(REDIS8_DIR)/ TARGET_OS= TARGET_ARCH=
-	@cp -f $(REDIS8_DIR)/src/redis-server bin/codis-server-redis8
-	@cp -f $(REDIS8_DIR)/src/redis-benchmark bin/redis-benchmark-redis8
-	@cp -f $(REDIS8_DIR)/src/redis-cli bin/redis-cli-redis8
-	@cp -f $(REDIS8_DIR)/src/redis-sentinel bin/redis-sentinel-redis8
-
-	@awk '1; /^[[:space:]]*databases[[:space:]]+[0-9]+([[:space:]]*#.*)?$$/ && !injected { print ""; print "# Enable Codis 1024-slot mode for the packaged Codis Server."; print "codis-enabled yes"; print ""; print "# Codis slot migration auth. Empty values keep using requirepass for backward-compatible"; print "# migration auth. Set both fields to use an ACL named user."; print "codis-migration-auth-user \"\""; print "codis-migration-auth-pass \"\""; injected=1 }' $(REDIS8_DIR)/redis.conf | sed -e 's/[[:blank:]]*$$//' > config/redis8.conf
-	@grep -q '^codis-enabled yes$$' config/redis8.conf
-	@sed -e "s/^sentinel/# sentinel/g" -e 's/[[:blank:]]*$$//' $(REDIS8_DIR)/sentinel.conf > config/sentinel8.conf
-	@awk '1; /^protected-mode no$$/ { print ""; print "# Codis packaging note: Sentinel protected mode is disabled above. Restrict"; print "# exposure with firewall rules or override this setting."; }' config/sentinel8.conf > config/sentinel8.conf.tmp
-	@mv config/sentinel8.conf.tmp config/sentinel8.conf
 
 clean-gotest:
 	@rm -rf ./pkg/topom/gotest.tmp
@@ -325,7 +305,6 @@ clean: clean-gotest
 
 distclean: clean
 	@if [ -d "$(VALKEY9_DIR)" ]; then $(MAKE) --no-print-directory --quiet -C $(VALKEY9_DIR) distclean; fi
-	@if [ -d "$(REDIS8_DIR)" ]; then $(MAKE) --no-print-directory --quiet -C $(REDIS8_DIR) distclean; fi
 
 gotest: codis-deps
 	go test $(VERSION_LDFLAGS) ./cmd/... ./pkg/...

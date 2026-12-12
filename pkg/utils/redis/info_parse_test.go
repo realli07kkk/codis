@@ -13,7 +13,7 @@ import (
 
 func TestClientInfoParsing(t *testing.T) {
 	const info = "# Server\r\n" +
-		"redis_version:8.0.0\r\n" +
+		"redis_version:7.2.4\r\n" +
 		"no colon in this line\r\n" +
 		":empty-key-ignored\r\n" +
 		"  padded_key  :  padded value  \r\n" +
@@ -39,7 +39,7 @@ func TestClientInfoParsing(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string]string{
-		"redis_version": "8.0.0",
+		"redis_version": "7.2.4",
 		"padded_key":    "padded value",
 		"dup":           "second",
 	}

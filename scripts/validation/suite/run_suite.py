@@ -43,34 +43,7 @@ SCOPE = (
     "formal cutover verdict stay with the feature scripts"
 )
 
-# Functional gates. ``valkey`` is the default: the suite runs against
-# bin/codis-server (Valkey 9.2.1) with bin/valkey-cli / bin/valkey-benchmark and
-# config/valkey.conf. ``redis8`` is the explicit legacy baseline whose artifacts
-# come from ``make codis-server-redis8`` (bin/codis-server-redis8,
-# bin/redis-cli-redis8, bin/redis-benchmark-redis8, config/redis8.conf) and the
-# Redis 8.6.3 Codis Tcl suites under extern/redis-8.6.3.
-GATES = {
-    "valkey": {
-        "label": "Valkey 9.2.1（默认 gate）",
-        "server": "bin/codis-server",
-        "cli": "bin/valkey-cli",
-        "benchmark": "bin/valkey-benchmark",
-        "server_conf": "config/valkey.conf",
-        "tcl_root": None,
-        "prepare": None,
-    },
-    "redis8": {
-        "label": "Redis 8.6.3 基线（仅显式 --gate redis8 / --baseline redis8）",
-        "server": "bin/codis-server-redis8",
-        "cli": "bin/redis-cli-redis8",
-        "benchmark": "bin/redis-benchmark-redis8",
-        "server_conf": "config/redis8.conf",
-        "tcl_root": "extern/redis-8.6.3",
-        "prepare": "make codis-server-redis8",
-    },
-}
-GATE_CHOICES = tuple(sorted(GATES))
-DEFAULT_GATE = "valkey"
+GATE_LABEL = "Valkey {}".format(vlib.VALKEY_VERSION)
 CLUSTER_PLACEHOLDER = "<cluster.json>"
 
 STEPS = (
@@ -86,8 +59,8 @@ STEPS = (
     },
     {
         "id": "gate",
-        "title": "功能 gate（gotest / Tcl / e2e；默认 Valkey，--gate redis8 走基线）",
-        "script": "redis8/run_functional_gate.py",
+        "title": "Valkey 功能 gate（gotest / 产物检查 / e2e）",
+        "script": "valkey/run_functional_gate.py",
     },
     {
         "id": "security",
@@ -221,15 +194,6 @@ PLAYWRIGHT_COUNTS = (
 )
 
 
-def gate_artifacts(gate):
-    """Return the artifact list the selected gate drives."""
-    spec = GATES[gate]
-    artifacts = [spec["server"], spec["cli"], spec["benchmark"], spec["server_conf"]]
-    if spec["tcl_root"]:
-        artifacts.append(spec["tcl_root"])
-    return artifacts
-
-
 def build_parser():
     parser = argparse.ArgumentParser(
         description=(
@@ -239,31 +203,13 @@ def build_parser():
         ),
         epilog=(
             "steps: {steps} (setup/teardown follow the run).\n"
-            "gates:\n"
-            "  --gate valkey (default): bin/codis-server (Valkey 9.2.1), "
-            "bin/valkey-cli, bin/valkey-benchmark, config/valkey.conf.\n"
-            "  --gate redis8 (baseline, alias --baseline redis8): the legacy "
-            "artifacts of `make codis-server-redis8` — bin/codis-server-redis8, "
-            "bin/redis-cli-redis8, bin/redis-benchmark-redis8, config/redis8.conf, "
-            "plus the Redis 8.6.3 Codis Tcl suites under extern/redis-8.6.3.\n"
             "--list prints the plan (steps, commands, artifacts) without executing."
         ).format(steps=", ".join(SELECTABLE_IDS)),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--repo", help="repository root (default: auto-detected)")
-    parser.add_argument(
-        "--gate",
-        choices=GATE_CHOICES,
-        default=DEFAULT_GATE,
-        help="functional gate to run (default: valkey; redis8 is the legacy baseline)",
-    )
-    parser.add_argument(
-        "--baseline",
-        dest="gate",
-        choices=("redis8",),
-        default=argparse.SUPPRESS,
-        help="alias of --gate redis8 (legacy Redis 8.6.3 baseline)",
-    )
+    # 已有调用方可以继续显式指定 Valkey。
+    parser.add_argument("--gate", choices=("valkey",), default="valkey", help=argparse.SUPPRESS)
     parser.add_argument(
         "--list",
         action="store_true",
@@ -527,8 +473,6 @@ class Suite(object):
             return "skip (--skip)"
         if self.args.only and step_id not in self.args.only and not spec.get("infra"):
             return "skip (--only)"
-        if step_id == "valkey" and self.args.gate != "valkey":
-            return "skip (--gate {})".format(self.args.gate)
         if step_id == "browser" and not self.args.with_browser:
             return "skip (--with-browser not set)"
         if step_id == "benchmark" and not self.args.with_benchmark:
@@ -555,13 +499,10 @@ class Suite(object):
         """Print every step with its command and status, then return 0."""
         self.planning = True
         try:
-            gate = GATES[self.args.gate]
             out = sys.stdout
             out.write("suite plan (--list: nothing is executed)\n")
-            out.write("  gate: {} — {}\n".format(self.args.gate, gate["label"]))
-            out.write("  artifacts: {}\n".format(", ".join(gate_artifacts(self.args.gate))))
-            if gate["prepare"]:
-                out.write("  prepare: {} (the build step only builds the Valkey artifacts)\n".format(gate["prepare"]))
+            out.write("  gate: {} — {}\n".format(self.args.gate, GATE_LABEL))
+            out.write("  artifacts: {}\n".format(", ".join(vlib.GATE_ARTIFACTS)))
             out.write(
                 "  mode: {}\n".format(
                     "--fast reuses bin/ and the gate runs --only e2e"
@@ -647,9 +588,6 @@ class Suite(object):
                 continue
             if only and step_id not in only and not spec.get("infra"):
                 self._note_skip(spec, "not selected by --only")
-                continue
-            if step_id == "valkey" and self.args.gate != "valkey":
-                self._note_skip(spec, "not applicable under --gate {}".format(self.args.gate))
                 continue
             if step_id == "browser" and not self.args.with_browser:
                 self._note_skip(spec, "not requested")
@@ -765,13 +703,11 @@ class Suite(object):
         if step_id == "gate":
             argv = [
                 python,
-                str(scripts / "redis8" / "run_functional_gate.py"),
+                str(scripts / "valkey" / "run_functional_gate.py"),
                 "--repo",
                 repo,
                 "--output",
                 evidence,
-                "--gate",
-                self.args.gate,
                 # The build step already ran make build-all (or --fast reused bin/).
                 "--skip-build",
             ]
@@ -1187,13 +1123,7 @@ class Suite(object):
             )
         if self.args.fast:
             notes.append("fast mode: build step skipped build-all/platform, gate ran --only e2e")
-        notes.append("gate: {} — {}".format(self.args.gate, GATES[self.args.gate]["label"]))
-        if GATES[self.args.gate]["prepare"]:
-            notes.append(
-                "gate artifacts must be prepared with `{}` before the gate step".format(
-                    GATES[self.args.gate]["prepare"]
-                )
-            )
+        notes.append("gate: {} — {}".format(self.args.gate, GATE_LABEL))
         if self.args.cluster:
             notes.append("external cluster used; setup and teardown skipped")
         if self.args.keep_cluster:
@@ -1217,7 +1147,7 @@ class Suite(object):
             "cluster": str(self.cluster_path) if self.cluster_path else None,
             "etcd": self.etcd_info(),
             "gate": self.args.gate,
-            "gate_artifacts": gate_artifacts(self.args.gate),
+            "gate_artifacts": vlib.GATE_ARTIFACTS,
             "fast": bool(self.args.fast),
             "with_build": not self.args.fast,
             "with_gotest": bool(self.args.with_gotest),
@@ -1265,7 +1195,7 @@ class Suite(object):
                 (vlib.host_summary() or {}).get("python"),
             ),
             "- product: `{}`".format(self.product()),
-            "- gate: `{}` — {}".format(self.args.gate, GATES[self.args.gate]["label"]),
+            "- gate: `{}` — {}".format(self.args.gate, GATE_LABEL),
             "- cluster.json: `{}`".format(self.display_path(self.cluster_path) if self.cluster_path else "—"),
             "- etcd: {}{}".format(
                 etcd.get("mode") or "—",

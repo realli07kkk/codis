@@ -102,7 +102,7 @@ const (
 	typeHashListPackWithHfeRc // rdb 12 (only redis 7.4 rc)
 	typeHashWithHfe           // since rdb 12 (redis 7.4)
 	typeHashListPackWithHfe   // since rdb 12 (redis 7.4)
-	typeStreamListPacks4      // since rdb 13 (redis 8.6, IDMP metadata)
+	typeStreamListPacks4      // since RDB v13 (IDMP metadata)
 
 	typeHash2    = typeHashWithHfeRc         // Hash with field-level expiration (Valkey 9+)
 	typePathHash = typeHashListPackWithHfeRc // Path hash, Valkey 9.2 (reuses the Redis 7.4 rc code)
@@ -553,7 +553,7 @@ func (dec *Decoder) parse(cb func(object model.RedisObject) bool) error {
 				return err
 			}
 			continue
-		} else if b == opCodeSlotImport { // opcode 243: Valkey=SlotImport, Redis 8.0+=KeyMeta
+		} else if b == opCodeSlotImport { // opcode 243: Valkey=SlotImport, Redis=KeyMeta
 			if dec.valkey {
 				// Valkey 9+: slot import state
 				job, err := dec.readString()
@@ -578,7 +578,7 @@ func (dec *Decoder) parse(cb func(object model.RedisObject) bool) error {
 				}
 				_, _ = job, ranges // safe to skip
 			} else {
-				// Redis 8.0+: RDB_OPCODE_KEY_META. Skip module metadata before
+				// Redis RDB_OPCODE_KEY_META. Skip module metadata before
 				// the actual object type; analysis does not need module metadata.
 				if err := dec.skipKeyMetadata(); err != nil {
 					return err

@@ -3,7 +3,7 @@
         "summary": "Authenticate a Codis asynchronous migration restore connection with ACL username and password.",
         "complexity": "O(N) where N is the number of configured passwords for the user.",
         "group": "connection",
-        "since": "8.6.3",
+        "since": "9.2.1",
         "arity": 3,
         "function": "slotsrestoreAsyncAuth2Command",
         "command_flags": [

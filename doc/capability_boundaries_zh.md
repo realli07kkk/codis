@@ -97,7 +97,7 @@ Codis 的目标是让业务像用单机 Redis 一样使用可扩缩容的 Redis 
 
 | 能力 | 支持 | 明确不支持或限制 |
 | --- | --- | --- |
-| 默认构建 | `make` / `make build-all` 产出当前机器可运行的根 `bin/` 产物；`codis-server` 默认内嵌 Valkey 9.2.1 并启用 `codis-enabled yes`；`make codis-server-redis8` 只作为遗留基线 | 不承诺 Linux 性能基线、fork/RDB、复制、部署包装与最终生产切换结论；不承诺跨大版本 RDB/AOF 兼容；Codis 模式不支持 forkless BGSAVE |
+| 默认构建 | `make` / `make build-all` 产出当前机器可运行的根 `bin/` 产物；`codis-server` 只内嵌 Valkey 9.2.1 并启用 `codis-enabled yes` | 不承诺 Linux 性能基线、fork/RDB、复制、部署包装与最终生产切换结论；不承诺跨大版本 RDB/AOF 兼容；Codis 模式不支持 forkless BGSAVE |
 | 平台矩阵 | 发布入口按 `darwin/arm64`、`linux/amd64`、`linux/arm64` 等目标生成独立目录，每个目录是一个平台的完整产物集合 | 不保证在任意 host 上交叉构建任意 target，完整产物仍依赖目标平台环境或配置好的 C/cgo toolchain；不是纯 Go cross build，proxy 与 Codis Server 仍含 C/cgo 边界 |
 | 构建边界 | 构建前检查目标平台与必要工具链，条件不满足直接报错 | 不改变运行期协议、proxy 路由、dashboard 行为或 Valkey 数据格式；不负责 CI 发布流水线、release 包上传或生产部署编排 |
 
@@ -108,7 +108,7 @@ Codis 的目标是让业务像用单机 Redis 一样使用可扩缩容的 Redis 
 | 引擎 | Valkey 9.2.1（`extern/valkey-9.2.1/`）：`server_name=valkey`、`valkey_version=9.2.1`，`redis_version` 恒为兼容标识 7.2.4，RDB 文件头 `VALKEY081` |
 | 验证状态 | **2026-12-04 已在 ENV-03 完成 Linux 真机 A0–A8 功能与集成验证**（详见 [valkey9_codis_server_zh.md](validation/valkey9_codis_server_zh.md) 与 [真机验证索引](validation/README.md)）；A6 30 分钟长稳压测与性能基线按要求延后 |
 | 已知缺口 | 异步迁移的 RedisShake 侧 sentinel / cluster 读取器、`PreferReplica` 与 diskless EOF 帧未验证；14 条 Valkey 命令在 proxy 两条迁移路径（`ForwardSync` / `ForwardSemiAsync`）下的断言待补；Codis 模式不支持 forkless BGSAVE；Path Hash 的字段级 RDB 分析推迟到 P4 |
-| 遗留基线 | `extern/redis-8.6.3/` 与 `make codis-server-redis8` 只是切换期行为基准；A0–A8 已于 ENV-03 登记完成，是否连同 `config/redis8.conf`、`config/sentinel8.conf` 一起删除待负责人决策 |
+| 旧引擎 | 内嵌 Redis 8 已停用，仓库已移除对应的源码、构建目标、配置和验证入口。离线 RDB 解析与外部数据迁移能力独立保留。 |
 
 ## 相关文档
 
@@ -120,6 +120,6 @@ Codis 的目标是让业务像用单机 Redis 一样使用可扩缩容的 Redis 
 - [proxy_mirror_zh.md](proxy_mirror_zh.md)：命令镜像（Mirror）的配置、观测与运维须知；设计稿见 [proxy_mirror_design_zh.md](proxy_mirror_design_zh.md)。
 - [rdb_analysis_zh.md](rdb_analysis_zh.md)：RDB Analysis 使用方式与边界。
 - [valkey_codis_server_zh.md](valkey_codis_server_zh.md)：当前引擎（Valkey 9.2.1 Codis Server）的配置面、slot 模型与迁移命令。
-- [redis8_codis_server_zh.md](redis8_codis_server_zh.md)：遗留基线（`make codis-server-redis8` 产出的 Redis 8 Codis Server）；A0–A8 已于 ENV-03 登记，删除时点待负责人决策。
+- [redis8_codis_server_zh.md](redis8_codis_server_zh.md) 保留已停用的内嵌 Redis 8 扩展记录。
 - [build_and_release_zh.md](build_and_release_zh.md)：构建、平台矩阵与发布产物。
 - [etcd_3_7_release_notes_zh.md](etcd_3_7_release_notes_zh.md)：新线首个采用 etcd 3.7 的版本说明（版本分界、不兼容变更、未适配项）。

@@ -15,17 +15,16 @@
 | `make codis-proxy` | 只构建 proxy（带 `cgo_jemalloc`），并重写 `config/proxy.toml`；Linux 上会先跑 `jemalloc-config` |
 | `make codis-shake` | 构建数据迁移 worker `bin/codis-shake` |
 | `make codis-server` | 构建内嵌 Valkey 9.2.1，产出 `bin/codis-server` 与 `valkey-*` helper，并重写 `config/valkey.conf`、`config/sentinel.conf` |
-| `make codis-server-redis8` | 遗留基线目标：独立配方（不依赖 `codis-server`），从 `extern/redis-8.6.3` 产出 `bin/codis-server-redis8`、`bin/redis-*-redis8` 与 `config/redis8.conf`、`config/sentinel8.conf`；A0–A8 已于 ENV-03 登记，是否随 Redis 8 树删除待负责人决策 |
 | `make build-platforms` / `make release-platforms` | 按 `TARGET_PLATFORMS` 矩阵构建平台产物到 `bin/<os>-<arch>/` |
-| `make build-no-redis-platform` | 只构建 Go 入口与 FE assets 到 `bin/<os>-<arch>-no-redis/`，不含 Redis Server |
+| `make build-no-redis-platform` | 只构建 Go 入口与 FE assets 到 `bin/<os>-<arch>-no-redis/`，不含 Codis Server |
 | `make clean` | 删除 `bin/`、`scripts/tmp/` 和 `pkg/topom/gotest.tmp` |
-| `make distclean` | 在 `clean` 之上再清理两个内嵌引擎树（Valkey 9.2.1 与遗留 Redis 8，含 jemalloc）的构建输出 |
+| `make distclean` | 在 `clean` 基础上清理内嵌 Valkey 9.2.1 及其 jemalloc 构建输出 |
 
 几个容易踩到的行为：
 
 - `make codis-proxy` 和 `make codis-dashboard` 会顺带刷新对应默认配置文件，配置文件格式属于对外契约，不要随手改动。
 - `make codis-server` 生成 `config/valkey.conf` 时会在 `databases` 行后注入 `codis-enabled yes`（1024 slot 模式）和 `codis-migration-auth-user` / `codis-migration-auth-pass` 空占位，并校验注入结果；`config/sentinel.conf` 由 Valkey 9.2.1 的 `sentinel.conf` 注释掉 `sentinel` 行后生成。这两份文件是生成物，改配置模板请改 `extern/valkey-9.2.1` 下的原始文件。
-- Go 单组件 target 依赖 `codis-deps`，创建 `bin/`、`config/`、`scripts/tmp/` 并用 `version` 脚本生成 `bin/version` 与 `bin/version.ldflags`。`codis-server` target 直接构建内嵌 Valkey 9.2.1；`codis-server-redis8` 是独立配方，不继承 `codis-server`。
+- Go 单组件 target 依赖 `codis-deps`，创建 `bin/`、`config/`、`scripts/tmp/` 并用 `version` 脚本生成 `bin/version` 与 `bin/version.ldflags`。`codis-server` target 直接构建内嵌 Valkey 9.2.1。
 
 绕过 make 直接构建单个组件也能跑通，代价是不会刷新默认配置，适合快速验证：
 
@@ -47,7 +46,7 @@ go build -tags cgo_jemalloc -o bin/codis-proxy ./cmd/proxy
 
 ## 编译 codis-server（内嵌 Valkey 9.2.1）
 
-`make codis-server` 进入 `extern/valkey-9.2.1` 用 `make -j4` 构建上游 Valkey 9.2.1，然后拷贝 `valkey-server`、`valkey-benchmark`、`valkey-cli`、`valkey-sentinel`、`valkey-check-aof`、`valkey-check-rdb` 到 `bin/`，并断言 `bin/codis-server --version` 含 `v=9.2.1`。遗留的 Redis 8.6.3 基线由 `make codis-server-redis8` 从 `extern/redis-8.6.3` 构建，只用于行为对拍；A0–A8 已于 ENV-03 登记，是否删除待负责人决策。
+`make codis-server` 进入 `extern/valkey-9.2.1` 用 `make -j4` 构建上游 Valkey 9.2.1，然后拷贝 `valkey-server`、`valkey-benchmark`、`valkey-cli`、`valkey-sentinel`、`valkey-check-aof`、`valkey-check-rdb` 到 `bin/`，并断言 `bin/codis-server --version` 含 `v=9.2.1`。Redis 8 内嵌引擎已停用。升级旧工作区时，先用 `make clean` 清理旧产物，再执行 `make build-all`。
 
 ### 依赖工具链
 
@@ -101,7 +100,7 @@ make build-no-redis-platform TARGET_OS=darwin TARGET_ARCH=arm64
 
 - 每个平台的 `bin/<os>-<arch>/` 包含 `codis-dashboard`、`codis-proxy`、`codis-admin`、`codis-ha`、`codis-fe`、`codis-shake`、`assets/`、`codis-server` 及 Valkey helper，另附四份默认配置。`bin/<os>-<arch>-no-redis/` 包含同一组 Go 二进制、`assets/` 和配置。
 - **平台校验**：`TARGET_OS` 只接受 `darwin` / `linux`，`TARGET_ARCH` 只接受 `amd64` / `arm64`，label 还要过字符白名单检查。校验发生在 `rm -rf bin/<label>` 之前，任何直接调用产物写入 target 的方式都绕不过去。
-- **交叉构建 fail-fast**：target 与 host 不一致时，必须显式设置 `ALLOW_CROSS_FULL_BUILD=1` 并提供目标编译器（`PLATFORM_CC_<os>_<arch>`，必要时 `PLATFORM_CXX_<os>_<arch>`），否则命令直接失败并打印 host、target 和缺失条件，不会把 host 的 Valkey/Redis 产物复制成 target 产物。
+- **交叉构建 fail-fast**：target 与 host 不一致时，必须显式设置 `ALLOW_CROSS_FULL_BUILD=1` 并提供目标编译器（`PLATFORM_CC_<os>_<arch>`，必要时 `PLATFORM_CXX_<os>_<arch>`），否则命令直接失败并打印 host、target 和缺失条件，不会把 host 的 Valkey 产物复制成 target 产物。
 - **配置生成在 host 侧**：`default-configs` 先用 host 可执行程序生成配置到 `scripts/tmp/default-config-bin`，平台构建只复制配置，绝不在 host 上运行目标平台二进制。
 - **产物平台自检**：构建结束对 `codis-dashboard`、`codis-proxy`、`codis-server` 跑 `file`，按目标平台匹配 Mach-O / ELF 与架构特征，不匹配即失败。
 
@@ -128,7 +127,7 @@ make build-no-redis-platform TARGET_OS=darwin TARGET_ARCH=arm64
 
 [`../scripts/validation/build/run_build_contract.py`](../scripts/validation/build/run_build_contract.py) 校验本文提到的构建目标与 CLI 契约，共 8 个 case：`build-all`（`make build-all`）、`binaries-version`（每个产物 `--version`，并断言 `codis-server` 是 Valkey 9.2.1、产物名是 `valkey-cli` / `valkey-check-aof`）、`default-config-dashboard` / `default-config-proxy`（`--default-config` 输出与 `config/dashboard.toml`、`config/proxy.toml` 逐行一致）、`help-no-legacy-coordinator`（各组件 `--help` 不出现旧 coordinator 选项 token）、`legacy-option-rejected`（`--filesystem` / `--zookeeper` 在解析阶段被拒并给出旧线 SHA）、`platform-no-redis-host`（host 平台 `make build-no-redis-platform` 的产物清单）、`gotest`（可选，需 `--with-gotest`）。它只做 host 平台：跨平台产物仍依赖目标工具链（`ALLOW_CROSS_FULL_BUILD=1` + `PLATFORM_CC_<os>_<arch>`），不覆盖运行期行为、性能与交叉 C 工具链构建。
 
-`binaries-version` 的版本契约是 `Valkey` + `v=9.2.1`（`VALKEY_VERSION` 常量），同时校验 helper 的名称，遗留的 `redis-*` 产物不能静默通过。一键套件的功能 gate 默认走 Valkey 产物（`bin/codis-server`、`bin/valkey-cli`、`bin/valkey-benchmark`、`config/valkey.conf`），`--gate redis8` 或 `--baseline redis8` 才切到 `make codis-server-redis8` 的遗留基线产物与 `extern/redis-8.6.3` 的 Tcl 套件（见 [scripts/validation/README.md](../scripts/validation/README.md)）。
+`binaries-version` 核对 `Valkey`、`v=9.2.1` 和工具名称。[功能验证脚本](../scripts/validation/valkey/run_functional_gate.py) 检查 `bin/codis-server`、`bin/valkey-cli`、`bin/valkey-benchmark` 和 `config/valkey.conf`，再用临时 etcd 集群验证同步与半异步迁移。
 
 实测差异：`codis-admin` 不支持 `--version`，脚本按实测把它归入 `unsupported_version_flag` 列表，不判失败。性能基线由 [`../scripts/validation/perf/run_benchmark.py`](../scripts/validation/perf/run_benchmark.py) 只记录直连与经 proxy 的吞吐 / p99，不判阈值，两者都不能替代真机基线。
 
@@ -146,17 +145,16 @@ python3 scripts/validation/build/run_build_contract.py --skip-build --with-gotes
 | --- | --- |
 | `cmd/` | 可执行入口 `dashboard`、`proxy`、`admin`、`ha`、`fe`、`shake` |
 | `pkg/` | 核心 Go 包（proxy、topom、models、utils 等） |
-| `config/` | 运行期默认配置，`make` 相关 target 会自动刷新；`valkey.conf`、`sentinel.conf` 是正式产物，`redis8.conf`、`sentinel8.conf` 是遗留基线生成物 |
+| `config/` | 运行期默认配置，构建时刷新 `dashboard.toml`、`proxy.toml`、`valkey.conf` 和 `sentinel.conf` |
 | `doc/` | 文档与图片 |
 | `extern/valkey-9.2.1/` | 内嵌 Valkey 9.2.1 源码（当前引擎），必须被 git 跟踪 |
-| `extern/redis-8.6.3/` | 遗留 Redis 8.6.3 源码，只服务 `codis-server-redis8`，也必须被 git 跟踪，直到删除决策落地 |
 | `third_party/` | 本地 replace 的依赖副本（`jemalloc-go`、`rdb`） |
 | `bin/` | 构建产物，`make clean` 直接删除，不要手工编辑 |
 | `scripts/tmp/` | 构建中间产物（含 host 侧默认配置生成用的二进制） |
 | `admin/` | 本地快速启动脚本 |
 | `deploy/`、`ansible/` | 部署材料 |
 
-- 只有两处引擎源码：`extern/valkey-9.2.1/`（正式引擎）与 `extern/redis-8.6.3/`（临时遗留基线），不要另建根目录 `valkey-9.2.1/` 或 `redis-8.6.3/`。两者都不能被 `.gitignore` 忽略，否则 Codis 补丁改动无法被 `git status` 看到；根 `.gitignore` 已有 `!extern/valkey-9.2.1/**/Makefile` 例外。
+- 内嵌引擎只保留 `extern/valkey-9.2.1/`。根 `.gitignore` 中的 `!extern/valkey-9.2.1/**/Makefile` 例外确保 Git 能跟踪构建文件。
 - `extern/` 下的生成物（`.o`、`.a`、jemalloc 的 `Makefile` / `lib/`）不要提交，也不要手改；需要重建时用 `make clean` / `make distclean` 再走正常构建。
 - 重新生成 `config/dashboard.toml` 用 `go run ./cmd/dashboard --default-config`，它直接打印带注释的 `DefaultConfig` 常量；不要用 `Config.String()`，后者会丢掉注释压成裸 key 列表。
 
@@ -164,6 +162,4 @@ python3 scripts/validation/build/run_build_contract.py --skip-build --with-gotes
 
 - [architecture_zh.md](architecture_zh.md)：仓库分层、模块职责与关键代码位置。
 - [valkey_codis_server_zh.md](valkey_codis_server_zh.md)：当前引擎（Valkey 9.2.1）在 Codis 下的改造点、配置面与迁移命令。
-- [redis8_codis_server_zh.md](redis8_codis_server_zh.md)：遗留基线（`make codis-server-redis8` 产出的 Redis 8）在 Codis 下的改造点。
-- [redis8_validation_zh.md](redis8_validation_zh.md)：Redis 8 本地与 Linux 验证矩阵（切换期遗留门禁）。
 - [tutorial_zh.md](tutorial_zh.md)：从零搭一套可运行的 Codis 集群。

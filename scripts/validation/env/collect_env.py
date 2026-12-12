@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Collect the environment fields required by doc/redis8_validation_zh.md.
+"""Collect the environment fields for doc/validation/README.md.
 
 Writes one JSON document with the eight fixed top-level sections:
 ``repo``, ``os``, ``hardware``, ``toolchain``, ``backend_binary``,
@@ -238,7 +238,6 @@ def collect_backend_binary(repo, bin_dir):
         "version": result["stdout"].strip(),
         "stderr": result["stderr"].strip(),
         "returncode": result["returncode"],
-        "codis_server_redis8": str(bin_dir / "codis-server-redis8"),
     }
 
 
