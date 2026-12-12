@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/CodisLabs/codis/pkg/internal/testvalkey"
 	"github.com/CodisLabs/codis/pkg/models"
 	redisc "github.com/CodisLabs/codis/pkg/utils/redis"
 )
@@ -30,13 +31,7 @@ type testValkeyServer struct {
 // skipped when the Valkey codis-server binary was not built.
 func startTestValkeyCodisServer(t *testing.T) *testValkeyServer {
 	t.Helper()
-	bin, err := filepath.Abs("../../bin/codis-server")
-	if err != nil {
-		t.Fatalf("resolve codis-server: %v", err)
-	}
-	if _, err := os.Stat(bin); err != nil {
-		t.Skip("bin/codis-server not built; run `make codis-server` to enable this Valkey integration test")
-	}
+	bin := testvalkey.Server(t, "../../bin/codis-server")
 
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

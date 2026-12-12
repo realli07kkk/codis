@@ -321,7 +321,7 @@ P2 已完成，Linux 真机 A0–A8 已于 ENV-03（2026-12-04）完成功能与
 ## 验收后收尾（2026-12-12）
 
 - Redis 8 内嵌引擎已停用。保留 [旧扩展说明](redis8_codis_server_zh.md) 和 [旧验证记录](redis8_validation_zh.md) 供查阅，前文所列旧目标与路径均为实施时记录。
-- 验证入口统一使用 Valkey。副本读取测试使用本地 `bin/codis-server`，跨引擎迁移测试通过 `CODIS_TEST_REDIS_SERVER` 显式指定外部程序。保留离线 RDB v13 解析及相应样本。
+- 验证入口统一使用 Valkey。迁移、读副本和写入吞吐测试使用已核验的 Valkey 服务端。已移除外部引擎测试开关和系统服务端查找，保留离线 RDB v13 解析及相应样本。
 - 本地 macOS arm64 回归通过 `make build-all`、`make gotest`、本机完整包与不含服务端的包、半异步与同步迁移、RDB 分析及独立解析器测试。外部兼容版本的双向迁移与 Stream 限制见[数据迁移文档](data_migration_zh.md)。本轮结果不替代 ENV-03 的 Linux 验证。
 
 ## 验收表状态

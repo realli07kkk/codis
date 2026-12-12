@@ -311,11 +311,9 @@ workspace 偏好跨用例泄漏）：
   `afterAll`（这样服务端 RDB 导出有对象），然后删除。把 `CODIS_RDB_FILE`
   指向带数据的 fixture，可让 upload 用例不依赖在线 master；remote-fetch
   用例仍然需要在线 key（因此自己种两个 key）。无可用 master RDB 时
-  `ctx.rdbFile` 回退到仓库样本 `fixtures/sample.rdb`：由 `bin/codis-server`
-  （Redis 8.6.3）在临时目录 `SAVE` 产生，含 5 个 key（string / list / hash /
-  set / zset，前缀 `codis-browser-validation:rdb-sample:`），RDB 版本
-  `REDIS0013`（dashboard 的 `third_party/rdb` 解析器只接受 ≤ 13，Redis 8.4+
-  原生 `redis-server` 会写出 15，因此不要用它生成样本），仅 404 字节。
+  `ctx.rdbFile` 回退到仓库的离线样本 `fixtures/sample.rdb`，含 5 个 key
+  （string / list / hash / set / zset，前缀 `codis-browser-validation:rdb-sample:`）。
+  保留该样本用于旧文件格式兼容性检查。生成新样本请使用本仓库构建的 Valkey。
   远端模式下 upload 用例本身是 `@serverOnly`（要种在线 key + `SAVE`），会
   skip；样本留给本地（或 `CODIS_REMOTE=0`）直连 dashboard 时使用。
 * **ACL 状态。** 全新集群是 `enabled=false` 且没有用户。spec 会保持这个状态；

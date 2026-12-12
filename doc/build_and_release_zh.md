@@ -116,7 +116,7 @@ make build-no-redis-platform TARGET_OS=darwin TARGET_ARCH=arm64
 ## 测试约定
 
 - 常规入口是 `make gotest`，它执行 `go test ./cmd/... ./pkg/...`。项目只用 Go 内置 `testing`，不引入额外测试框架。
-- 运行跨组件回归前用当前源码构建 `codis-server`，再执行 `CODIS_TEST_CODIS_SERVER="$PWD/bin/codis-server" make gotest`。相关用例使用临时目录和本机回环端口启动独立主从和 Sentinel 进程。未设置该环境变量时只跳过需要真实进程的用例。
+- 运行跨组件回归前执行 `make codis-server`，再执行 `CODIS_TEST_CODIS_SERVER="$PWD/bin/codis-server" make gotest`。仅使用当前仓库构建的 Valkey 9.2.1，无需另外下载、安装或启动 Redis。未设置变量时，通信集成用例跳过，迁移、Shake 及 `K5_MEASURE=1` 吞吐测试使用仓库 `bin/codis-server`，产物缺失时跳过。显式路径无效、实际文件名不符或版本错误时测试失败。
 - 改代理、拓扑、store 等核心包时先跑目标包缩小反馈，例如 `go test ./pkg/proxy -run TestName`，确认通过后再按风险扩大范围。
 - 涉及外部 binary 的 `os/exec` 测试不要硬编码 `/bin/xxx`：darwin 上 `/bin/true`、`/bin/false` 常落在 `/usr/bin/`。用 `exec.LookPath` 或多路径 fallback helper 取可执行文件位置。
 - 需要模拟 Redis 协议时优先复用 `pkg/proxy/redis/redistest` 的共享 fake server：它负责 TCP 监听、RESP 编解码、命令 deep copy 与 `CountCommand`，默认返回 `OK`；`redistest.Array` / `Bulk` / `Int` / `String` / `Error` / `OK` 统一构造测试响应。

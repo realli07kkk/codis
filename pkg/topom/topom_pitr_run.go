@@ -612,7 +612,7 @@ func truncateOutput(out []byte) string {
 
 // stepRestart optionally executes pitr_restart_command (a kick, e.g.
 // `systemctl restart codis-server@group3`) and then ALWAYS polls INFO until the
-// server is reachable again. Dashboard never forks redis-server directly. If
+// server is reachable again. Dashboard never forks codis-server directly. If
 // pitr_restart_command is unset, this step is pure polling (the operator's
 // process manager must bring the server back up).
 func (m *PitrManager) stepRestart(ctx stdcontext.Context, job *PitrJob, deps PitrDeps) error {

@@ -119,11 +119,11 @@ func (ld *Loader) LoadSingleAppendOnlyFile(ctx context.Context, timestamp int64)
 				continue
 			}
 			if line[0] != '*' {
-				log.Panicf("Bad File format reading the append only File %v:make a backup of your AOF File, then use ./redis-check-AOF --fix <FileName.manifest>", filePath)
+				log.Panicf("invalid AOF format in %v: back up the AOF files and check the manifest with valkey-check-aof", filePath)
 			}
 			argc, _ := strconv.ParseInt(string(line[1:]), 10, 64)
 			if argc < 1 {
-				log.Panicf("Bad File format reading the append only File %v:make a backup of your AOF File, then use ./redis-check-AOF --fix <FileName.manifest>", filePath)
+				log.Panicf("invalid AOF format in %v: back up the AOF files and check the manifest with valkey-check-aof", filePath)
 			}
 			e := entry.NewEntry()
 			var argv []string
@@ -131,7 +131,7 @@ func (ld *Loader) LoadSingleAppendOnlyFile(ctx context.Context, timestamp int64)
 			for j := 0; j < int(argc); j++ {
 				line, err := ReadCompleteLine(reader)
 				if err != nil || len(line) == 0 || line[0] != '$' {
-					log.Infof("Bad File format reading the append only File %v:make a backup of your AOF File, then use ./redis-check-AOF --fix <FileName.manifest>", filePath)
+					log.Infof("invalid AOF format in %v: back up the AOF files and check the manifest with valkey-check-aof", filePath)
 					ret = Failed
 					return ret
 				}

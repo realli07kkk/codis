@@ -269,6 +269,17 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
+def require_valkey_server(binary):
+    """启动前拒绝指向其他程序的软链接和旧工作区的同名服务端。"""
+    binary = Path(binary).resolve()
+    if binary.name not in ("codis-server", "valkey-server"):
+        raise ValidationError("unexpected server executable: {}".format(binary))
+    version = run([binary, "--version"], timeout=5)["stdout"].split()
+    if version[:3] != ["Valkey", "server", "v=" + VALKEY_VERSION]:
+        raise ValidationError("expected Valkey {}, run make codis-server".format(VALKEY_VERSION))
+    return binary
+
+
 def require_binaries(bin_dir, names):
     """Raise ValidationError listing every missing binary."""
     bin_dir = Path(bin_dir)
@@ -277,6 +288,8 @@ def require_binaries(bin_dir, names):
         raise ValidationError(
             "missing binaries under {}: {}".format(bin_dir, ", ".join(missing))
         )
+    if "codis-server" in names:
+        require_valkey_server(bin_dir / "codis-server")
     return [bin_dir / name for name in names]
 
 
@@ -617,6 +630,8 @@ class ManagedProcess(object):
         self._log_file = None
 
     def start(self):
+        if Path(self.args[0]).name == "codis-server":
+            self.args[0] = str(require_valkey_server(Path(self.cwd) / self.args[0]))
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self._log_file = self.log_path.open("ab")
         self._log_file.write(

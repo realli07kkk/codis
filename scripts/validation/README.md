@@ -6,6 +6,8 @@
 
 ## 用途与边界
 
+验证进程只启动 Valkey 9.2.1。请先执行 `make codis-server`，复用构建目录时会校验服务端版本。Python 的 `redis` 依赖仅用作协议客户端。
+
 - 覆盖：环境采集与集群生命周期、构建与 CLI 契约、Valkey 9.2.1 功能 gate、依赖与供应链安全扫描、集群基础功能（拓扑 / 路由 / slot 迁移 / rebalance / 在线注册）、Proxy 能力（CLUSTER NODES / CLIENT LIST / Stream / 热 key 缓存 / AUTH 防暴破）、Codis ACL、Proxy QPS 限流、PITR 数据闪回、RDB Analysis、数据迁移控制台、codis-ha、性能基线（`valkey-benchmark` 基础 4 case，`--extended` 追加多分片直连 / 单·多 Proxy 容量 / pprof / 100-key MGET·MSET / QPS·ACL·HotKeyCache·Mirror 场景矩阵，只记录不判阈值）、FE 浏览器用例，以及把它们串起来的一键套件。
 - 不覆盖：多机部署、coordinator 故障注入、性能阈值判定、Linux 专属行为（fork/RDB、复制）、多平台交叉构建与发布目录结构。完整清单见[限制](#限制)。
 - 脚本只做单机布局：dashboard、fe、proxy、codis-server、etcd（本地模式时）全部同机，coordinator 统一为 etcd 3.7（也可以用 `--etcd-endpoints` / `--etcd-config` 接外部 etcd）。ENV-01 那种双机布局没有脚本化。

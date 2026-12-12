@@ -12,7 +12,14 @@ class Process:
         if logfile is not None:
             self.logfile = open(logfile, "wb+")
         try:
-            self.proc = subprocess.Popen(self.command.split(), stderr=subprocess.STDOUT, stdout=self.logfile)
+            args = self.command.split()
+            if args[0] == "codis-server":
+                # 示例固定使用仓库构建产物，避免 PATH 中遗留的旧版同名程序。
+                args[0] = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../bin/codis-server")
+                version = subprocess.check_output([args[0], "--version"], text=True, timeout=5)
+                if version.split()[:3] != ["Valkey", "server", "v=9.2.1"]:
+                    raise RuntimeError("expected Valkey 9.2.1, run make codis-server")
+            self.proc = subprocess.Popen(args, stderr=subprocess.STDOUT, stdout=self.logfile)
         except Exception:
             print("run command failed: {}".format(self.command))
             raise

@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/CodisLabs/codis/pkg/internal/testvalkey"
 	"github.com/CodisLabs/codis/pkg/models"
 	"github.com/CodisLabs/codis/pkg/models/modelstest"
 	"github.com/CodisLabs/codis/pkg/proxy"
@@ -317,10 +318,7 @@ func startCommunicationServer(t *testing.T, sentinel bool) *rdb.Client {
 	port := l.Addr().(*net.TCPAddr).Port
 	l.Close()
 	dir := t.TempDir()
-	path := os.Getenv("CODIS_TEST_CODIS_SERVER")
-	if path == "" {
-		t.Skip("设置 CODIS_TEST_CODIS_SERVER 为本地 codis-server 绝对路径以运行集成测试")
-	}
+	path := testvalkey.Server(t, "")
 	cfg := filepath.Join(dir, "review.conf")
 	config := "bind 127.0.0.1\nport " + strconv.Itoa(port) + "\nloglevel warning\n"
 	args := []string{cfg}

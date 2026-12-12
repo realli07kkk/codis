@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/CodisLabs/codis/pkg/internal/testvalkey"
 	"github.com/CodisLabs/codis/pkg/migration"
 	"github.com/CodisLabs/codis/pkg/utils/redis"
 )
@@ -82,14 +83,7 @@ func waitMigrationCheck(t *testing.T, check func() bool) {
 
 func migrationServerBinary(t *testing.T) string {
 	t.Helper()
-	if path := os.Getenv("CODIS_TEST_CODIS_SERVER"); path != "" {
-		return path
-	}
-	const valkey = "../../bin/codis-server"
-	if _, err := os.Stat(valkey); err != nil {
-		t.Skip("make codis-server to enable integration tests")
-	}
-	return valkey
+	return testvalkey.Server(t, "../../bin/codis-server")
 }
 
 func TestDataMigrationRealWorker(t *testing.T) {
@@ -97,7 +91,6 @@ func TestDataMigrationRealWorker(t *testing.T) {
 		t.Skip("真实 worker 需要临时 Redis 进程")
 	}
 	valkey := migrationServerBinary(t)
-	externalRedis := os.Getenv("CODIS_TEST_REDIS_SERVER")
 
 	bin := filepath.Join(t.TempDir(), "codis-shake")
 	if out, err := exec.Command("go", "build", "-mod=readonly", "-o", bin, "../../cmd/shake").CombinedOutput(); err != nil {
@@ -477,47 +470,38 @@ func TestDataMigrationRealWorker(t *testing.T) {
 				}
 			}
 		})
-		for _, fromRedis := range []bool{false, true} {
-			t.Run(fmt.Sprintf("cross-%s-redis-source-%t", mode, fromRedis), func(t *testing.T) {
-				if externalRedis == "" {
-					t.Skip("设置 CODIS_TEST_REDIS_SERVER 指向外部 redis-server 可执行文件以测试跨引擎迁移")
+		t.Run("valkey-metadata-"+mode, func(t *testing.T) {
+			s := startMigrationRedis(t, valkey)
+			d := startMigrationRedis(t, valkey)
+			m := manager(t)
+			s.do("SET", "sample", "string", "PX", 600000)
+			large := strings.Repeat("\x00\xff", 4096)
+			s.do("HSET", "large", "k", large, "perm", "keep")
+			s.do("HPEXPIRE", "large", 500000, "FIELDS", 1, "k")
+			s.do("HSET", "hash", "k", "v", "perm", "keep")
+			s.do("HPEXPIRE", "hash", 600000, "FIELDS", 1, "k")
+			s.do("XADD", "stream", "1-0", "f", "message")
+			s.do("XGROUP", "CREATE", "stream", "g", "0")
+			s.do("XREADGROUP", "GROUP", "g", "c", "STREAMS", "stream", ">")
+			req := request(s, d, mode)
+			end(t, m, create(t, m, req), DataMigrationStateSucceeded)
+			if s.do("PEXPIRETIME", "sample") != d.do("PEXPIRETIME", "sample") {
+				t.Fatal("absolute key expiration changed")
+			}
+			if d.get("sample") != "string" || d.do("XLEN", "stream") != int64(1) || fmt.Sprint(d.do("HGET", "hash", "k")) != "v" {
+				t.Fatal("Valkey value mismatch")
+			}
+			if d.do("XPENDING", "stream", "g").([]any)[0] != int64(1) {
+				t.Fatal("lost stream consumer or PEL")
+			}
+			if fmt.Sprint(d.do("HGET", "large", "k")) != large {
+				t.Fatal("large binary hash value mismatch")
+			}
+			for _, key := range []string{"hash", "large"} {
+				if fmt.Sprint(d.do("HPEXPIRETIME", key, "FIELDS", 2, "k", "perm")) != fmt.Sprint(s.do("HPEXPIRETIME", key, "FIELDS", 2, "k", "perm")) {
+					t.Fatalf("%s field expiration mismatch", key)
 				}
-				a, b := valkey, externalRedis
-				if fromRedis {
-					a, b = b, a
-				}
-				s := startMigrationRedis(t, a)
-				d := startMigrationRedis(t, b)
-				m := manager(t)
-				s.do("SET", "sample", "string", "PX", 600000)
-				large := strings.Repeat("\x00\xff", 4096)
-				s.do("HSET", "large", "k", large, "perm", "keep")
-				s.do("HPEXPIRE", "large", 500000, "FIELDS", 1, "k")
-				s.do("HSET", "hash", "k", "v", "perm", "keep")
-				s.do("HPEXPIRE", "hash", 600000, "FIELDS", 1, "k")
-				s.do("XADD", "stream", "1-0", "f", "message")
-				s.do("XGROUP", "CREATE", "stream", "g", "0")
-				s.do("XREADGROUP", "GROUP", "g", "c", "STREAMS", "stream", ">")
-				req := request(s, d, mode)
-				end(t, m, create(t, m, req), DataMigrationStateSucceeded)
-				if s.do("PEXPIRETIME", "sample") != d.do("PEXPIRETIME", "sample") {
-					t.Fatal("absolute key expiration changed")
-				}
-				if d.get("sample") != "string" || d.do("XLEN", "stream") != int64(1) || fmt.Sprint(d.do("HGET", "hash", "k")) != "v" {
-					t.Fatal("cross-engine value mismatch")
-				}
-				if d.do("XPENDING", "stream", "g").([]any)[0] != int64(1) {
-					t.Fatal("lost stream consumer or PEL")
-				}
-				if fmt.Sprint(d.do("HGET", "large", "k")) != large {
-					t.Fatal("large binary hash value mismatch")
-				}
-				for _, key := range []string{"hash", "large"} {
-					if fmt.Sprint(d.do("HPEXPIRETIME", key, "FIELDS", 2, "k", "perm")) != fmt.Sprint(s.do("HPEXPIRETIME", key, "FIELDS", 2, "k", "perm")) {
-						t.Fatalf("%s field expiration mismatch", key)
-					}
-				}
-			})
-		}
+			}
+		})
 	}
 }

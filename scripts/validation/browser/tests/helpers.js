@@ -19,8 +19,7 @@ const DEFAULT_PRODUCT = 'codis-validation';
 const DEFAULT_BASE_URL = 'http://127.0.0.1:8080';
 const DEFAULT_DASHBOARD = '127.0.0.1:18080';
 const RDB_SEED_KEY = 'codis-browser-validation:rdb-seed';
-// Repository RDB sample (a handful of keys saved by redis-server); used when
-// no master RDB file is reachable from the machine that runs Playwright.
+// 仓库中的离线 RDB 样本用于本地无法读取主库文件的情况。
 const SAMPLE_RDB = path.resolve(__dirname, '..', 'fixtures', 'sample.rdb');
 // Specs tagged @serverOnly need valkey-cli on the cluster host plus direct
 // 127.0.0.1:<server port> access; they cannot run against a remote EIP.

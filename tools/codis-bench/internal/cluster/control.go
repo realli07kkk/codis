@@ -417,9 +417,19 @@ type MirrorTarget struct {
 
 // StartMirrorTarget starts a disposable codis-server on a free loopback port.
 func StartMirrorTarget(binDir, workdir string) (*MirrorTarget, error) {
-	serverBin := filepath.Join(binDir, "codis-server")
-	if _, err := os.Stat(serverBin); err != nil {
-		return nil, fmt.Errorf("codis-server binary not found at %s: %w", serverBin, err)
+	serverBin, err := filepath.Abs(filepath.Join(binDir, "codis-server"))
+	if err != nil {
+		return nil, err
+	}
+	// 压测可能复用旧构建目录，在创建镜像目标前确认服务端身份。
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	version, err := exec.CommandContext(ctx, serverBin, "--version").Output()
+	if err != nil {
+		return nil, fmt.Errorf("check codis-server at %s: %w", serverBin, err)
+	}
+	if fields := strings.Fields(string(version)); len(fields) < 3 || fields[0] != "Valkey" || fields[1] != "server" || fields[2] != "v=9.2.1" {
+		return nil, fmt.Errorf("expected Valkey 9.2.1 at %s", serverBin)
 	}
 	port, err := freePort()
 	if err != nil {

@@ -23,13 +23,8 @@ else()
 endif()
 
 # Targets to setup clusters for testing
-if(TEST_WITH_REDIS_VERSION)
-  set(CLUSTER_SCRIPT "${CMAKE_SOURCE_DIR}/tests/scripts/redis-cluster")
-  set(CLUSTER_VERSION "REDIS_VERSION=${TEST_WITH_REDIS_VERSION}")
-else()
-  set(CLUSTER_SCRIPT "${CMAKE_SOURCE_DIR}/tests/scripts/valkey-cluster")
-  set(CLUSTER_VERSION "VALKEY_VERSION=${TEST_WITH_VALKEY_VERSION}")
-endif()
+set(CLUSTER_SCRIPT "${CMAKE_SOURCE_DIR}/tests/scripts/valkey-cluster")
+set(CLUSTER_VERSION "VALKEY_VERSION=${TEST_WITH_VALKEY_VERSION}")
 add_custom_target(start
   COMMAND PORT=7000 ${CLUSTER_VERSION} ${CLUSTER_SCRIPT} start
   COMMAND PORT=7100 ${CLUSTER_VERSION} ADDITIONAL_OPTIONS='--requirepass secretword --masterauth secretword' ADDITIONAL_CLI_OPTIONS='-a secretword' ${CLUSTER_SCRIPT} start
@@ -81,9 +76,6 @@ if(LIBEVENT_LIBRARY)
   target_compile_definitions(client_test PUBLIC VALKEY_TEST_ASYNC=1)
   target_link_libraries(client_test ${LIBEVENT_LIBRARY})
   set_property(TEST client_test APPEND PROPERTY ENVIRONMENT "TEST_CLUSTER=1")
-endif()
-if(TEST_WITH_REDIS_VERSION)
-  set_property(TEST client_test APPEND PROPERTY ENVIRONMENT "VALKEY_SERVER=redis-server")
 endif()
 
 # Unit tests

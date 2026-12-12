@@ -8,21 +8,18 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/CodisLabs/codis/pkg/internal/testvalkey"
 	"github.com/CodisLabs/codis/pkg/shake/config"
 )
 
-// startMeasuredRedisServer launches a throwaway redis-server on a loopback port
-// for the V7 measurement. It skips when the binary or the environment is not
-// available, so the normal test suite never depends on it.
-func startMeasuredRedisServer(t *testing.T) string {
+// 吞吐测试同样使用本地构建的 Valkey，在回环端口启动独立实例。
+func startMeasuredValkeyServer(t *testing.T) string {
 	t.Helper()
-	bin, err := exec.LookPath("redis-server")
-	if err != nil {
-		t.Skip("redis-server not found in PATH; skipping the V7 measurement")
-	}
+	bin := testvalkey.Server(t, "../../../bin/codis-server")
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("pick port: %v", err)
@@ -43,14 +40,10 @@ func startMeasuredRedisServer(t *testing.T) string {
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	if err := cmd.Start(); err != nil {
-		t.Skipf("start redis-server: %v", err)
+		t.Fatalf("start codis-server: %v", err)
 	}
-	t.Cleanup(func() {
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-			_, _ = cmd.Process.Wait()
-		}
-	})
+	stop := sync.OnceFunc(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	t.Cleanup(stop)
 
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 	deadline := time.Now().Add(10 * time.Second)
@@ -62,7 +55,8 @@ func startMeasuredRedisServer(t *testing.T) string {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	t.Skipf("redis-server did not become ready:\n%s", out.String())
+	stop()
+	t.Fatalf("codis-server did not become ready:\n%s", out.String())
 	return ""
 }
 
@@ -97,13 +91,13 @@ func max64(a, b int64) int64 {
 }
 
 // TestK5ThroughputMeasurement is the V7 comparison: one connection vs
-// WriterParallel=4 against a real redis-server. Enable it with K5_MEASURE=1.
+// WriterParallel=4 against a real codis-server. Enable it with K5_MEASURE=1.
 func TestK5ThroughputMeasurement(t *testing.T) {
 	if os.Getenv("K5_MEASURE") != "1" {
 		t.Skip("set K5_MEASURE=1 to run the V7 throughput measurement")
 	}
 	initLogForTest(t, "warn")
-	addr := startMeasuredRedisServer(t)
+	addr := startMeasuredValkeyServer(t)
 
 	// Small values, many keys: the key count is what the pipeline moves.
 	for _, parallel := range []int{1, 4} {

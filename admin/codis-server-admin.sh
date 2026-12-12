@@ -23,6 +23,14 @@ if [ ! -d $CODIS_LOG_DIR ]; then
 fi
 
 
+# 重启时先核对服务端，防止停掉正在运行的实例后才发现产物不匹配。
+if [[ "$1" == start || "$1" == restart ]]; then
+    case "$("$CODIS_SERVER_BIN" --version)" in
+        "Valkey server v=9.2.1 "*) ;;
+        *) echo "Expected Valkey 9.2.1 at $CODIS_SERVER_BIN" >&2; exit 1 ;;
+    esac
+fi
+
 case $1 in
 start)
     echo  "starting codis-server ... "

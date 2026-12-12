@@ -298,7 +298,7 @@ def wait_replica_in_sync(master, replica, timeout=RESYNC_TIMEOUT):
 
 def restart_server(repo, server, timeout=40):
     """Start a codis-server from its conf (dashboard never forks redis itself)."""
-    bin_path = Path(repo) / "bin" / "codis-server"
+    bin_path = vlib.require_valkey_server(Path(repo) / "bin" / "codis-server")
     log_path = Path(server.get("log") or (Path(repo) / ".runtime" / "pitr-server.log"))
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("ab") as handle:

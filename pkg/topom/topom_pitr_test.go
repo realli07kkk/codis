@@ -914,7 +914,7 @@ func TestAdminPitrDispatchBooleans(t *testing.T) {
 // valkey-check-aof binary does not exist. No job should be registered.
 func TestPitrCreateRejectsMissingBin(t *testing.T) {
 	m := newTestPitrManager(t, true)
-	m.redisCheckBin = "/nonexistent/path/redis-check-aof"
+	m.redisCheckBin = "/nonexistent/path/valkey-check-aof"
 	_, err := m.Create("prod", "1.1.1.1:6379", 1716000000, fakePitrDeps{})
 	if err == nil || !strings.Contains(err.Error(), "valkey-check-aof binary not found or not executable") {
 		t.Fatalf("expected missing-bin error, got %v", err)

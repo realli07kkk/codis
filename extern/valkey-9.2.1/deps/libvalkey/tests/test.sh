@@ -21,13 +21,19 @@ RDMA_TEST_ARGS=
 TEST_CLUSTER=${TEST_CLUSTER:-0}
 CLUSTER_TEST_ARGS=
 
+# 独立客户端测试只允许 Valkey，避免旧环境覆盖服务端或镜像。
+case "${VALKEY_SERVER##*/}" in
+    valkey-server|codis-server) ;;
+    *) echo "Expected a Valkey server binary" >&2; exit 1 ;;
+esac
+case "${VALKEY_DOCKER##*/}" in
+    redis|redis:*|redis@*|redis-stack*) echo "Expected a Valkey image" >&2; exit 1 ;;
+esac
 check_executable "$VALKEY_SERVER"
-
-# Enable debug command for redis-server >= 7.0.0 or any version of valkey-server.
-VALKEY_MAJOR_VERSION="$("$VALKEY_SERVER" --version|awk -F'[^0-9]+' '{ print $2 }')"
-if [ "$VALKEY_MAJOR_VERSION" -gt "6" ]; then
-    ENABLE_DEBUG_CMD="enable-debug-command local"
-fi
+case "$("$VALKEY_SERVER" --version)" in
+    "Valkey server v="*) ENABLE_DEBUG_CMD="enable-debug-command local" ;;
+    *) echo "Expected a Valkey server" >&2; exit 1 ;;
+esac
 
 tmpdir=$(mktemp -d)
 PID_FILE=${tmpdir}/libvalkey-test-valkey.pid

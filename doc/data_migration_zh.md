@@ -95,7 +95,7 @@ flowchart LR
 
 #### Redis 与 Valkey 的对象兼容性
 
-- 同引擎保留原始对象版本。跨引擎时对照 Redis 8.6.3 与 Valkey 9.2.1 的对象布局，普通共享编码使用 RDB 11 封装，带字段过期的 Hash 按目标格式编码。Redis Stream 类型 26 保留消息、消费组和待确认列表，仅允许移除默认且空的 IDMP 元数据。带 IDMP 状态的 Redis Stream、Valkey path hash 反向转换和无法识别的跨引擎类型会失败。
+- 同引擎保留原始对象版本。跨引擎时按 RDB v13 和 Valkey v81 的对象布局进行转换，普通共享编码使用 RDB 11 封装，带字段过期的 Hash 按目标格式编码。Redis Stream 类型 26 保留消息、消费组和待确认列表，仅允许移除默认且空的 IDMP 元数据。带 IDMP 状态的 Redis Stream、Stream 类型 27、Valkey path hash 反向转换和无法识别的跨引擎类型会失败。
 - `scan` 优先使用 `PEXPIRETIME`。不支持时以发出批次的时间加 `PTTL` 估算，可能略早到期。`rdb` 和 `sync` 的全量沿用源端绝对时间。目标需支持 `RESTORE ABSTTL`，各机器需同步时钟。
 - 全量校验包括 RDB 非零 CRC64 和需要转码的 DUMP 校验和。无清库的流式任务可能在发现错误前已经写入部分数据。
 
@@ -441,9 +441,9 @@ python3 scripts/validation/migration/run_migration.py --cluster <cluster.json>
 
 ## 端到端验证
 
-`go test -count=1 ./pkg/topom -run TestDataMigrationRealWorker` 在临时目录构建 worker 并启动隔离实例。先运行 `make codis-server`。常规用例（含副本读取）只依赖 `bin/codis-server`。
+先运行 `make codis-server`，再执行 `go test -count=1 ./pkg/topom -run TestDataMigrationRealWorker`。用例在临时目录构建 worker，源、目标和副本统一使用仓库构建的 Valkey 9.2.1。`scan` 和 `rdb` 均校验绝对过期时间、Hash 字段过期、二进制值、Stream 消费组及待确认消息。
 
-跨引擎用例需要将 `CODIS_TEST_REDIS_SERVER` 设为外部 `redis-server` 可执行文件路径。未设置时跳过这四项，显式指定错误路径会失败。用例覆盖含字段过期时间的 Hash 和带消费组的 Stream。已在本地验证 Redis RDB v13（Stream 类型 26）与 Valkey v81 的双向 `scan`、`rdb`。Redis 8.12.0 生成的 Stream 类型 27 暂不支持，作为源时上述两种模式均会报错。
+本地测试只启动 `bin/codis-server` 或 `CODIS_TEST_CODIS_SERVER` 指定并经版本检查的 Valkey。历史格式通过离线样本验证。不要为迁移测试安装或启动其他引擎。
 
 以下是早期 8.x 冒烟记录，耗时仅供参考。
 
@@ -488,7 +488,7 @@ python3 scripts/validation/migration/run_migration.py --cluster <cluster.json>
 | create 返回 `no group owns any slot in the current product` / `group [ids] has no server` | 当前 product 未分配 slot，或 Group 缺 server | 先修复 Codis 拓扑 |
 | create 返回 `slot N is not covered by any shard` / `slot N is owned by both A and B` | 手动分片范围有缺口或重叠 | 修正 `slot_start` / `slot_end` |
 | create 返回 `source and target are the same address x` | 两端填了同一个 standalone/cluster 地址 | 改成不同实例（自迁移没有意义） |
-| `dial failed` / `i/o timeout` / `WRONGPASS` | 地址、认证、网络或防火墙问题 | 在 dashboard 主机用 `redis-cli` 验证连通性、认证和 TLS 配置 |
+| `dial failed` / `i/o timeout` / `WRONGPASS` | 地址、认证、网络或防火墙问题 | 在 dashboard 主机用 `bin/valkey-cli` 验证连通性、认证和 TLS 配置 |
 | `BUSYKEY` 后任务 `failed` | 同名 key 冲突，可能发生在增量 RESTORE | 先核对冲突数据。全量可按需选择 `rewrite` 或 `skip`，增量冲突需处理数据后重建 |
 | `CROSSSLOT Keys in request don't hash to the same Codis shard` 后任务 `failed` | 多 key 命令的 key 被路由到不同静态分片 | 该命令无法按当前拓扑迁移；拆分 key 的 hash tag / 清理数据 / 在过滤器中排除 |
 | `invalid cluster nodes slots` / `invalid cluster nodes line` 后任务 `failed` | 源端 Redis Cluster 的 `CLUSTER NODES` 输出不完整或不合法 | 检查源集群健康与 `CLUSTER INFO` / `CLUSTER NODES` |

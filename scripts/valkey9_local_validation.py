@@ -611,6 +611,9 @@ def main():
     try:
         require_binaries(repo, bin_dir)
         evidence["versions"] = collect_versions(repo, bin_dir)
+        server = evidence["versions"]["codis_server"]
+        if server.get("returncode") != 0 or server.get("stdout", "").split()[:3] != ["Valkey", "server", "v=9.2.1"]:
+            raise ValidationError("expected Valkey 9.2.1, run make codis-server")
 
         for method in ("semi-async", "sync"):
             scenario = run_e2e_scenario(repo, bin_dir, work_root, method, args.keep_temp)
