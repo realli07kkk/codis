@@ -666,7 +666,7 @@ static void codisSlotsmgrtFreeSocketValue(void *privdata, void *val) {
 static void codisSlotsmgrtDictEntryFree(void *entry) {
     dictEntry *de = entry;
     codisSlotsmgrtFreeSocketValue(NULL, de->v.val);
-    sdsfree(dictGetKey(de));
+    dictEntryDestructorSdsKey(de);
 }
 
 static dictType codisSlotsmgrtDictType = {
@@ -1081,6 +1081,11 @@ static void codisSlotsmgrtKeyCommand(client *c, codisSlotsmgrtProc migrate) {
     if (codisParsePort(c, c->argv[2], &port) != 0) return;
     if (codisParseTimeout(c, c->argv[3], &timeout) != 0) return;
 
+    sds name = objectGetVal(c->argv[4]);
+    if (codisAsyncMigrationBusy(c->db->id, codisHashSlot(name, sdslen(name)))) {
+        addReplyError(c, "finish the async migration of this slot first");
+        return;
+    }
     int succ = migrate(c, host, port, timeout, c->argv[4]);
     if (succ < 0) return;
     addReplyLongLong(c, succ);
@@ -1100,6 +1105,10 @@ static void codisSlotsmgrtSlotCommand(client *c, codisSlotsmgrtProc migrate) {
     if (codisParseTimeout(c, c->argv[3], &timeout) != 0) return;
     if (codisParseSlot(c, c->argv[4], &slot) != C_OK) return;
 
+    if (codisAsyncMigrationBusy(c->db->id, slot)) {
+        addReplyError(c, "finish the async migration of this slot first");
+        return;
+    }
     int succ = 0;
     void *entry = NULL;
     if (kvstoreHashtableRandomEntry(c->db->keys, slot, &entry)) {
@@ -1296,6 +1305,28 @@ cleanup:
     zfree(ttls);
 }
 
+/* 只在迁移期间解析内层命令的键。路由键可能只是脚本或多键命令
+ * 的第一个键，其余声明的键也不能穿过围栏。 */
+static int codisWrapperWriteFenced(client *c, robj *route_key) {
+    int dbid = c->db->id;
+    if (!codisAsyncMigrationInProgress(dbid, NULL) || !(getCommandFlags(c) & (CMD_WRITE | CMD_MAY_REPLICATE)))
+        return 0;
+    if (codisAsyncMigrationInProgress(dbid, route_key)) return 1;
+
+    getKeysResult result;
+    initGetKeysResult(&result);
+    int count = getKeysFromCommand(c->cmd, c->argv, c->argc, &result);
+    int fenced = 0;
+    for (int i = 0; i < count; i++) {
+        if (codisAsyncMigrationInProgress(dbid, c->argv[result.keys[i].pos])) {
+            fenced = 1;
+            break;
+        }
+    }
+    getKeysFreeResult(&result);
+    return fenced;
+}
+
 /* SLOTSMGRT-EXEC-WRAPPER hash-key command [args...] */
 void slotsmgrtExecWrapperCommand(client *c) {
     addReplyArrayLen(c, 2);
@@ -1373,27 +1404,26 @@ void slotsmgrtExecWrapperCommand(client *c) {
         return;
     }
 
-    if (lookupKeyWrite(c->db, route_key) == NULL) {
-        addReplyLongLong(c, 0);
-        addReplyError(c, "the specified key doesn't exist");
+    /* 脚本可在运行时声明只读，旧式 EVAL 则只有 MAY_REPLICATE。
+     * 先检查围栏，避免同 tag 的新键在迁移期间提前写到目标。 */
+    if (codisWrapperWriteFenced(c, route_key)) {
+        addReplyLongLong(c, 1);
+        addReplyError(c, "the specified key is being migrated");
         decrRefCount(route_key);
         return;
     }
-
-    /* Codis: status 1 fences write commands while the wrapped key belongs to
-     * this DB's current async batch or shares its hash tag; unrelated keys
-     * proceed with status 2. The key-aware predicate lives in the async
-     * family (src/slots_async.c). */
-    if ((cmd->flags & CMD_WRITE) && codisAsyncMigrationInProgress(c->db->id, route_key) != 0) {
-        addReplyLongLong(c, 1);
-        addReplyError(c, "the specified key is being migrated");
+    /* 上次恢复的 ACK 丢失时，即使本地已删除，缺失也以源端为准。 */
+    if (lookupKeyWrite(c->db, route_key) == NULL && !codisMigrationPending(c->db, route_key)) {
+        addReplyLongLong(c, 0);
+        addReplyError(c, "the specified key doesn't exist");
         decrRefCount(route_key);
         return;
     }
     decrRefCount(route_key);
 
     addReplyLongLong(c, 2);
-    /* No propagation here: the outer call() propagates the rewritten command
-     * vector exactly like the Redis 8 tree. */
-    call(c, CMD_CALL_NONE);
+    /* 由内层命令决定如何传播。嵌套 call 返回时会恢复 prevent_prop，
+     * 必须显式禁止外层再次传播原命令（例如 SPOP 已经传播了 SREM）。 */
+    call(c, CMD_CALL_FULL);
+    preventCommandPropagation(c);
 }

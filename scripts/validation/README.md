@@ -29,7 +29,7 @@ scripts/validation/
 ├── security/
 │   └── run_dependency_audit.py  # govulncheck / go build / go test / npm audit / Redis 3 移除断言
 ├── valkey/
-│   └── run_valkey_engine.py     # Valkey 9.2 引擎专项验收 A0-A8（使用 redis-py），10 个 case
+│   └── run_valkey_engine.py     # Valkey 9.2 引擎专项验收 A0-A8（使用 redis-py），11 个 case
 ├── cluster/
 │   └── run_cluster_functions.py # 拓扑 / 路由 / slot 迁移（含负载）/ rebalance / 在线注册，8 个 case
 ├── proxy/
@@ -194,7 +194,7 @@ CODIS_CLUSTER=<本地改写为 EIP 的 cluster.json> npx playwright test --repor
 | 构建与 CLI 契约 | [build_and_release_zh.md](../../doc/build_and_release_zh.md) | `build/run_build_contract.py` | — | build-all / 各二进制 `--version` / `--default-config` 与 `config/*.toml` 逐行一致 / `--help` 无旧 coordinator 选项 token / `--filesystem`、`--zookeeper` 等已移除选项被拒 / host 平台 no-redis 产物；`gotest` 需 `--with-gotest` |
 | 功能 gate（默认 Valkey 9，Redis 8 基线可选） | [redis8_validation_zh.md](../../doc/redis8_validation_zh.md)（验证 Gate、必跑命令） | `redis8/run_functional_gate.py` | — | build / gotest / gate-artifacts / Tcl / e2e；默认 `--gate valkey` 用 `bin/codis-server` + `bin/valkey-cli` + `config/valkey.conf`（Valkey 树无 Codis Tcl，记为 skipped），Python gate |
 | 依赖与供应链安全 | [redis8_validation_zh.md](../../doc/redis8_validation_zh.md)（Redis 3 移除）、[build_and_release_zh.md](../../doc/build_and_release_zh.md) | `security/run_dependency_audit.py` | — | govulncheck / go build / go test / npm audit / Redis 3 移除断言 / codis-server 版本 |
-| Valkey 9.2 引擎专项（A0–A8） | [valkey_codis_server_zh.md](../../doc/valkey_codis_server_zh.md)、[valkey9_codis_server_contract_zh.md](../../doc/valkey9_codis_server_contract_zh.md) | `valkey/run_valkey_engine.py` | — | 10 个 case（使用 `redis-py`）：A0 配置与互斥、A1 1000-key 对拍 / DB15 / SWAPDB / swapdb 全量同步、A2 同步迁移与 wrapper、A3 异步迁移与围栏、A4 `SLOTSRESTORE` 7 类型与 AOF 绝对 TTL、A5 混合 v81 RDB 导出分析、A6 `io-threads 4` 功能共存、A7 14 条 Valkey 新命令与 `MSETEX` 拒绝、A8 裸 Valkey 准入拒绝 |
+| Valkey 9.2 引擎专项（A0–A8） | [valkey_codis_server_zh.md](../../doc/valkey_codis_server_zh.md)、[valkey9_codis_server_contract_zh.md](../../doc/valkey9_codis_server_contract_zh.md) | `valkey/run_valkey_engine.py` | — | `redis-py` 驱动的 11 项用例包括 A0 配置与互斥、A1 1000-key 对拍 / DB15 / SWAPDB / swapdb 全量同步、A2 同步迁移与 wrapper、A3 异步迁移、围栏、ACK 拆包与断连恢复、A4 `SLOTSRESTORE` 7 类型与 AOF 绝对 TTL、A5 混合 v81 RDB 导出分析、A6 `io-threads 4` 功能共存、A7 14 条 Valkey 新命令与 `MSETEX` 拒绝、A8 裸 Valkey 准入拒绝 |
 | 集群基础功能 | [architecture_zh.md](../../doc/architecture_zh.md)、[tutorial_zh.md](../../doc/tutorial_zh.md) | `cluster/run_cluster_functions.py` | — | 8 个 case：拓扑视图、路由与落点、单 slot / 32 slot 范围迁移（带负载）、rebalance、在线注册、proxy 删除 / 重上线；不做 coordinator 故障注入 |
 | Proxy 能力 | [proxy_protocol_extensions_zh.md](../../doc/proxy_protocol_extensions_zh.md)、[proxy_hot_key_cache_zh.md](../../doc/proxy_hot_key_cache_zh.md)、[proxy_session_auth_bruteforce_zh.md](../../doc/proxy_session_auth_bruteforce_zh.md) | `proxy/run_proxy_functions.py` | — | 7 个 case：CLUSTER NODES all/self/disabled、CLUSTER 其它子命令拒绝、CLIENT LIST、Stream 路由、热 key + 跨 proxy 失效、AUTH 防暴破 |
 | Codis ACL | [codis_acl_zh.md](../../doc/codis_acl_zh.md) | `acl/run_acl.py` | [tests/acl.spec.js](browser/tests/acl.spec.js) | 18 个 case；浏览器覆盖新增 / 删除用户 |

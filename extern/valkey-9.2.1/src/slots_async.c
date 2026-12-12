@@ -4,7 +4,7 @@
  * Ported from the Redis 8 codis-server tree (src/slots_async.c) through the
  * Valkey 9 object/kvstore API:
  *   - outbound connections use the connection API (connCreate() +
- *     connBlockingConnect()), the Redis 8 anet path does not exist (D7);
+ *     connConnect()), the Redis 8 anet path does not exist (D7);
  *   - fenced user clients block through the Valkey blocked.c machinery
  *     (BLOCKED_SLOTSMGRT) instead of the Redis 8 client flags (D12);
  *   - clients taking part in a migration are pinned to the main thread via
@@ -15,8 +15,7 @@
  *   - SLOTSRESTORE-ASYNC reuses the batch-3 absolute-expiry propagation
  *     (codisSlotsrestorePropagateItem(), src/slots.c).
  *
- * Command names, arities, flags, reply shapes and error strings stay
- * byte-identical to the Redis 8 tree: the Codis proxy/dashboard
+ * Command names, arities and reply shapes match the Redis 8 tree: the Codis proxy/dashboard
  * (pkg/utils/redis/client.go, pkg/topom/topom_slots.go) parses them verbatim.
  *
  * Codis: the source side of the migration connection is NOT a command
@@ -61,6 +60,7 @@ typedef enum {
 
 struct batchedObjectIterator {
     dict *keys;
+    rax *tags; /* 每批只展开一次完整 CRC32，同时用于同 tag 围栏。 */
     dictIterator *di;
     list *removed_keys;
     long long timeout;
@@ -85,6 +85,7 @@ static void slotsmgrtAsyncDecrRefCountVoid(void *o) {
 static batchedObjectIterator *createBatchedObjectIterator(long long timeout, long long maxbulks, long long maxbytes) {
     batchedObjectIterator *it = zcalloc(sizeof(*it));
     it->keys = dictCreate(&objectKeyPointerValueDictType);
+    it->tags = raxNew();
     it->removed_keys = listCreate();
     listSetFreeMethod(it->removed_keys, slotsmgrtAsyncDecrRefCountVoid);
     it->timeout = timeout;
@@ -98,36 +99,40 @@ static void freeBatchedObjectIterator(batchedObjectIterator *it) {
     if (it == NULL) return;
     if (it->di != NULL) dictReleaseIterator(it->di);
     if (it->keys != NULL) dictRelease(it->keys);
+    raxFree(it->tags);
     if (it->removed_keys != NULL) listRelease(it->removed_keys);
     zfree(it);
 }
 
-static int batchedObjectIteratorAddDirect(batchedObjectIterator *it, robj *key) {
-    incrRefCount(key);
-    if (dictAdd(it->keys, key, NULL) == DICT_OK) return 1;
-    decrRefCount(key);
-    return 0;
+static void batchedObjectIteratorAddKey(batchedObjectIterator *it, robj *key) {
+    if (dictAdd(it->keys, key, NULL) == DICT_OK) incrRefCount(key);
+}
+
+static void batchedObjectIteratorAddDirect(batchedObjectIterator *it, robj *key) {
+    sds name = objectGetVal(key);
+    codisHashInfo info = codisHashInfoForKey(name, sdslen(name));
+    if (info.has_tag) raxTryInsert(it->tags, (unsigned char *)&info.crc, sizeof(info.crc), NULL, NULL);
+    batchedObjectIteratorAddKey(it, key);
 }
 
 /* Codis: the tag-index element is a raw (pointer, length) pair, not an sds. */
-static int batchedObjectIteratorAddRaw(batchedObjectIterator *it, const char *key, size_t keylen) {
+static void batchedObjectIteratorAddRaw(batchedObjectIterator *it, const char *key, size_t keylen) {
     robj *keyobj = createStringObject(key, keylen);
-    if (dictAdd(it->keys, keyobj, NULL) == DICT_OK) return 1;
-    decrRefCount(keyobj);
-    return 0;
+    if (dictAdd(it->keys, keyobj, NULL) != DICT_OK) decrRefCount(keyobj);
 }
 
 /* Codis: expand one key to its hash-tag group through the batch-2 tag index
  * (OrderedIndex seek on the full CRC32 score); keys without a tag are added
  * as-is. */
-static int batchedObjectIteratorAddTagged(serverDb *db, batchedObjectIterator *it, robj *key) {
+static void batchedObjectIteratorAddTagged(serverDb *db, batchedObjectIterator *it, robj *key) {
     sds key_sds = objectGetVal(key);
     codisHashInfo info = codisHashInfoForKey(key_sds, sdslen(key_sds));
     if (!info.has_tag || db->codis_tagged_keys == NULL) {
-        return batchedObjectIteratorAddDirect(it, key);
+        batchedObjectIteratorAddKey(it, key);
+        return;
     }
 
-    int added = 0;
+    if (!raxTryInsert(it->tags, (unsigned char *)&info.crc, sizeof(info.crc), NULL, NULL)) return;
     OrderedIndexIterator iter;
     orderedIndexInitIterator(&iter, db->codis_tagged_keys);
     orderedIndexSeekToScoreRange(&iter, (double)info.crc, (double)info.crc, false, false, 0);
@@ -137,36 +142,20 @@ static int batchedObjectIteratorAddTagged(serverDb *db, batchedObjectIterator *i
         const char *ele;
         size_t elelen;
         orderedIndexItemGetElement(item, &ele, &elelen);
-        added += batchedObjectIteratorAddRaw(it, ele, elelen);
+        batchedObjectIteratorAddRaw(it, ele, elelen);
     }
     orderedIndexResetIterator(&iter);
-    return added;
 }
 
 /* Codis: the fence check is tag-aware (Redis 8 slots_async.c semantics) — a
  * key is part of the batch when it is batched itself or shares the hash tag
  * of a batched key. */
-static int batchedObjectIteratorContains(batchedObjectIterator *it, robj *key, int usetag) {
+static int batchedObjectIteratorContains(batchedObjectIterator *it, robj *key) {
     if (dictFind(it->keys, key) != NULL) return 1;
-    if (!usetag) return 0;
 
     sds key_sds = objectGetVal(key);
     codisHashInfo info = codisHashInfoForKey(key_sds, sdslen(key_sds));
-    if (!info.has_tag) return 0;
-
-    dictIterator *di = dictGetIterator(it->keys);
-    dictEntry *de;
-    while ((de = dictNext(di)) != NULL) {
-        robj *migrating = dictGetKey(de);
-        sds migrating_sds = objectGetVal(migrating);
-        codisHashInfo migrating_info = codisHashInfoForKey(migrating_sds, sdslen(migrating_sds));
-        if (migrating_info.has_tag && migrating_info.crc == info.crc) {
-            dictReleaseIterator(di);
-            return 1;
-        }
-    }
-    dictReleaseIterator(di);
-    return 0;
+    return info.has_tag && raxFind(it->tags, (unsigned char *)&info.crc, sizeof(info.crc), NULL);
 }
 
 static int batchedObjectIteratorHasKeys(batchedObjectIterator *it) {
@@ -189,7 +178,8 @@ static void batchedObjectIteratorExportKeys(batchedObjectIterator *it, robj **ou
 
 static void batchedObjectIteratorResetScan(batchedObjectIterator *it) {
     if (it->di != NULL) dictReleaseIterator(it->di);
-    it->di = dictGetIterator(it->keys);
+    /* 迭代跨多个可读事件，期间围栏查询也可能推进 rehash。 */
+    it->di = dictGetSafeIterator(it->keys);
     it->emitted_msgs = 0;
 }
 
@@ -222,6 +212,94 @@ static void addReplySlotsrestoreAsyncDeleteCommand(client *c, robj *key) {
     addReplyBulk(c, key);
 }
 
+int codisMigrationPending(serverDb *db, robj *key) {
+    return db->codis_pending && dictFind(db->codis_pending, key) != NULL;
+}
+
+/* 缺失也是需要保留的状态。空目标表示该键已经核对完毕。 */
+int codisSetMigrationPending(serverDb *db, robj *key, const char *target) {
+    if (!*target) {
+        if (!db->codis_pending || dictDelete(db->codis_pending, key) != DICT_OK) return 0;
+        if (dictIsEmpty(db->codis_pending)) {
+            dictRelease(db->codis_pending);
+            db->codis_pending = NULL;
+        }
+    } else {
+        if (codisMigrationPending(db, key)) return 0;
+        if (!db->codis_pending) db->codis_pending = dictCreate(&objectKeyHeapPointerValueDictType);
+        incrRefCount(key);
+        dictAdd(db->codis_pending, key, zstrdup(target));
+    }
+    return 1;
+}
+
+/* 仅失败批次及其重试需要记录恢复状态。和数据变更在同一执行单元传播，
+ * 重放时只修改本地元数据，绝不发起网络请求。 */
+static void updateMigrationPending(serverDb *db, robj *key, const char *target) {
+    if (!codisSetMigrationPending(db, key, target)) return;
+    robj *argv[] = {createStringObject("SLOTSRESTORE-ASYNC", 18), createStringObject("pending", 7),
+                    key, createStringObject(target, strlen(target))};
+    alsoPropagate(db->id, argv, 4, PROPAGATE_AOF | PROPAGATE_REPL, -1);
+    decrRefCount(argv[0]);
+    decrRefCount(argv[1]);
+    decrRefCount(argv[3]);
+    /* 在 CLIENT KILL 等命令的清理路径中不能让外层命令被自动传播。 */
+    if (!server.in_call) server.dirty++;
+}
+
+/* 只记录可能已经写到目标的键。握手失败和未发送的键不产生补删任务。 */
+static void rememberUnconfirmedKeys(slotsmgrtAsyncClient *ac) {
+    batchedObjectIterator *it = ac->batched_iter;
+    if (!it || !listLength(it->removed_keys)) return;
+
+    enterExecutionUnit(1, 0);
+    sds target = sdscatprintf(sdsempty(), "%s:%d", ac->host, ac->port);
+    listIter li;
+    listNode *ln;
+    listRewind(it->removed_keys, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        updateMigrationPending(ac->c->db, listNodeValue(ln), target);
+    }
+    sdsfree(target);
+    exitExecutionUnit();
+    postExecutionUnitOperations();
+}
+
+/* 删除或过期的键已经不在 keyspace/tag 索引中。重试时连同这些键一起
+ * 做 ACL 检查，且只能向原目标补删，避免把旧批次的删除发给其他实例。 */
+static int includeUnconfirmedKeys(client *c, batchedObjectIterator *it, int usetag, sds host, int port) {
+    dict *pending = c->db->codis_pending;
+    if (!pending) return C_OK;
+
+    sds target = sdscatprintf(sdsempty(), "%s:%d", host, port);
+    dictIterator *di = dictGetIterator(pending);
+    dictEntry *de;
+    int result = C_OK;
+    while ((de = dictNext(di)) != NULL) {
+        robj *key = dictGetKey(de);
+        if (it->use_slot) {
+            sds name = objectGetVal(key);
+            if ((int)codisHashSlot(name, sdslen(name)) != it->slot) continue;
+        } else if (usetag ? !batchedObjectIteratorContains(it, key) : !dictFind(it->keys, key)) {
+            continue;
+        }
+        if (strcmp(dictGetVal(de), target) != 0) {
+            addReplyError(c, "unconfirmed migration must be retried with the original target");
+            result = C_ERR;
+            break;
+        }
+        if (usetag) {
+            batchedObjectIteratorAddTagged(c->db, it, key);
+            batchedObjectIteratorAddKey(it, key);
+        } else {
+            batchedObjectIteratorAddDirect(it, key);
+        }
+    }
+    dictReleaseIterator(di);
+    sdsfree(target);
+    return result;
+}
+
 static int batchedObjectIteratorNext(client *c, batchedObjectIterator *it) {
     if (it->di == NULL) batchedObjectIteratorResetScan(it);
     if (it->maxbulks > 0 && it->emitted_msgs >= it->maxbulks) return 0;
@@ -230,14 +308,13 @@ static int batchedObjectIteratorNext(client *c, batchedObjectIterator *it) {
     while ((de = dictNext(it->di)) != NULL) {
         robj *key = dictGetKey(de);
         robj *val = lookupKeyReadWithFlags(c->db, key, LOOKUP_NOTOUCH);
-        if (val == NULL) continue;
-        /* Codis: the online batch sends the `object` message only — the
-         * target's RESTORE validates the payload and replaces the old value,
-         * so a standalone delete would just expose the target's old value
-         * when the connection breaks before the restore lands. The -DUMP
-         * variants keep reporting both messages (wire-compatible). */
-        if (it->emit_delete) addReplySlotsrestoreAsyncDeleteCommand(c, key);
-        addReplySlotsrestoreAsyncObjectCommand(c, key, val);
+        if (val == NULL) {
+            if (it->emit_delete || !codisMigrationPending(c->db, key)) continue;
+            addReplySlotsrestoreAsyncDeleteCommand(c, key);
+        } else {
+            if (it->emit_delete) addReplySlotsrestoreAsyncDeleteCommand(c, key);
+            addReplySlotsrestoreAsyncObjectCommand(c, key, val);
+        }
         incrRefCount(key);
         listAddNodeTail(it->removed_keys, key);
         it->emitted_msgs++;
@@ -260,7 +337,7 @@ static slotsmgrtAsyncClient *getSlotsmgrtAsyncClient(int db) {
 }
 
 static int slotsmgrtAsyncClientIsActive(slotsmgrtAsyncClient *ac) {
-    return ac->c != NULL && ac->batched_iter != NULL;
+    return ac->batched_iter != NULL;
 }
 
 /* Codis: hand out the batch boundary replies to every fenced client. Each
@@ -277,6 +354,8 @@ static void notifySlotsmgrtAsyncClient(slotsmgrtAsyncClient *ac, const char *err
         listNode *head = listFirst(ac->blocked_list);
         client *blocked = listNodeValue(head);
 
+        /* 正常 call() 在发起迁移时已经返回。WAIT 要等到本批次实际传播的位置。 */
+        if (!errmsg) blocked->woff = server.primary_repl_offset;
         if (errmsg != NULL) {
             addReplyError(blocked, errmsg);
         } else if ((blocked->slotsmgrt_flags & CLIENT_SLOTSMGRT_ASYNC_INITIATOR) &&
@@ -302,38 +381,67 @@ static void notifySlotsmgrtAsyncClient(slotsmgrtAsyncClient *ac, const char *err
     }
 }
 
-static void unlinkSlotsmgrtAsyncCachedClient(client *c, const char *errmsg) {
-    slotsmgrtAsyncClient *ac = getSlotsmgrtAsyncClient(c->db->id);
-    serverAssert(c->slotsmgrt_flags & CLIENT_SLOTSMGRT_ASYNC_CACHED_CLIENT);
-    serverAssert(ac->c == c);
-
+static void unlinkSlotsmgrtAsyncClient(slotsmgrtAsyncClient *ac, const char *errmsg) {
+    rememberUnconfirmedKeys(ac);
     notifySlotsmgrtAsyncClient(ac, errmsg);
 
     serverLog(LL_WARNING,
               "slotsmgrt_async: unlink client %s:%d (DB=%d): used=%d, sending_msgs=%ld, blocked_clients=%lu (%s)",
-              ac->host ? ac->host : "?", ac->port, c->db->id, ac->used,
+              ac->host ? ac->host : "?", ac->port, ac->dbid, ac->used,
               ac->sending_msgs, ac->blocked_list ? (unsigned long)listLength(ac->blocked_list) : 0,
               errmsg ? errmsg : "done");
 
     sdsfree(ac->host);
     freeBatchedObjectIterator(ac->batched_iter);
     if (ac->blocked_list != NULL) listRelease(ac->blocked_list);
-    c->slotsmgrt_flags &= ~CLIENT_SLOTSMGRT_ASYNC_CACHED_CLIENT;
+    if (ac->c) ac->c->slotsmgrt_flags &= ~CLIENT_SLOTSMGRT_ASYNC_CACHED_CLIENT;
+    if (ac->connecting) connClose(ac->connecting);
     memset(ac, 0, sizeof(*ac));
 }
 
 static int releaseSlotsmgrtAsyncClient(int db, const char *errmsg) {
     slotsmgrtAsyncClient *ac = getSlotsmgrtAsyncClient(db);
-    if (ac->c == NULL) return 0;
+    if (!ac->c && !ac->connecting) return 0;
 
     client *cached = ac->c;
-    unlinkSlotsmgrtAsyncCachedClient(cached, errmsg);
-    freeClient(cached);
+    unlinkSlotsmgrtAsyncClient(ac, errmsg);
+    if (cached) freeClient(cached);
     return 1;
 }
 
+/* 主从切换、全量同步和清库时，旧连接的 ACK 不能再生效。
+ * 被替换的数据集无需创建恢复记录。 */
+void slotsmgrtAsyncReset(int dbid) {
+    if (!server.codis_enabled || !server.slotsmgrt_cached_clients) return;
+    int first = dbid < 0 ? 0 : dbid;
+    int end = dbid < 0 ? server.dbnum : dbid + 1;
+    for (int i = first; i < end; i++) {
+        slotsmgrtAsyncClient *ac = getSlotsmgrtAsyncClient(i);
+        if (ac->batched_iter) listEmpty(ac->batched_iter->removed_keys);
+        releaseSlotsmgrtAsyncClient(i, "interrupted: database replaced");
+    }
+}
+
+/* 暂停复制后不能再由 ACK 回调删除源键或写恢复记录。先结束在途批次，
+ * 保留已发键的恢复信息，让重试使用与断连时相同的处理流程。 */
+int slotsmgrtAsyncPause(void) {
+    if (!server.slotsmgrt_cached_clients) return 0;
+    int aborted = 0;
+    for (int i = 0; i < server.dbnum; i++) {
+        if (slotsmgrtAsyncClientIsActive(getSlotsmgrtAsyncClient(i)))
+            aborted |= releaseSlotsmgrtAsyncClient(i, "interrupted: replication paused");
+    }
+    return aborted;
+}
+
 static long slotsmgrtAsyncNextMessagesMicroseconds(slotsmgrtAsyncClient *ac, long atleast, long long usecs);
-static void slotsmgrtAsyncComplete(client *c, slotsmgrtAsyncClient *ac);
+static void slotsmgrtAsyncDeleteSourceKeys(client *c, batchedObjectIterator *it);
+
+static void slotsmgrtAsyncComplete(slotsmgrtAsyncClient *ac) {
+    notifySlotsmgrtAsyncClient(ac, NULL);
+    freeBatchedObjectIterator(ac->batched_iter);
+    ac->batched_iter = NULL;
+}
 
 /* ==========================================================================
  * Codis: dedicated reply reader for the outbound migration connection.
@@ -366,7 +474,7 @@ static void slotsmgrtAsyncComplete(client *c, slotsmgrtAsyncClient *ac);
  * down without deleting any source key, every fenced client is notified
  * with the error, the connection is closed and the client released. */
 static int slotsmgrtAsyncFail(slotsmgrtAsyncClient *ac, client *c, const char *errmsg) {
-    if (ac->c == c) unlinkSlotsmgrtAsyncCachedClient(c, errmsg);
+    if (ac->c == c) unlinkSlotsmgrtAsyncClient(ac, errmsg);
     freeClient(c);
     return C_ERR;
 }
@@ -380,7 +488,7 @@ static int slotsmgrtAsyncNextLine(client *c, size_t *pos, size_t *crlen) {
     const char *nl = memchr(q + *pos, '\n', len - *pos);
     if (nl == NULL) return (len - *pos > SLOTSMGRT_ASYNC_MAX_REPLY_LEN) ? -1 : 0;
     size_t nloff = (size_t)(nl - q);
-    if (nloff == *pos || q[nloff - 1] != '\r') return -1;
+    if (nloff == *pos || nloff - *pos > SLOTSMGRT_ASYNC_MAX_REPLY_LEN + 1 || q[nloff - 1] != '\r') return -1;
     *crlen = nloff - *pos - 1;
     *pos = nloff + 1;
     return 1;
@@ -392,7 +500,8 @@ static int slotsmgrtAsyncNextLine(client *c, size_t *pos, size_t *crlen) {
  * cannot inflate the query buffer with a huge declared length. */
 static int slotsmgrtAsyncNextBulk(client *c, size_t *pos, sds *out) {
     const char *q = c->querybuf;
-    if (*pos >= sdslen(c->querybuf) || q[*pos] != '$') return -1;
+    if (*pos == sdslen(c->querybuf)) return 0;
+    if (q[*pos] != '$') return -1;
     size_t numpos = *pos + 1;
     size_t p = numpos;
     size_t crlen;
@@ -500,7 +609,7 @@ static void slotsmgrtAsyncAckSuccess(client *c, slotsmgrtAsyncClient *ac) {
     ac->sending_msgs += slotsmgrtAsyncNextMessagesMicroseconds(ac,
                                                               handshake_just_completed ? 3 : 2,
                                                               handshake_just_completed ? 500 : 10);
-    if (ac->sending_msgs == 0) slotsmgrtAsyncComplete(c, ac);
+    if (ac->sending_msgs == 0) slotsmgrtAsyncDeleteSourceKeys(c, ac->batched_iter);
 }
 
 /* Parse and apply replies, one per outstanding message. Returns C_OK
@@ -513,7 +622,12 @@ static int slotsmgrtAsyncConsumeReplies(client *c) {
         return C_ERR;
     }
 
-    while (ac->sending_msgs > 0) {
+    /* 本次读取最多确认进入回调前发送的消息。回调中新入队的消息
+     * 尚未上网，不能用同一缓冲区的多余字节确认它们。 */
+    long outstanding = ac->sending_msgs;
+    while (c->qb_pos < sdslen(c->querybuf)) {
+        if (outstanding == 0)
+            return slotsmgrtAsyncFail(ac, c, "interrupted: unexpected reply from the target");
         long long errcode = 0;
         sds msg = NULL;
         int parsed = slotsmgrtAsyncParseReply(c, &errcode, &msg);
@@ -521,9 +635,6 @@ static int slotsmgrtAsyncConsumeReplies(client *c) {
         if (parsed < 0) {
             return slotsmgrtAsyncFail(ac, c, "interrupted: illegal reply from the target");
         }
-
-        sdsrange(c->querybuf, c->qb_pos, -1);
-        c->qb_pos = 0;
 
         if (errcode != 0) {
             serverLog(LL_WARNING, "slotsmgrt_async: ack[%lld] %s", errcode, msg ? (char *)msg : "(null)");
@@ -533,7 +644,8 @@ static int slotsmgrtAsyncConsumeReplies(client *c) {
             sdsfree(msg);
             return C_ERR;
         }
-        if (ac->batched_iter == NULL || ac->sending_msgs == 0) {
+        outstanding--;
+        if (ac->batched_iter == NULL || (outstanding == 0 && c->qb_pos < sdslen(c->querybuf))) {
             sdsfree(msg);
             return slotsmgrtAsyncFail(ac, c, "interrupted: unexpected ack");
         }
@@ -541,10 +653,10 @@ static int slotsmgrtAsyncConsumeReplies(client *c) {
         sdsfree(msg);
     }
 
-    if (c->qb_pos < sdslen(c->querybuf)) {
-        /* Bytes remain while no message is outstanding: the target sent more
-         * replies (or raw data) than messages were sent — never legal. */
-        return slotsmgrtAsyncFail(ac, c, "interrupted: unexpected reply from the target");
+    /* 只裁掉完整帧。最后一个 ACK 可能在行、bulk 或字段间任意位置断开。 */
+    if (c->qb_pos) {
+        sdsrange(c->querybuf, c->qb_pos, -1);
+        c->qb_pos = 0;
     }
     return C_OK;
 }
@@ -584,69 +696,58 @@ static void slotsmgrtAsyncReadHandler(connection *conn) {
     c->net_input_bytes += (unsigned long long)c->nread;
     server.stat_net_input_bytes += c->nread;
 
-    slotsmgrtAsyncConsumeReplies(c);
+    /* 补发查找可能触发惰性过期。无论半帧、错误还是最后一次 ACK，
+     * 都在本次事件结束前刷新传播队列。消费过程中可能释放 c。 */
+    slotsmgrtAsyncClient *ac = getSlotsmgrtAsyncClient(c->db->id);
+    enterExecutionUnit(1, 0);
+    int result = slotsmgrtAsyncConsumeReplies(c);
+    exitExecutionUnit();
+    postExecutionUnitOperations();
+    if (result == C_OK && ac->c == c && ac->batched_iter && ac->sending_msgs == 0) {
+        slotsmgrtAsyncComplete(ac);
+    }
 }
 
-/* Codis: build the per-DB cached outbound client on a Valkey connection
- * (D7). The client is a real client object but never a command client: its
- * connection gets slotsmgrtAsyncReadHandler() instead of the generic
- * reader, it carries no user, and processInputBuffer() refuses input for
- * flagged clients — nothing the target sends can execute here. It stays on
- * the main thread (D9). */
-static int createSlotsmgrtAsyncClient(int db, sds host, int port, long long timeout) {
-    connection *conn = connCreate(connTypeOfCluster());
-    if (conn == NULL) {
-        serverLog(LL_WARNING, "slotsmgrt_async: create TCP connection object failed");
-        return C_ERR;
+/* 建连时由每库状态持有 connection，成功后交给专用 ACK client。 */
+static void slotsmgrtAsyncConnected(connection *conn) {
+    slotsmgrtAsyncClient *ac = connGetPrivateData(conn);
+    serverAssert(ac->connecting == conn);
+    if (connGetState(conn) != CONN_STATE_CONNECTED) {
+        releaseSlotsmgrtAsyncClient(ac->dbid, "interrupted: connect to target failed");
+        return;
     }
-
-    if (connBlockingConnect(conn, host, port, timeout) == C_ERR) {
-        serverLog(LL_WARNING, "slotsmgrt_async: connect %s:%d (DB=%d) failed: %s",
-                  host, port, db, connGetLastError(conn));
-        connClose(conn);
-        return C_ERR;
+    ac->connecting = NULL;
+    ac->c = createClient(conn);
+    if (selectDb(ac->c, ac->dbid) != C_OK) {
+        releaseSlotsmgrtAsyncClient(ac->dbid, "interrupted: cannot select source DB");
+        return;
     }
-
-    client *cached = createClient(conn);
-    if (selectDb(cached, db) != C_OK) {
-        serverLog(LL_WARNING, "slotsmgrt_async: invalid DB index (DB=%d)", db);
-        freeClient(cached);
-        return C_ERR;
+    ac->c->slotsmgrt_flags |= CLIENT_SLOTSMGRT_ASYNC_CACHED_CLIENT;
+    clientSetUser(ac->c, NULL, 1);
+    if (connSetReadHandler(conn, slotsmgrtAsyncReadHandler) == C_ERR) {
+        releaseSlotsmgrtAsyncClient(ac->dbid, "interrupted: cannot install ACK reader");
+        return;
     }
+    ac->sending_msgs = slotsmgrtAsyncNextMessagesMicroseconds(ac, 3, 500);
+}
 
-    cached->slotsmgrt_flags |= CLIENT_SLOTSMGRT_ASYNC_CACHED_CLIENT;
-    cached->flag.authenticated = 1;
-    cached->user = NULL;
-    /* Codis: only ACK replies may flow on this connection — swap the generic
-     * command reader for the dedicated ACK parser (structural isolation). */
-    connSetReadHandler(conn, slotsmgrtAsyncReadHandler);
+static slotsmgrtAsyncClient *getOrCreateSlotsmgrtAsyncClient(int db, sds host, int port) {
+    slotsmgrtAsyncClient *ac = getSlotsmgrtAsyncClient(db);
+    if (ac->c && !ac->c->flag.close_asap && ac->port == port && sdscmp(ac->host, host) == 0) return ac;
 
     releaseSlotsmgrtAsyncClient(db, "interrupted: build new connection");
-
-    slotsmgrtAsyncClient *ac = getSlotsmgrtAsyncClient(db);
-    ac->c = cached;
-    ac->used = 0;
-    ac->handshake = SLOTSMGRT_ASYNC_HANDSHAKE_INIT;
+    connection *conn = connCreate(connTypeOfCluster());
+    if (!conn) return NULL;
+    if (connConnect(conn, host, port, server.bind_source_addr, 0, slotsmgrtAsyncConnected) == C_ERR) {
+        connClose(conn);
+        return NULL;
+    }
+    connSetPrivateData(conn, ac);
+    ac->connecting = conn;
+    ac->dbid = db;
     ac->host = sdsdup(host);
     ac->port = port;
-    ac->timeout = timeout;
-    ac->lastuse = mstime();
-    ac->sending_msgs = 0;
-    ac->batched_iter = NULL;
-    ac->blocked_list = listCreate();
-
-    serverLog(LL_WARNING, "slotsmgrt_async: create client %s:%d (DB=%d) OK", host, port, db);
-    return C_OK;
-}
-
-static slotsmgrtAsyncClient *getOrCreateSlotsmgrtAsyncClient(int db, sds host, int port, long long timeout) {
-    slotsmgrtAsyncClient *ac = getSlotsmgrtAsyncClient(db);
-    if (ac->c != NULL && ac->port == port && sdscmp(ac->host, host) == 0) {
-        ac->timeout = timeout;
-        ac->lastuse = mstime();
-        return ac;
-    }
-    return createSlotsmgrtAsyncClient(db, host, port, timeout) == C_OK ? getSlotsmgrtAsyncClient(db) : NULL;
+    return ac;
 }
 
 static void unlinkSlotsmgrtAsyncNormalClient(client *c) {
@@ -675,7 +776,7 @@ static int getSlotsmgrtAsyncClientMigrationStatusOrBlock(client *c, robj *key, i
     if (key != NULL && ac->batched_iter != NULL) {
         /* Wrapper checks are intentionally tag-aware so writes to co-tagged
          * keys are fenced while a tagged key from the group is migrating. */
-        if (!batchedObjectIteratorContains(ac->batched_iter, key, 1)) return 0;
+        if (!batchedObjectIteratorContains(ac->batched_iter, key)) return 0;
     }
     if (!block) return 1;
 
@@ -698,12 +799,30 @@ int codisAsyncMigrationInProgress(int dbid, robj *key) {
     if (dbid < 0 || dbid >= server.dbnum) return 0;
     slotsmgrtAsyncClient *ac = getSlotsmgrtAsyncClient(dbid);
     if (!slotsmgrtAsyncClientIsActive(ac)) return 0;
-    if (key != NULL && ac->batched_iter != NULL &&
-        !batchedObjectIteratorContains(ac->batched_iter, key, 1))
-    {
-        return 0;
+    return key == NULL || batchedObjectIteratorContains(ac->batched_iter, key);
+}
+
+/* SWAPDB 检查整库，切换到同步迁移时只检查对应 slot。只在这两条
+ * 管理命令上扫描，普通流量仍然按键查询。 */
+int codisAsyncMigrationBusy(int dbid, int slot) {
+    if (!server.codis_enabled || dbid < 0 || dbid >= server.dbnum || !server.db[dbid]) return 0;
+    dict *pending = server.db[dbid]->codis_pending;
+    batchedObjectIterator *it = getSlotsmgrtAsyncClient(dbid)->batched_iter;
+    if (slot < 0) return it != NULL || pending != NULL;
+    if (it && it->use_slot && it->slot == slot) return 1;
+    dict *sets[] = {pending, it && !it->use_slot ? it->keys : NULL};
+    for (int i = 0; i < 2; i++) {
+        if (!sets[i]) continue;
+        dictIterator *di = dictGetIterator(sets[i]);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) {
+            sds name = objectGetVal((robj *)dictGetKey(de));
+            if ((int)codisHashSlot(name, sdslen(name)) == slot) break;
+        }
+        dictReleaseIterator(di);
+        if (de) return 1;
     }
-    return 1;
+    return 0;
 }
 
 static int slotsmgrtAsyncParseTarget(client *c, sds *host, int *port, long long *timeout) {
@@ -936,6 +1055,11 @@ static void slotsmgrtAsyncGenericCommand(client *c, int usetag, int usekey) {
         return;
     }
 
+    if (c->flag.deny_blocking || isPausedActions(PAUSE_ACTION_REPLICA)) {
+        addReplyError(c, "async migration is not allowed in a non-blocking context");
+        return;
+    }
+
     sds host;
     int port;
     long long timeout;
@@ -953,6 +1077,10 @@ static void slotsmgrtAsyncGenericCommand(client *c, int usetag, int usekey) {
     long long remaining = 0;
     batchedObjectIterator *it = slotsmgrtAsyncCreateIteratorFromCommand(c, usetag, usekey, timeout, &remaining);
     if (it == NULL) return;
+    if (includeUnconfirmedKeys(c, it, usetag, host, port) != C_OK) {
+        freeBatchedObjectIterator(it);
+        return;
+    }
     if (!batchedObjectIteratorHasKeys(it)) {
         freeBatchedObjectIterator(it);
         if (usekey) {
@@ -970,7 +1098,7 @@ static void slotsmgrtAsyncGenericCommand(client *c, int usetag, int usekey) {
         return;
     }
 
-    slotsmgrtAsyncClient *ac = getOrCreateSlotsmgrtAsyncClient(c->db->id, host, port, timeout);
+    slotsmgrtAsyncClient *ac = getOrCreateSlotsmgrtAsyncClient(c->db->id, host, port);
     if (ac == NULL) {
         freeBatchedObjectIterator(it);
         addReplyErrorFormat(c, "create client to %s:%d failed", host, port);
@@ -981,14 +1109,12 @@ static void slotsmgrtAsyncGenericCommand(client *c, int usetag, int usekey) {
     ac->timeout = timeout;
     ac->lastuse = mstime();
     ac->batched_iter = it;
-    ac->sending_msgs = slotsmgrtAsyncNextMessagesMicroseconds(ac, 3, 500);
+    if (ac->c) ac->sending_msgs = slotsmgrtAsyncNextMessagesMicroseconds(ac, 3, 500);
 
     int ret = getSlotsmgrtAsyncClientMigrationStatusOrBlock(c, NULL, 1, 1);
     if (ret < 0) addReplyError(c, "previous operation has not finished (call fence again)");
-    if (ac->sending_msgs == 0) {
-        notifySlotsmgrtAsyncClient(ac, NULL);
-        ac->batched_iter = NULL;
-        freeBatchedObjectIterator(it);
+    if (!ac->connecting && ac->sending_msgs == 0) {
+        slotsmgrtAsyncComplete(ac);
     }
 }
 
@@ -1073,6 +1199,10 @@ void slotsmgrtAsyncFenceCommand(client *c) {
         return;
     }
 
+    if (c->flag.deny_blocking) {
+        addReplyError(c, "migration fence is not allowed in a non-blocking context");
+        return;
+    }
     int ret = getSlotsmgrtAsyncClientMigrationStatusOrBlock(c, NULL, 1, 0);
     if (ret == 0) {
         addReply(c, shared.ok);
@@ -1102,7 +1232,7 @@ void slotsmgrtAsyncStatusCommand(client *c) {
     }
 
     slotsmgrtAsyncClient *ac = getSlotsmgrtAsyncClient(c->db->id);
-    if (ac->c == NULL) {
+    if (!ac->c && !ac->connecting) {
         addReplyNullArray(c);
         return;
     }
@@ -1151,7 +1281,7 @@ void slotsmgrtAsyncCleanup(void) {
     if (server.slotsmgrt_cached_clients == NULL) return;
     for (int i = 0; i < server.dbnum; i++) {
         slotsmgrtAsyncClient *ac = getSlotsmgrtAsyncClient(i);
-        if (ac->c == NULL) continue;
+        if (!ac->c && !ac->connecting) continue;
 
         long long elapsed = mstime() - ac->lastuse;
         long long timeout = slotsmgrtAsyncClientIsActive(ac) ? ac->timeout : SLOTSMGRT_ASYNC_IDLE_TIMEOUT_MS;
@@ -1168,7 +1298,9 @@ void slotsmgrtAsyncCleanup(void) {
  * fence queue before blocked.c unblocks it. */
 void slotsmgrtAsyncUnlinkClient(client *c) {
     if (c->slotsmgrt_flags & CLIENT_SLOTSMGRT_ASYNC_CACHED_CLIENT) {
-        unlinkSlotsmgrtAsyncCachedClient(c, "interrupted: connection closed");
+        slotsmgrtAsyncClient *ac = getSlotsmgrtAsyncClient(c->db->id);
+        serverAssert(ac->c == c);
+        unlinkSlotsmgrtAsyncClient(ac, "interrupted: connection closed");
     }
     if (c->slotsmgrt_flags & CLIENT_SLOTSMGRT_ASYNC_NORMAL_CLIENT) {
         unlinkSlotsmgrtAsyncNormalClient(c);
@@ -1285,6 +1417,8 @@ static int slotsrestoreAsyncHandle(client *c) {
         if (deleted) {
             signalModifiedKey(c, c->db, key);
             server.dirty++;
+            preventCommandPropagation(c);
+            codisSlotsrestorePropagateItem(c, key, NULL, 0, 1, 0);
         }
         return slotsrestoreReplyAck(c, 0, deleted ? "1" : "0");
     }
@@ -1356,6 +1490,10 @@ static int slotsrestoreAsyncHandle(client *c) {
 void slotsrestoreAsyncCommand(client *c) {
     if (!server.codis_enabled) {
         addReplyError(c, "codis mode is disabled");
+        return;
+    }
+    if (c->argc == 4 && mustObeyClient(c) && !strcasecmp(objectGetVal(c->argv[1]), "pending")) {
+        server.dirty += codisSetMigrationPending(c->db, c->argv[2], objectGetVal(c->argv[3]));
         return;
     }
     slotsrestoreAsyncHandle(c);
@@ -1441,6 +1579,7 @@ static void slotsmgrtAsyncDeleteSourceKeys(client *c, batchedObjectIterator *it)
     while (listLength(it->removed_keys) != 0) {
         listNode *head = listFirst(it->removed_keys);
         robj *key = listNodeValue(head);
+        if (c->db->codis_pending) updateMigrationPending(c->db, key, "");
         if (dbSyncDelete(c->db, key)) {
             signalModifiedKey(c, c->db, key);
             server.dirty++;
@@ -1451,35 +1590,10 @@ static void slotsmgrtAsyncDeleteSourceKeys(client *c, batchedObjectIterator *it)
     }
 
     if (propargc > 1) {
-        /* Codis: slotsmgrtAsyncReadHandler() invokes slotsmgrtAsyncComplete()
-         * directly from the event loop (outside call()), so we must open and
-         * close an execution unit here to flush server.also_propagate to
-         * AOF/replicas immediately. Otherwise server.also_propagate.numops
-         * remains non-zero and triggers serverAssert(numops == 0) in
-         * handleClientsBlockedOnKeys() (blocked.c). When called from inside
-         * call() (execution_nesting > 0), postExecutionUnitOperations() is a
-         * no-op and the outer call() flushes as usual. */
-        enterExecutionUnit(1, 0);
         alsoPropagate(c->db->id, propargv, propargc, PROPAGATE_AOF | PROPAGATE_REPL, c->slot);
         preventCommandPropagation(c);
-        exitExecutionUnit();
-        postExecutionUnitOperations();
     }
     zfree(propargv);
-}
-
-/* Codis: batch boundary. Source keys are deleted only here — after every
- * emitted message was restored and ACKed by the target — and the fence
- * clients receive the batch counts afterwards. An ACK failure never reaches
- * this function, so all source keys survive (CANCEL semantics). */
-static void slotsmgrtAsyncComplete(client *c, slotsmgrtAsyncClient *ac) {
-    batchedObjectIterator *it = ac->batched_iter;
-    if (it == NULL) return;
-
-    slotsmgrtAsyncDeleteSourceKeys(c, it);
-    notifySlotsmgrtAsyncClient(ac, NULL);
-    ac->batched_iter = NULL;
-    freeBatchedObjectIterator(it);
 }
 
 static int slotsrestoreAsyncAckHandle(client *c) {
@@ -1498,7 +1612,7 @@ static int slotsrestoreAsyncAckHandle(client *c) {
     const char *errmsg = objectGetVal(c->argv[2]);
     if (errcode != 0) {
         serverLog(LL_WARNING, "slotsmgrt_async: ack[%lld] %s", errcode, errmsg ? errmsg : "(null)");
-        unlinkSlotsmgrtAsyncCachedClient(c, errmsg ? errmsg : "interrupted: restore async ack error");
+        unlinkSlotsmgrtAsyncClient(ac, errmsg ? errmsg : "interrupted: restore async ack error");
         return C_ERR;
     }
 
@@ -1513,6 +1627,7 @@ static int slotsrestoreAsyncAckHandle(client *c) {
 
     /* Codis: the same accounting core the dedicated ACK reader uses. */
     slotsmgrtAsyncAckSuccess(c, ac);
+    if (ac->sending_msgs == 0) slotsmgrtAsyncComplete(ac);
     return C_OK;
 }
 

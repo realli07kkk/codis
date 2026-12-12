@@ -5108,6 +5108,8 @@ int cancelReplicationHandshake(int reconnect) {
 /* Set replication to the specified primary address and port. */
 void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disconnect_blocked) {
     int was_primary = server.primary_host == NULL;
+    /* 先终止迁移，避免通用解阻塞流程和旧主库的 ACK 重复处理等待者。 */
+    slotsmgrtAsyncReset(-1);
 
     sdsfree(server.primary_host);
     server.primary_host = NULL;

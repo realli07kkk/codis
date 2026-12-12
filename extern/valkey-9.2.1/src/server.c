@@ -3069,6 +3069,7 @@ serverDb *createDatabase(int id) {
     db->keys_with_volatile_items = kvstoreCreate(&kvstoreExpiresHashtableType, slot_count_bits, flags);
     /* Codis: per-DB tag index, NULL unless codis mode is enabled. */
     db->codis_tagged_keys = codisTagIndexCreate();
+    db->codis_pending = NULL;
     if (clusterIsAnySlotImporting()) {
         clusterMarkImportingSlotsInDb(db);
     }
@@ -7226,7 +7227,8 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
             vkeys = kvstoreSize(db->expires);
             keysvitems = kvstoreSize(db->keys_with_volatile_items);
 
-            if (keys || vkeys) {
+            /* 即使最后一个键已经过期，Dashboard 重试时仍要访问该 DB 补删目标。 */
+            if (keys || vkeys || db->codis_pending) {
                 info = sdscatprintf(info, "db%d:keys=%lld,expires=%lld,avg_ttl=%lld,keys_with_volatile_items=%lld\r\n", j, keys, vkeys,
                                     db->expiry[KEYS].avg_ttl, keysvitems);
             }

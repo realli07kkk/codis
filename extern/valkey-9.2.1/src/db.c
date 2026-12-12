@@ -657,7 +657,12 @@ long long emptyDbStructure(serverDb **dbarray, int dbnum, int async, void(callba
     }
 
     for (int j = startdb; j <= enddb; j++) {
-        if (dbarray[j] == NULL || kvstoreSize(dbarray[j]->keys) == 0) continue;
+        if (!dbarray[j]) continue;
+        if (dbarray[j]->codis_pending) {
+            dictRelease(dbarray[j]->codis_pending);
+            dbarray[j]->codis_pending = NULL;
+        }
+        if (kvstoreSize(dbarray[j]->keys) == 0) continue;
 
         removed += kvstoreSize(dbarray[j]->keys);
         if (async) {
@@ -702,6 +707,7 @@ long long emptyData(int dbnum, int flags, void(callback)(hashtable *)) {
         return -1;
     }
 
+    slotsmgrtAsyncReset(dbnum);
     /* bgIteration must be notified for flushall. */
     if (dbnum == -1) bgIteration_flushall();
 
@@ -1896,6 +1902,7 @@ int dbSwapDatabases(int id1, int id2) {
  * database (temp) as the main (active) database, the actual freeing of old database
  * (which will now be placed in the temp one) is done later. */
 void swapMainDbWithTempDb(serverDb **tempDb) {
+    slotsmgrtAsyncReset(-1);
     /* The old main DB stops being the active keyspace here. Synchronously tear
      * down any background iterators (e.g. a forkless save) borrowing live
      * references into it, before the old keyspace is handed off to be freed. */
@@ -1925,12 +1932,14 @@ void swapMainDbWithTempDb(serverDb **tempDb) {
          * load; swap it in together with the keyspace. The old index moves to
          * newdb and is freed by discardTempDb(). */
         activedb->codis_tagged_keys = newdb->codis_tagged_keys;
+        activedb->codis_pending = newdb->codis_pending;
         copyDbExpiry(activedb, newdb);
 
         newdb->keys = aux.keys;
         newdb->expires = aux.expires;
         newdb->keys_with_volatile_items = aux.keys_with_volatile_items;
         newdb->codis_tagged_keys = aux.codis_tagged_keys;
+        newdb->codis_pending = aux.codis_pending;
         copyDbExpiry(newdb, &aux);
 
         /* Now we need to handle clients blocked on lists: as an effect
@@ -1964,6 +1973,11 @@ void swapdbCommand(client *c) {
 
     if (getIntFromObjectOrReply(c, c->argv[2], &id2, "invalid second DB index") != C_OK) return;
 
+    /* 迁移连接绑定 DB 编号，交换后迟到的 ACK 可能删除新库中的同名键。 */
+    if (id1 != id2 && (codisAsyncMigrationBusy(id1, -1) || codisAsyncMigrationBusy(id2, -1))) {
+        addReplyError(c, "SWAPDB is not allowed during a Codis migration");
+        return;
+    }
     /* Swap... */
     if (dbSwapDatabases(id1, id2) == C_ERR) {
         addReplyError(c, "DB index is out of range");

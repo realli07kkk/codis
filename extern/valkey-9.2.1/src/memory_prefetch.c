@@ -357,8 +357,11 @@ static void addCommandToBatch(struct serverCommand *cmd, robj **argv, int argc, 
     int member_idx = cmd->member_arg_index;
     robj *member = (member_idx > 0 && member_idx < argc) ? argv[member_idx] : NULL;
     for (int i = 0; i < num_keys && batch->key_count < batch->max_prefetch_size; i++) {
-        batch->keys[batch->key_count] = argv[result.keys[i].pos];
-        batch->slots[batch->key_count] = slot >= 0 ? slot : 0;
+        robj *key = argv[result.keys[i].pos];
+        batch->keys[batch->key_count] = key;
+        /* Codis 不设置客户端的 Cluster slot，按每个键选择预取表。 */
+        int idx = server.codis_enabled ? getKVStoreIndexForKey(objectGetVal(key)) : slot;
+        batch->slots[batch->key_count] = idx >= 0 ? idx : 0;
         batch->keys_tables[batch->key_count] = kvstoreGetHashtable(db->keys, batch->slots[batch->key_count]);
         batch->key_members[batch->key_count] =
             (result.keys[i].flags & CMD_KEY_OW) && !(result.keys[i].flags & CMD_KEY_ACCESS) ? NULL : member;

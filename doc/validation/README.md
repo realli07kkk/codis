@@ -87,6 +87,8 @@
 
 引擎与契约见 [valkey_codis_server_zh.md](../valkey_codis_server_zh.md)、[valkey9_codis_server_contract_zh.md](../valkey9_codis_server_contract_zh.md)；实施与偏差见 [valkey9_implementation_record_zh.md](../valkey9_implementation_record_zh.md)；Linux 真机完整记录与证据见 [valkey9_codis_server_zh.md](valkey9_codis_server_zh.md)。
 
+> 2026-12-12 补充的迁移修复及 `valkey-a3-async-retry` 用例尚未在 Linux 真机复验。下表的 ENV-03 结论仅对应 2026-12-04 记录的版本。
+
 | 能力 | 范围 | 状态 | Linux 真机覆盖（ENV-03） | 未覆盖 / 遗留 | 详细文档 |
 | --- | --- | --- | --- | --- | --- |
 | A0 构建与版本 | `make codis-server`、`--version`、`codis-enabled` 启动、`cluster-enabled` 互斥、`CONFIG GET/SET/REWRITE` | **已通过（ENV-03）** | Linux 原生 `make build-all`（`Valkey server v=9.2.1 malloc=jemalloc-5.3.0`，工作树零污染）、`valkey-a0-config-and-guards` 通过（6 项默认值、immutable 拒绝、`CONFIG REWRITE` 重启重载、3 项互斥守卫） | `BUILD_TLS` 路径 | [valkey9_codis_server_zh.md](valkey9_codis_server_zh.md) |

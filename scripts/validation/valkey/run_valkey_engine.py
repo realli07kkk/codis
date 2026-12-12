@@ -14,6 +14,7 @@ performance benchmarks and 30-minute soak tests):
   * valkey-a1-replication-swapdb      (A1) repl-diskless-load swapdb full sync + tag index
   * valkey-a2-sync-migration-wrapper  (A2) SLOTSMGRT* sync family, handshake failure, EXEC-WRAPPER
   * valkey-a3-async-migration-fence   (A3) SLOTSMGRT*-ASYNC family, -DUMP, key-aware fence, ACK abort
+  * valkey-a3-async-retry             (A3) partial ACK, lost reply, retry after delete/expiry
   * valkey-a4-slotsrestore-types-ttl  (A4) 7 object types (incl. HFE/btree/Path Hash), corrupt payload, AOF TTL
   * valkey-a5-mixed-rdb-export-parse  (A5) VALKEY081 export, rate-limit, mixed v81 RDB dashboard analysis
   * valkey-a6-iothreads-coexistence   (A6) io-threads 4 active + RDB export + RESP + async migration + pubsub
@@ -37,6 +38,8 @@ import tempfile
 import threading
 import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -623,6 +626,11 @@ def case_a1_replication_swapdb(evidence, ctx):
                 "replica tag index after swapdb full sync: {!r}".format(tag_assert),
             )
             require(to_text(rcli.execute_command("SLOTSCHECK")) == "OK", "replica SLOTSCHECK failed")
+            mcli.sadd("wrapped:set", "a", "b", "c", "d", "e")
+            mcli.execute_command("SLOTSMGRT-EXEC-WRAPPER", "wrapped:set", "SPOP", "wrapped:set", 2)
+            require(mcli.execute_command("WAIT", 1, 5000) == 1, "replica did not ACK wrapped SPOP")
+            remaining = mcli.smembers("wrapped:set")
+            require(len(remaining) == 3 and remaining == rcli.smembers("wrapped:set"), "wrapped SPOP diverged")
             mcli.close()
             rcli.close()
             case.set(replica_dbsize=700, replica_tagindex_assert=tag_assert)
@@ -785,9 +793,7 @@ def case_a3_async_migration_fence(evidence, ctx):
             pipe = scli.pipeline(transaction=False)
             for i in range(60):
                 pipe.set("{{fence}}:k{}".format(i), "x" * 2048)
-            # Seed the same-tag and unrelated probe keys: SLOTSMGRT-EXEC-WRAPPER
-            # checks the routing key exists first (lookupKeyWrite) and answers
-            # status 0 / "doesn't exist" before it ever looks at migration state.
+            # 同 tag 的既有键、新键和无关键分别检查围栏。
             pipe.set("{fence}:other", "seed-sametag")
             pipe.set("unrelated:key", "stay-writable")
             pipe.execute()
@@ -839,6 +845,22 @@ def case_a3_async_migration_fence(evidence, ctx):
             )
             require(int(w_inflight[0]) == 1, "expected status=1 for migrating key, got {!r}".format(w_inflight))
             require(int(w_sametag[0]) == 1, "expected status=1 for same-tag key, got {!r}".format(w_sametag))
+            wrapper = "SLOTSMGRT-EXEC-WRAPPER"
+            script = "return redis.call('SET',KEYS[1],'overwritten')"
+            sha = scli.script_load(script)
+            for cmd, body in (("EVAL", script), ("EVALSHA", sha)):
+                result = scli.execute_command(wrapper, "{fence}:k0", cmd, body, 1, "{fence}:k0")
+                require(result[0] == 1, "{} bypassed migration fence: {!r}".format(cmd, result))
+            result = scli.execute_command(wrapper, "unrelated:key", "EVAL", script.replace("KEYS[1]", "KEYS[2]"),
+                                          2, "unrelated:key", "{fence}:k0")
+            require(result[0] == 1, "second script key escaped the fence")
+            result = scli.execute_command(wrapper, "{fence}:k0", "EVAL_RO", "return 42", 1, "{fence}:k0")
+            require(result == [2, 42], "read-only script was fenced")
+            result = scli.execute_command(wrapper, "{fence}:new", "SET", "{fence}:new", "blocked")
+            require(result[0] == 1, "missing same-tag key escaped the fence")
+            expect_redis_error(lambda: scli.execute_command("SWAPDB", 1, 0), "migration", "SWAPDB")
+            require(scli.execute_command("SWAPDB", 1, 2), "unrelated DBs should still swap")
+            require(scli.get("{fence}:k0") == "x" * 2048, "fenced script changed source")
             require(
                 int(w_unrelated[0]) == 2 and scli.get("unrelated:key") == "updated",
                 "expected status=2 for unrelated key, got {!r}".format(w_unrelated),
@@ -871,6 +893,208 @@ def case_a3_async_migration_fence(evidence, ctx):
                 surviving_source_keys=surviving,
             )
         finally:
+            dst.stop()
+            src.stop()
+
+
+def read_migration_frame(stream):
+    """保留 DUMP 的二进制数据，读一条源端实际发送的 RESP2 命令。"""
+    header = stream.readline()
+    require(header.startswith(b"*"), "expected migration command, got {!r}".format(header))
+    argv = []
+    for _ in range(int(header[1:])):
+        header = stream.readline()
+        require(header.startswith(b"$"), "expected bulk header, got {!r}".format(header))
+        argv.append(stream.read(int(header[1:])))
+        require(stream.read(2) == b"\r\n", "incomplete migration bulk")
+    return argv
+
+
+def send_partial_ack(conn, source, parts):
+    """以源端已收到的字节数为界拆包，避免依赖 TCP 发包时序。"""
+    address = "{}:{}".format(*conn.getsockname())
+    received = 0
+    for part in parts[:-1]:
+        conn.sendall(part)
+        received += len(part)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if any(c["addr"] == address and int(c["qbuf"]) == received for c in source.client_list()):
+                break
+            time.sleep(0.01)
+        else:
+            raise vlib.ValidationError("source did not retain {} bytes of partial ACK".format(received))
+    conn.sendall(parts[-1])
+
+
+@contextmanager
+def accept_migration(relay, source, worker, migrate, select_ack=(b"+OK\r\n",)):
+    # 每次都走建连和 SELECT，避免复用上一次刚关闭、尚未读到 EOF 的连接。
+    source.execute_command("SLOTSMGRT-ASYNC-CANCEL")
+    batch = worker.submit(source.execute_command, *migrate)
+    conn, _ = relay.accept()
+    with conn, conn.makefile("rb") as stream:
+        conn.settimeout(5)
+        require(read_migration_frame(stream) == [b"SLOTSRESTORE-ASYNC-SELECT", b"3"], "wrong DB")
+        send_partial_ack(conn, source, select_ack)
+        yield batch, conn, read_migration_frame(stream)
+
+
+def check_async_refill(source, target, relay, worker, migrate, key):
+    """保留首个 ACK，在迭代期间查询围栏并让其余键过期。"""
+    keys = ["{{invoice}}:k{}".format(i) for i in range(1025)]
+    source.execute_command("DEBUG", "SET-ACTIVE-EXPIRE", 0)
+    try:
+        source.mset(dict.fromkeys(keys, "v"))
+        with accept_migration(relay, source, worker, migrate) as (batch, conn, frame):
+            first = frame[2].decode()
+            require(first in keys and target.execute_command(*frame)[1] == b"0", "initial restore failed")
+            pipe = source.pipeline(transaction=False)
+            for name in keys:
+                pipe.execute_command("SLOTSMGRT-EXEC-WRAPPER", name, "SET", name, "blocked")
+            require(all(reply[0] == 1 for reply in pipe.execute()), "batch fence changed during iteration")
+            # 测试直接给尚未发送的键设置 TTL，保证过期由 ACK 补发路径处理。
+            pipe = source.pipeline(transaction=True)
+            for name in keys:
+                if name != first:
+                    pipe.pexpire(name, 10)
+            pipe.execute()
+            time.sleep(0.05)
+            conn.sendall(b"+OK\r\n")
+            require(batch.result() == [1, 0], "lazy expiry during ACK refill left keys")
+            require(source.ping() and source.dbsize() == 0, "source did not finish ACK refill")
+    finally:
+        source.execute_command("DEBUG", "SET-ACTIVE-EXPIRE", 1)
+
+    # 目标已经写入，但 ACK 到达前源端暂停复制。重试必须补删已过期的键。
+    source.set(key, "expiring")
+    with accept_migration(relay, source, worker, migrate) as (batch, conn, frame):
+        require(target.execute_command(*frame)[1] == b"0", "restore before pause failed")
+        source.execute_command("CLIENT", "PAUSE", 2000, "WRITE")
+        source.execute_command("CLIENT", "UNPAUSE")
+        expect_redis_error(batch.result, "paused", "paused source")
+    source.pexpire(key, 10)
+    time.sleep(0.05)
+    require(source.execute_command("SLOTSMGRT-EXEC-WRAPPER", key, "GET", key) == [2, None],
+            "expired source exposed stale target")
+    with accept_migration(relay, source, worker, migrate) as (batch, conn, frame):
+        require(frame[1] == b"delete" and target.execute_command(*frame)[1] == b"0", "missing expiry repair")
+        conn.sendall(b"+OK\r\n")
+        require(batch.result() == [0, 0] and target.get(key) is None, "expired target survived retry")
+
+    # 同一次读取收到的额外 ACK 不能提前提交。后续写入以源端新值为准。
+    source.set(key, "before")
+    with accept_migration(relay, source, worker, migrate) as (batch, conn, frame):
+        require(target.execute_command(*frame)[1] == b"0", "restore before surplus ACK failed")
+        conn.sendall(b"+OK\r\n+OK\r\n")
+        expect_redis_error(batch.result, "unexpected ack", "surplus ACK")
+    require(source.get(key) == "before", "surplus ACK deleted the source")
+    source.execute_command("SLOTSMGRT-EXEC-WRAPPER", key, "SET", key, "after")
+    with accept_migration(relay, source, worker, migrate) as (batch, conn, frame):
+        require(target.execute_command(*frame)[1] == b"0", "retry restore failed")
+        conn.sendall(b"+OK\r\n")
+        require(batch.result() == [1, 0] and target.get(key) == b"after", "retry did not send latest value")
+
+
+def case_a3_async_retry(evidence, ctx):
+    with evidence.case("valkey-a3-async-retry", "A3: split ACK, lost final ACK and retry after deletion") as case:
+        workdir = ctx["workdir"] / "a3-retry"
+        src = ValkeyInstance(ctx["bin_dir"], workdir, "src", aof=True, extra=["aof-use-rdb-preamble no"])
+        dst = ValkeyInstance(ctx["bin_dir"], workdir, "dst", aof=True)
+        replica = ValkeyInstance(ctx["bin_dir"], workdir, "replica", extra=["repl-diskless-load swapdb"])
+        try:
+            src.start()
+            dst.start()
+            source = src.client(db=3)
+            target = dst.client(db=3, decode_responses=False)
+            key = "{invoice}:item\0x"
+            slot = codis_hash_slot(key)
+            wrapper = "SLOTSMGRT-EXEC-WRAPPER"
+            source.set(key, "old")
+            with socket.create_server(("127.0.0.1", 0)) as relay, ThreadPoolExecutor(max_workers=1) as worker:
+                relay.settimeout(5)
+                host, port = relay.getsockname()
+                migrate = ("SLOTSMGRTTAGSLOT-ASYNC", host, port, 5000, 1, 1024, slot, 10)
+                # 先确认事务在入队时拒绝，避免 EXEC 在阻塞后触发断言。
+                for command in (migrate, ("SLOTSMGRT-ASYNC-FENCE",)):
+                    pipe = source.pipeline(transaction=True)
+                    pipe.execute_command(*command)
+                    expect_redis_error(pipe.execute, "transaction", label=command[0])
+                require(source.execute_command("SLOTSMGRT-ASYNC-STATUS") is None, "transaction started migration")
+
+                # 目标已执行，故意丢弃最后一次 ACK。重试必须经过同一个地址。
+                split = [b"*3\r\n", b"$22\r\nSLOTSRESTORE-ASYNC-ACK\r\n", b"$1\r\n0\r\n", b"$2\r\nO", b"K\r\n"]
+                with accept_migration(relay, source, worker, migrate, split) as (first, conn, frame):
+                    require(frame[1] == b"object" and frame[2] == key.encode(), "missing object")
+                    require(target.execute_command(*frame)[1] == b"0", "restore failed")
+                    require(target.get(key) == b"old", "target did not commit before disconnect")
+                expect_redis_error(first.result, "connection closed", "lost ACK")
+                require(source.execute_command(wrapper, key, "DEL", key) == [2, 1], "source delete failed")
+                require(source.execute_command(wrapper, key, "GET", key) == [2, None], "stale target exposed")
+                require("db3" in source.info("keyspace"), "empty DB with pending delete was skipped")
+                expect_redis_error(lambda: source.execute_command("SWAPDB", 3, 4), "migration", "pending SWAPDB")
+                expect_redis_error(lambda: source.execute_command("SLOTSMGRTSLOT", host, port, 5000, slot),
+                                   "async migration", "sync during repair")
+                expect_redis_error(lambda: source.execute_command(migrate[0], host, dst.port, *migrate[3:]),
+                                   "original target", "retry to unrelated server")
+
+                # 仅有恢复记录的 DB 也要随 AOF 重放、RDB 重载和全量同步恢复。
+                for reload_kind in ("AOF", "RDB", "rewrite"):
+                    if reload_kind == "RDB":
+                        source.execute_command("DEBUG", "RELOAD")
+                    else:
+                        if reload_kind == "rewrite":
+                            source.bgrewriteaof()
+                            deadline = time.monotonic() + 10
+                            while source.info("persistence")["aof_rewrite_in_progress"] and time.monotonic() < deadline:
+                                time.sleep(0.05)
+                            info = source.info("persistence")
+                            require(not info["aof_rewrite_in_progress"] and info["aof_last_bgrewrite_status"] == "ok",
+                                    "AOF rewrite failed")
+                        source.close()
+                        src.stop()
+                        src.start()
+                        source = src.client(db=3)
+                    require(source.execute_command(wrapper, key, "GET", key) == [2, None],
+                            "pending delete lost after {}".format(reload_kind))
+                replica.start()
+                follower = replica.client(db=3)
+                follower.replicaof(host, src.port)
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline and follower.info("replication").get("master_link_status") != "up":
+                    time.sleep(0.1)
+                require("db3" in follower.info("keyspace"), "full sync lost pending delete")
+
+                with accept_migration(relay, source, worker, migrate, [b"+O", b"K\r", b"\n"]) as (retry, conn, frame):
+                    require(frame == [b"SLOTSRESTORE-ASYNC", b"delete", key.encode()], "missing repair delete")
+                    require(target.execute_command(*frame)[1] == b"0", "retry delete failed")
+                    send_partial_ack(conn, source, [b"*3\r\n$22\r\nSLOTSRESTORE-ASYNC-ACK\r\n$",
+                                                    b"1\r\n0\r", b"\n$1\r\n1\r\n"])
+                    require(retry.result() == [0, 0], "retry returned wrong counts")
+                require(target.get(key) is None, "deleted value survived at destination")
+                require(source.execute_command(wrapper, key, "GET", key)[0] == 0, "handoff did not complete")
+                require("db3" not in source.info("keyspace"), "pending state survived retry")
+                require(source.execute_command("WAIT", 1, 5000) == 1, "replica did not ACK retry")
+                require("db3" not in follower.info("keyspace"), "replica retained pending delete")
+                follower.close()
+                check_async_refill(source, target, relay, worker, migrate, key)
+            source.close()
+            src.stop()
+            src.start()
+            source = src.client(db=3)
+            require(source.execute_command(wrapper, key, "GET", key)[0] == 0, "AOF lost successful retry")
+            require(source.dbsize() == 0 and "db3" not in source.info("keyspace"), "AOF retained old recovery state")
+            source.close()
+            target.close()
+            dst.stop()
+            dst.start()
+            target = dst.client(db=3)
+            require(target.get(key) == "after", "target AOF replay lost the updated value")
+            target.close()
+            case.set(lost_ack_repaired=True, split_ack=True, transaction_guard=True, recovery_reloaded=True,
+                     lazy_expiry=True, pause_repaired=True, surplus_ack_rejected=True)
+        finally:
+            replica.stop()
             dst.stop()
             src.stop()
 
@@ -920,6 +1144,18 @@ def case_a4_slotsrestore_types_ttl(evidence, ctx):
             )
             require(dcli.ping() is True, "dst died after corrupt SLOTSRESTORE")
 
+            # 内层 SPOP 自行传播 SREM，脚本传播实际写命令，外层均不能重复传播。
+            members = {"a", "b", "c", "d", "e"}
+            dcli.sadd("wrapped:set", *members)
+            status, popped = dcli.execute_command("SLOTSMGRT-EXEC-WRAPPER", "wrapped:set", "SPOP", "wrapped:set", 2)
+            remaining = members - set(popped)
+            require(status == 2 and len(remaining) == 3 and dcli.smembers("wrapped:set") == remaining,
+                    "wrapped SPOP changed the wrong members")
+            dcli.set("wrapped:n", "0")
+            result = dcli.execute_command("SLOTSMGRT-EXEC-WRAPPER", "wrapped:n", "EVAL",
+                                          "return redis.call('INCR',KEYS[1])", 1, "wrapped:n")
+            require(result == [2, 1], "wrapped EVAL failed")
+
             # Record PEXPIRETIME before restart, sleep 1.2s, restart dst from AOF, verify absolute expiry unchanged
             expire_before = int(dcli.execute_command("PEXPIRETIME", keys["ttl_key"]))
             dcli.close()
@@ -929,6 +1165,8 @@ def case_a4_slotsrestore_types_ttl(evidence, ctx):
             dst.start()
             dcli2 = dst.client()
             verify_seven_types(dcli2, keys, check_ttl=True)
+            require(dcli2.smembers("wrapped:set") == remaining, "AOF replayed wrapped SPOP twice")
+            require(dcli2.get("wrapped:n") == "1", "AOF replayed wrapped EVAL twice")
             expire_after = int(dcli2.execute_command("PEXPIRETIME", keys["ttl_key"]))
             require(
                 abs(expire_after - expire_before) <= 5,
@@ -1436,6 +1674,7 @@ ALL_CASES = (
     ("a1-repl", case_a1_replication_swapdb),
     ("a2", case_a2_sync_migration_wrapper),
     ("a3", case_a3_async_migration_fence),
+    ("a3-retry", case_a3_async_retry),
     ("a4", case_a4_slotsrestore_types_ttl),
     ("a5", case_a5_mixed_rdb_export_parse),
     ("a6", case_a6_iothreads_coexistence),

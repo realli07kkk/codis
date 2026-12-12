@@ -4653,24 +4653,15 @@ static int addKeysToIncrFindBatch(client *c,
     getKeysResult result;
     initGetKeysResult(&result);
     int numkeys = getKeysFromCommand(cmd, argv, argc, &result);
-    if (numkeys) {
-        int kvstore_idx = 0;
-        /* Codis: in Codis mode the keyspace is partitioned by the CRC32/1024
-         * Codis slot, not the cluster hash slot (which stays unused since
-         * cluster_enabled is off); without this the prefetch only ever
-         * touched dict 0 (contract §7). */
-        if (server.codis_enabled || server.cluster_enabled) {
-            robj *first_key = argv[result.keys[0].pos];
-            kvstore_idx = getKVStoreIndexForKey(objectGetVal(first_key));
+    /* Codis 允许一次命令跨多个桶，不能沿用第一个键的槽号。 */
+    hashtable *ht = NULL;
+    for (int i = 0; i < numkeys && num < max; i++) {
+        sds key = objectGetVal(argv[result.keys[i].pos]);
+        if (server.codis_enabled || i == 0) {
+            ht = kvstoreGetHashtable(c->db->keys, getKVStoreIndexForKey(key));
+            if (!ht && !server.codis_enabled) break;
         }
-        hashtable *ht = kvstoreGetHashtable(c->db->keys, kvstore_idx);
-        if (ht != NULL) {
-            for (int i = 0; i < numkeys && num < max; i++) {
-                hashtableIncrementalFindState *incr_state = &incr_states[num++];
-                robj *keyobj = argv[result.keys[i].pos];
-                hashtableIncrementalFindInit(incr_state, ht, objectGetVal(keyobj));
-            }
-        }
+        if (ht) hashtableIncrementalFindInit(&incr_states[num++], ht, key);
     }
     getKeysFreeResult(&result);
     return num;
@@ -7082,6 +7073,7 @@ static void pauseClientsByClient(mstime_t endTime, int isPauseClientAll) {
  * The new paused_actions of a given 'purpose' will override the old ones and
  * end time will be updated if new end time is bigger than currently configured */
 void pauseActions(pause_purpose purpose, mstime_t end, uint32_t actions) {
+    int aborted = server.codis_enabled && (actions & PAUSE_ACTION_REPLICA) && slotsmgrtAsyncPause();
     /* Manage pause type and end time per pause purpose. */
     server.client_pause_per_purpose[purpose].paused_actions = actions;
 
@@ -7094,7 +7086,8 @@ void pauseActions(pause_purpose purpose, mstime_t end, uint32_t actions) {
      * up before and after to execute. We need
      * to track this state so that we don't assert
      * in propagateNow(). */
-    if (server.in_exec) {
+    /* CLIENT PAUSE 开始前已经排队的迁移恢复记录也必须先完成传播。 */
+    if (server.in_exec || (aborted && server.in_call)) {
         server.client_pause_in_transaction = 1;
     }
 }

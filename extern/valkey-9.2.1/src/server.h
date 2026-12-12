@@ -388,6 +388,8 @@ typedef struct batchedObjectIterator batchedObjectIterator;
 
 typedef struct slotsmgrtAsyncClient {
     struct client *c;                    /* Cached outbound client, NULL when unused. */
+    connection *connecting;              /* 非阻塞建连期间还没有 client。 */
+    int dbid;
     int used;                            /* 0 = handshake not started, 1 = prelude started. */
     int handshake;                       /* Codis: staged handshake state (slots_async.c enum):
                                             0 init, 1 AUTH in flight, 2 SELECT in flight,
@@ -1026,6 +1028,7 @@ typedef struct serverDb {
      * the key as element; NULL when codis mode is disabled. It follows the
      * keyspace on every flush/swap/load path and is discarded with the DB. */
     OrderedIndex *codis_tagged_keys;
+    dict *codis_pending; /* 本库已发送但尚未确认提交的键，失败时按需分配。 */
 
     int id;                               /* Database ID */
     struct {
@@ -4007,6 +4010,11 @@ void slotsrestoreAsyncSelectCommand(client *c);
 void slotsrestoreAsyncAckCommand(client *c);
 void slotsmgrtAsyncCleanup(void);
 void slotsmgrtAsyncUnlinkClient(client *c);
+void slotsmgrtAsyncReset(int dbid);
+int slotsmgrtAsyncPause(void);
+int codisAsyncMigrationBusy(int dbid, int slot);
+int codisMigrationPending(serverDb *db, robj *key);
+int codisSetMigrationPending(serverDb *db, robj *key, const char *target);
 
 /* Codis: HTTP RDB export of the latest completed RDB file (dbfilename) on the
  * normal client port (src/codis_rdb_export.c). Request/response bytes are

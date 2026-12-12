@@ -1525,7 +1525,7 @@ ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, int rdbver, long *key_counte
     serverDb *db = server.db[dbid];
     if (db == NULL) return 0;
     unsigned long long int db_size = kvstoreSize(db->keys) + kvstoreImportingSize(db->keys);
-    if (db_size == 0) return 0;
+    if (db_size == 0 && !db->codis_pending) return 0;
 
     /* Write the SELECT DB opcode */
     if ((res = rdbSaveType(rdb, RDB_OPCODE_SELECTDB)) < 0) goto werr;
@@ -1536,6 +1536,24 @@ ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, int rdbver, long *key_counte
     /* Write the RESIZE DB opcode and slot-info hints. */
     if ((res = rdbSaveDbSizeHints(rdb, db, 1)) < 0) goto werr;
     written += res;
+
+    /* AUX 只在存在未确认的迁移时写出。地址以 NUL 结束，余下是二进制键名。 */
+    if (db->codis_pending) {
+        dictIterator *di = dictGetIterator(db->codis_pending);
+        dictEntry *de;
+        while ((de = dictNext(di)) != NULL) {
+            robj *key = dictGetKey(de);
+            const char *target = dictGetVal(de);
+            sds data = sdsnewlen(target, strlen(target) + 1);
+            data = sdscatsds(data, objectGetVal(key));
+            res = rdbSaveAuxField(rdb, "codis-pending", 13, data, sdslen(data));
+            sdsfree(data);
+            if (res < 0) break;
+            written += res;
+        }
+        dictReleaseIterator(di);
+        if (res < 0) goto werr;
+    }
 
     kvs_it = kvstoreIteratorInit(db->keys, HASHTABLE_ITER_SAFE | HASHTABLE_ITER_PREFETCH_VALUES | HASHTABLE_ITER_INCLUDE_IMPORTING);
     /* Iterate this DB writing every entry */
@@ -3970,6 +3988,17 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                 if (isbase) serverLog(LL_NOTICE, "RDB is base AOF");
             } else if (!strcasecmp(objectGetVal(auxkey), "redis-bits")) {
                 /* Just ignored. */
+            } else if (server.codis_enabled && !strcasecmp(objectGetVal(auxkey), "codis-pending")) {
+                sds data = objectGetVal(auxval);
+                char *separator = memchr(data, '\0', sdslen(data));
+                if (!separator || separator == data) {
+                    decrRefCount(auxkey);
+                    decrRefCount(auxval);
+                    goto eoferr;
+                }
+                robj *key = createStringObject(separator + 1, sdslen(data) - (separator + 1 - data));
+                codisSetMigrationPending(db, key, data);
+                decrRefCount(key);
             } else if (!strcasecmp(objectGetVal(auxkey), "slot-info")) {
                 int slot_id;
                 unsigned long slot_size = 0, expires_slot_size = 0, keys_with_volatile_items_slot_size = 0;

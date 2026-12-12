@@ -2631,11 +2631,27 @@ int rewriteAppendOnlyFileRio(rio *aof) {
     if (rewriteFunctions(aof) == C_ERR) goto werr;
 
     for (j = 0; j < server.dbnum; j++) {
-        if (dbHasNoKeys(j)) continue;
         serverDb *db = server.db[j];
+        if (!db || (dbHasNoKeys(j) && !db->codis_pending)) continue;
 
         /* SELECT the new DB */
         if (rewriteSelectDbRio(aof, j) == C_ERR) goto werr;
+
+        /* 纯命令 AOF 重写也要保存仅剩待补删记录的 DB。 */
+        if (db->codis_pending) {
+            dictIterator *di = dictGetIterator(db->codis_pending);
+            dictEntry *de;
+            while ((de = dictNext(di)) != NULL) {
+                const char *target = dictGetVal(de);
+                if (!rioWriteBulkCount(aof, '*', 4) || !rioWriteBulkString(aof, "SLOTSRESTORE-ASYNC", 18) ||
+                    !rioWriteBulkString(aof, "pending", 7) || !rioWriteBulkObject(aof, dictGetKey(de)) ||
+                    !rioWriteBulkString(aof, target, strlen(target))) {
+                    dictReleaseIterator(di);
+                    goto werr;
+                }
+            }
+            dictReleaseIterator(di);
+        }
 
         kvs_it = kvstoreIteratorInit(db->keys, HASHTABLE_ITER_SAFE | HASHTABLE_ITER_PREFETCH_VALUES);
         /* Iterate this DB writing every entry */

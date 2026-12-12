@@ -140,7 +140,7 @@ SLOTSRESTORE key ttlms serialized-value [...] -> +OK
 - **握手分步**：`codisSlotsmgrt()`（`src/slots.c:826`）用 `codisSlotsmgrtRoundTrip()`（`src/slots.c:782`）先写 AUTH 并读回复、再写 SELECT 并读回复，两步都是 `+OK` 后才发 `SLOTSRESTORE` payload；`pfd->db` 只在 SELECT `+OK` 后记录。这样目标拒绝 SELECT 时不会把恢复落到旧 DB。
 - **仅 `+OK` 后删源**：payload 的回复是 `+OK` 时才调用 `codisSlotsmgrtRemoveKeys()`，用 `dbSyncDelete` 删除并把删除传播为一条确定性 `DEL`（`alsoPropagate` + `preventCommandPropagation`，`src/slots.c:952-953`），副本与 AOF 都不会重放 `SLOTSMGRT*` 原命令。
 - 错误文案：目标拒连或超时报 `-IOERR error or timeout writing to target` / `-IOERR error or timeout reading from target`（Valkey 的 `connBlockingConnect` 在首次写时才报错，与上游 `MIGRATE` 一致）；握手失败报 `error on slotsrestore, auth failed` / `select failed` / `migration failed`。任何失败都关闭对应缓存 socket 并返回错误，**不删源端数据**。
-- `SLOTSMGRT-EXEC-WRAPPER` 的 status：`-1` 包装参数非法或命令未知（附 error），`0` key 不存在，`1` key 正在迁移且命令有写语义（key-aware，见异步迁移），`2` 已按原命令执行并附原回复。
+- `SLOTSMGRT-EXEC-WRAPPER` 返回 `[status, reply]`。`-1` 表示命令或权限检查失败，`0` 表示可转发给目标端，`1` 表示写入命中迁移围栏，`2` 表示已在源端执行。由内层命令决定传播内容，`SPOP` 和脚本产生的实际写入只传播一次。
 
 ### `SLOTSRESTORE` 的批量 TTL 与传播顺序
 
@@ -163,13 +163,16 @@ SLOTSMGRT-ASYNC-CANCEL                                                   -> 0 �
 SLOTSMGRT-ASYNC-STATUS                                                   -> 18 元素 key/value 数组，或 null array
 ```
 
-- 出站连接与缓存 client：按 DB 在 `server.slotsmgrt_cached_clients` 里缓存一个真实 client（`createClient(conn)`，`authenticated=1`、`user=NULL`），连接用 `connCreate(connTypeOfCluster())` + `connBlockingConnect`（D7）；数组在 `initServer()` 中 `server.db` 之后按 `server.dbnum` 分配。
+- 每个 DB 在 `server.slotsmgrt_cached_clients` 中保存一个连接状态。`connConnect` 异步建连，连接成功后创建专用 client 并开始握手。连接期间 `STATUS`、`FENCE`、超时与 `CANCEL` 都有效。
 - **握手状态机 INIT → AUTH(/AUTH2) → SELECT → READY**（`slots_async.c:50-55`）：每一步只排队一条消息并等回复，READY 之后才允许批次字节，任何一步失败都在第一次 restore 之前中止。
-- **入站连接只接受 ACK 帧**：出站 client 使用专用读处理器 `slotsmgrtAsyncReadHandler()`（`slots_async.c:558`），只接受 `SLOTSRESTORE-ASYNC-ACK` 三元素数组、`+OK` 成功行、`-<code> msg` 失败行；bulk/整数帧、垃圾、无在途消息时的多余字节都按非 0 errcode 语义中止。`processInputBuffer()` 对带 `slotsmgrt_flags` 的 client 拒绝输入，即使处理器被换回也不会进入通用命令分派。
-- **在线批次只发 `object`**：目标端 `SLOTSRESTORE-ASYNC` 的恢复会先删旧值再写，所以在线路径不再前置独立 `delete` 消息（连接中断时目标保留旧值）；`-DUMP` 变体保持 `delete` + `object` 输出以维持线上报文兼容，且完全不建连、只把报文序列化返回。
-- **失败不删源**：源 key 只在 `slotsmgrtAsyncComplete()`（全部消息 ACK、`sending_msgs == 0`）之后删除，删除用 `dbSyncDelete` + 一条 `DEL` alsoPropagate；任一非 0 errcode、非法帧、超时、断连都中止本次迁移并解链缓存的 client，源端数据原样保留（`SLOTSMGRT-ASYNC-CANCEL` 语义）。目标 `CLIENT PAUSE` 或目标被杀时，`STATUS` 里的在途 `sending_msgs` 归零、源端 key 全在，重跑可继续迁完。
-- **key-aware 围栏**：`codisAsyncMigrationInProgress(dbid, key)`（`slots_async.c:696`）只在 key 属于当前在飞批次、或与本批某个 key 共享 tag CRC 时返回真；`SLOTSMGRT-EXEC-WRAPPER` 对写命令据此回 status `1`（`src/slots.c:1387`）。同一 DB 无关 key 回 `2` 正常执行。
-- **回包类型**：发起者（`CLIENT_SLOTSMGRT_ASYNC_INITIATOR`）收 `[migrated]` 或 `[migrated, remaining]`，`SLOTSMGRT-ASYNC-FENCE` 等待者收 `+OK`，已断开的等待者在 `freeClient()` 时先解链、不再回包（`notifySlotsmgrtAsyncClient()` `slots_async.c:273-303`）。
+- `slotsmgrtAsyncReadHandler()` 仅接受三元素 `SLOTSRESTORE-ASYNC-ACK` 数组、`+OK` 和错误行。跨多次读取保留未完成的帧，按读事件开始时的在途数量核对 ACK。最后一个 ACK 同一缓冲区中还有多余字节时中止批次。补发引发的惰性过期与本次事件的删除一起传播。
+- 在线迁移对存在的键只发送 `object`，目标校验后覆盖旧值。离线 `-DUMP` 仍输出 `delete` + `object`。同一批次对每个 tag CRC32 只展开一次，跨事件遍历用安全迭代器。
+- **确认与重试**。全部 ACK 到齐后源端才删除本批键并传播 `DEL`，随后更新等待者的复制偏移量，供 `WAIT` 使用。断连、超时、错误回复、取消或源端暂停复制时，源端保留数据并记录已发送但未完成交接的键。握手失败不产生恢复记录。
+- **待确认的键仍由源端回答**。删除或过期后，wrapper 的 `GET` 返回 `[2, nil]`。向原 `host:port` 重试异步迁移时，按源端现状补发 `object` 或 `delete`，收到全部 ACK 后才清除记录。目标地址变化或对同一 slot 切换为同步迁移会报错。即使该 DB 已为空，`INFO keyspace` 也会保留 `keys=0` 的行，供 Dashboard 继续调度。
+- **恢复与升级**。RDB 用 `codis-pending` AUX 字段保存待确认键。复制和 AOF 用仅供内部重放的 `SLOTSRESTORE-ASYNC pending` 更新记录。主从都升级后再开启迁移。回退旧版本前先完成重试并重写 AOF。源端在识别失败、持久化恢复记录前宕机，仍需核对两端数据。
+- **写围栏**。路由键或内层命令声明的任一键命中本批键或同 tag CRC32 时，写命令及可能写入的 Lua 脚本返回 status `1`，只读命令及无关写入可以继续。`SWAPDB` 拒绝交换有在途批次或待确认记录的库。清库、切换主库、全量同步替换数据集时会断开旧连接，迟到的 ACK 无法删除新库数据。
+- 四条在线 `SLOTSMGRT*-ASYNC` 和 `SLOTSMGRT-ASYNC-FENCE` 不能在 `MULTI` 中排队，也不能在禁止阻塞的执行环境中启动。
+- **回包类型**：发起者（`CLIENT_SLOTSMGRT_ASYNC_INITIATOR`）收 `[migrated]` 或 `[migrated, remaining]`，`SLOTSMGRT-ASYNC-FENCE` 等待者收 `+OK`，已断开的等待者在 `freeClient()` 时先解链、不再回包（`notifySlotsmgrtAsyncClient()`）。
 - **解阻塞语义**：`BLOCKED_SLOTSMGRT` 在 `unblockClient()`（`src/blocked.c`）里除了回包还必须退役 `pending_command`——Valkey 会在解阻塞时重执行阻塞 client 的待处理命令，遗漏会让每个围栏调用方多收一个 `:0` 并打乱 proxy 的回复配对。这是 Valkey 侧的关键适配。
 - **TTL 规则**：恢复与 `expire` 在相加前按同步路径规则校验（非整数 `value is not an integer or out of range`、负数 `invalid ttl value, must be >= 0`、溢出 `invalid expire time in 'slotsrestore' command`），复用 `codisSlotsrestorePropagateItem()`：`expire > 0` 传播绝对 `PEXPIREAT`，`expire 0` 传播 `PERSIST`，已过期项按 `DEL` 传播；目标、副本、AOF 三处 `PTTL` 一致且重放不重置。
 - **目标侧权限**：`SLOTSRESTORE-ASYNC-SELECT` 现在按调用者的 `select` 权限校验（`slots_async.c:1405-1420`），迁移用户只有在同一 selector 同时被允许该命令与 `select` 时才能切库；目标端还会拒绝"该 DB 自己正在迁出"时的 restore（`the specified DB is being migrated`）。
@@ -182,7 +185,7 @@ SLOTSMGRT-ASYNC-STATUS                                                   -> 18 �
 Codis 模式补上了 Redis 8 期继承下来的 ACL 缺口（D15）：
 
 - **wrapper 内层检查**：`SLOTSMGRT-EXEC-WRAPPER` 内层用 `ACLCheckAllPerm()` + `getAclErrorMessage()` + `addACLLogEntry()`，越权回 `[-1, NOPERM…]` 并记 ACL log；外层 `+@read -@write`、内层 `-set`、channel 规则（如 `resetchannels` 包裹 `SPUBLISH`）都照常生效。
-- **路由 key 校验先于存在性检查**：顺序固定为"路由 key 作为 key access 检查 → 内层命令 ACL → `lookupKeyWrite`（status 0）→ 围栏（status 1）→ 执行"，因此不能通过 status 差异探测路由 key 是否存在，路由 key 本身也受 key pattern 约束。
+- 检查顺序为路由键 ACL、内层命令 ACL、写围栏、路由键存在性及待确认状态，最后执行命令。同 tag 的新键在迁移期间也受写围栏保护。重试补删的键与其余迁移键一起校验权限。
 - **批量命令单 selector 授权**：`codisAclCheckBulkCommand()`（`src/slots.c:356`）合成单 key spec 后调 `ACLCheckAllUserCommandPerm()`，要求**同一个 selector** 同时放行命令、DB 与全部受影响 key；同步批量命令（`SLOTSDEL`、按 slot/tag 的同步与异步迁移）全部改用该检查，`-DUMP` 变体只读，用 `RO|ACCESS`（`SLOTSMGRT_ASYNC_DUMP_PERM`）。
 - 拒绝语义：任一 key 越权则整体拒绝且两端都不动（`NOPERM`），拒绝时 `master_repl_offset` 增量为 0，便于运维确认没有半写。
 - 迁移凭据：`codis-migration-auth-user` / `-pass` 为空时回退 `requirepass`；配置命名用户后出站连接先发 `AUTH [user] pass`（`AUTH2` 语义）。目标端迁移用户需要 key 写/删权限与 `select` 权限。
@@ -234,11 +237,11 @@ Dashboard 侧配置键（`rdb_analysis_remote_fetch_enabled` / `_auth` / `_timeo
 | tag 索引载体 | `zskiplist` | fbtree 支撑的 `OrderedIndex` + 新增 `orderedIndexSeekToScoreAndElement()`（同 tag 删除不再线性扫描） |
 | CRC32 实现位置 | `crc32.c` | `src/slots.c` 内建 IEEE 表（Valkey 无 `crc32.c`） |
 | standalone 守卫 | 无此概念 | 22 条命令报 `codis mode is disabled`（`SLOTSHASHKEY` 与 `SLOTSRESTORE`/`SLOTSMGRT-EXEC-WRAPPER` 例外，它们不碰 per-slot dict） |
-| 异步在线批次 | 先发 `delete` 再发 `object` | 在线批次只发 `object`（`-DUMP` 仍保持 `delete`+`object`） |
+| 异步在线批次 | 先发 `delete` 再发 `object` | 存在的键发 `object`，重试时已删除或过期的键单独发 `delete` |
 | 异步入站帧 | 普通 client 分派 | 只接受 ACK 帧/`+OK`/`-<code>`，非法帧中止且不删源；ACK 可携带目标端 `errcode`/`message` |
 | 围栏 | 按 DB 判定 | key-aware（key 属于在飞批次或共享 tag CRC 时为 1） |
 | 解阻塞 | key 阻塞类命令置 `CLIENT_PENDING_COMMAND` | 必须显式退役 `pending_command`，否则 Valkey 会重执行待处理命令并多回一个 `:0` |
-| 出站连接 | `anetTcpBlockingConnect` | `connCreate(connTypeOfCluster())` + `connBlockingConnect`（`anetTcpBlockingConnect` 已删除） |
+| 出站连接 | `anetTcpBlockingConnect` | 同步迁移用 `connBlockingConnect`，异步迁移用 `connConnect` |
 | 同步 socket 缓存 | `server.slotsmgrt_cached_sockets` | `slots.c` 内的缓存 dict + 惰性 TTL 清理，`slotsmgrt_cleanup()` 由 `serverCron` 驱动（不再挂 `server` 全局） |
 | argv key 对象 | 直接取指针 | 临时/argv key 必须用 `objectGetVal()`，用 `objectGetKey()` 会让 `SLOTSMGRTSLOT` 崩溃 |
 | RDB 头 | `REDIS` + v13（`REDIS0013`） | `VALKEY` + v81（`VALKEY081`） |
@@ -279,6 +282,6 @@ Dashboard 侧配置键（`rdb_analysis_remote_fetch_enabled` / `_auth` / `_timeo
   # 仅跑单机引擎项（A0–A6，跳过依赖集群的 A7/A8）
   python3 scripts/validation/valkey/run_valkey_engine.py --standalone-only
   ```
-- **覆盖 case（10 项）**：`valkey-a0-config-and-guards`、`valkey-a1-slot-hash-and-tagindex`、`valkey-a1-replication-swapdb`、`valkey-a2-sync-migration-wrapper`、`valkey-a3-async-migration-fence`、`valkey-a4-slotsrestore-types-ttl`、`valkey-a5-mixed-rdb-export-parse`、`valkey-a6-iothreads-coexistence`、`valkey-a7-proxy-valkey-commands`、`valkey-a8-node-admission`。
+- 当前 11 项用例包括 `valkey-a0-config-and-guards`、`valkey-a1-slot-hash-and-tagindex`、`valkey-a1-replication-swapdb`、`valkey-a2-sync-migration-wrapper`、`valkey-a3-async-migration-fence`、`valkey-a3-async-retry`、`valkey-a4-slotsrestore-types-ttl`、`valkey-a5-mixed-rdb-export-parse`、`valkey-a6-iothreads-coexistence`、`valkey-a7-proxy-valkey-commands`、`valkey-a8-node-admission`。
 
 相关文档：[valkey9_codis_server_contract_zh.md](valkey9_codis_server_contract_zh.md)（契约与验收表）、[valkey9_implementation_record_zh.md](valkey9_implementation_record_zh.md)（实施记录与偏差）、[redis8_codis_server_zh.md](redis8_codis_server_zh.md)（遗留基线）、[rdb_analysis_zh.md](rdb_analysis_zh.md)（dashboard RDB 分析）、[unsupported_cmds.md](unsupported_cmds.md)（proxy 命令边界）、[tutorial_zh.md](tutorial_zh.md)（集群部署与运维）。

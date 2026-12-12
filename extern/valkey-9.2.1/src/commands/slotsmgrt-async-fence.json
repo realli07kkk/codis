@@ -9,7 +9,8 @@
         "command_flags": [
             "READONLY",
             "NOSCRIPT",
-            "BLOCKING"
+            "BLOCKING",
+            "NO_MULTI"
         ],
         "acl_categories": [
             "KEYSPACE",
