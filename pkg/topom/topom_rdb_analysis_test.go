@@ -976,3 +976,159 @@ func TestRDBAnalysisRemoteFetchHonorsContextCancel(t *testing.T) {
 	assert.Must(t, err != nil)
 	assert.Must(t, remoteFetchTempFileCount(t, manager) == 0)
 }
+
+func TestRDBAnalysisIntegrity(t *testing.T) {
+	data, err := os.ReadFile("../../third_party/rdb/core/testdata/valkey92.rdb")
+	assert.MustNoError(t, err)
+	bad, zero := bytes.Clone(data), bytes.Clone(data)
+	bad[len(bad)-1] ^= 1
+	clear(zero[len(zero)-8:])
+	for _, tc := range []struct {
+		name  string
+		input []byte
+		want  string
+	}{
+		{"aux", data[:24], RDBAnalysisStatusError},
+		{"resize", []byte("REDIS0009\xfb\x01"), RDBAnalysisStatusError},
+		{"short", data[:len(data)-8], RDBAnalysisStatusError},
+		{"checksum", bad, RDBAnalysisStatusError},
+		{"disabled", zero, RDBAnalysisStatusDone},
+		{"valid", data, RDBAnalysisStatusDone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newRemoteFetchTestManager(t)
+			defer m.Close()
+			m.maxUpload = 1 << 20
+			assert.MustNoError(t, os.WriteFile(filepath.Join(m.workspace, "input.rdb"), tc.input, 0600))
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(tc.input) }))
+			defer srv.Close()
+			check := func(job *RDBAnalysisJob, err error) {
+				t.Helper()
+				assert.MustNoError(t, err)
+				got := waitRDBAnalysisJob(t, func() (*RDBAnalysisJob, error) { return m.Get(job.ID) })
+				if got.Status != tc.want || (tc.want == RDBAnalysisStatusDone && got.ObjectsRead != 15) {
+					t.Errorf("%s: status=%s objects=%d error=%s", job.Source, got.Status, got.ObjectsRead, got.Error)
+				}
+			}
+			check(m.StartWorkspace("input.rdb", RDBAnalysisOptions{}))
+			check(m.startUploadStream("input.rdb", bytes.NewReader(tc.input), RDBAnalysisOptions{}))
+			check(m.startRemoteFetch(stdcontext.Background(), remoteFetchTarget(srv), RDBAnalysisOptions{}))
+		})
+	}
+}
+
+func TestRDBAnalysisAdmissionAndCancel(t *testing.T) {
+	m := newRemoteFetchTestManager(t)
+	defer m.Close()
+	m.maxConcurrent = 1
+	const n = 32
+	start := make(chan struct{})
+	jobs := make(chan string, n)
+	var wg sync.WaitGroup
+	for range n {
+		r, w := io.Pipe()
+		defer w.Close()
+		wg.Go(func() {
+			<-start
+			j, err := m.startStreamingJob("pipe", r, 0, 0, RDBAnalysisOptions{})
+			if err == nil {
+				jobs <- j.ID
+			} else if !strings.Contains(err.Error(), "too many running") {
+				t.Error(err)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(jobs)
+	if len(jobs) != 1 {
+		t.Errorf("admitted %d, want 1", len(jobs))
+	}
+	for id := range jobs {
+		assert.MustNoError(t, m.Cancel(id))
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		j, err := m.startStreamingJob("next", io.NopCloser(strings.NewReader("")), 0, 0, RDBAnalysisOptions{})
+		if err == nil {
+			assert.MustNoError(t, m.Remove(j.ID))
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("cancel did not release slot: %v", err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestRDBAnalysisStopBlockedRemote(t *testing.T) {
+	for _, action := range []string{"cancel", "remove", "close"} {
+		t.Run(action, func(t *testing.T) {
+			m := newRemoteFetchTestManager(t)
+			defer m.Close()
+			release := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Write([]byte("REDIS0009"))
+				w.(http.Flusher).Flush()
+				select {
+				case <-r.Context().Done():
+				case <-release:
+				}
+			}))
+			defer srv.Close()
+			defer close(release)
+			job, err := m.startRemoteFetch(stdcontext.Background(), remoteFetchTarget(srv), RDBAnalysisOptions{})
+			assert.MustNoError(t, err)
+			switch action {
+			case "cancel":
+				assert.MustNoError(t, m.Cancel(job.ID))
+			case "remove":
+				assert.MustNoError(t, m.Remove(job.ID))
+			case "close":
+				m.Close()
+			}
+			deadline := time.Now().Add(time.Second)
+			for {
+				m.mu.Lock()
+				active := m.remoteFetchActive
+				m.mu.Unlock()
+				if active == 0 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("remote body still held")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if action != "remove" {
+				done := waitRDBAnalysisJob(t, func() (*RDBAnalysisJob, error) { return m.Get(job.ID) })
+				assert.Must(t, done.Status == RDBAnalysisStatusCanceled)
+			}
+		})
+	}
+}
+
+func TestRDBAnalysisBoundedSummaries(t *testing.T) {
+	s, err := newRDBAnalysisSnapshot(RDBAnalysisOptions{TopN: 5, PrefixSeparators: []string{":"}, MaxDepth: 16})
+	assert.MustNoError(t, err)
+	for i := range 20000 {
+		s.add(rdbAnalysisTopKeyCaseObject{key: fmt.Sprintf("%d:a:b:c:d", i), size: 1}.object(), 0)
+	}
+	s.add(rdbAnalysisTopKeyCaseObject{key: strings.Repeat("k", 100000), size: 50000}.object(), 0)
+	j := &RDBAnalysisJob{mu: &sync.Mutex{}}
+	j.updateSnapshot(s)
+	var count func(*RDBAnalysisFlameNode) int
+	count = func(n *RDBAnalysisFlameNode) int {
+		total := 1
+		for _, c := range n.Children {
+			total += count(c)
+		}
+		return total
+	}
+	assert.Must(t, j.Truncated && j.Snapshot().FlameGraph.OtherSize == 50000)
+	assert.Must(t, j.FlameGraph.Children[0].OtherSize > 0 && s.prefixBytes <= rdbAnalysisMaxPrefixBytes && s.flameBytes <= rdbAnalysisMaxFlameBytes)
+	if len(s.prefixStats) > rdbAnalysisMaxPrefixes || count(j.FlameGraph) > rdbAnalysisMaxFlameNodes || len(j.TopBigKeys[0].Key) > rdbAnalysisMaxKeyBytes {
+		t.Errorf("unbounded prefix=%d nodes=%d key length=%d", len(s.prefixStats), count(j.FlameGraph), len(j.TopBigKeys[0].Key))
+	}
+	assert.Must(t, j.ObjectsRead == 20001 && j.TotalSize == 70000 && j.FlameGraph.Value == 70000 && len(j.PrefixSummary) == 5)
+}

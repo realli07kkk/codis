@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -306,6 +307,11 @@ func (s *Spec) Validate() error {
 		if seen[canonicalAddress(addr)] {
 			return fmt.Errorf("source and target both contain server %s", addr)
 		}
+	}
+	// 三种模式均通过 RESTORE 回放全量，命令过滤不能丢掉快照。
+	allow, block := normalizedCommands(s.Filter.AllowCommand), normalizedCommands(s.Filter.BlockCommand)
+	if (len(allow) > 0 && !slices.Contains(allow, "RESTORE")) || slices.Contains(block, "RESTORE") {
+		return fmt.Errorf("snapshot requires RESTORE: include it in allow_command and remove it from block_command")
 	}
 	switch s.Advanced.RestoreBehavior {
 	case "", RestoreRewrite, RestoreSkip, RestorePanic:

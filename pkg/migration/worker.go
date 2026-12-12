@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -115,6 +117,46 @@ func needsSlots(spec *Spec) bool {
 	return len(f.AllowSlot)+len(f.BlockSlot) > 0 || f.Function != ""
 }
 
+// MOVE 和 COPY 的目的库也参与过滤。先判定两端范围，再决定是否可跳过整条命令。
+func (s *Spec) checkDBScope(e *entry.Entry) error {
+	var dest string
+	switch e.CmdName {
+	case "MOVE":
+		if len(e.Argv) != 3 {
+			return fmt.Errorf("invalid MOVE")
+		}
+		dest = e.Argv[2]
+	case "COPY":
+		hasDB := false
+		for i := 3; i < len(e.Argv); i++ {
+			if strings.EqualFold(e.Argv[i], "DB") {
+				i++
+				if i >= len(e.Argv) {
+					return fmt.Errorf("missing COPY DB")
+				}
+				dest = e.Argv[i]
+				hasDB = true
+			}
+		}
+		if !hasDB {
+			return nil
+		}
+	default:
+		return nil
+	}
+	if len(s.Filter.AllowDB)+len(s.Filter.BlockDB) == 0 {
+		return nil
+	}
+	db, err := strconv.Atoi(dest)
+	if err != nil || db < 0 {
+		return fmt.Errorf("invalid destination DB for %s", e.CmdName)
+	}
+	if s.includesDB(db) != s.includesDB(e.DbId) {
+		return fmt.Errorf("%s crosses DB filter boundary (%d -> %d)", e.CmdName, e.DbId, db)
+	}
+	return nil
+}
+
 // prepare 在入队之前完成所有可能改变路由或语义的检查。
 func (p *commandPipeline) prepare(e *entry.Entry, transaction bool) (bool, error) {
 	e.ParseWithoutSlots()
@@ -126,6 +168,9 @@ func (p *commandPipeline) prepare(e *entry.Entry, transaction bool) (bool, error
 	}
 	atomic.AddUint64(&p.logCount.ReadCount, 1)
 
+	if err := p.spec.checkDBScope(e); err != nil {
+		return false, err
+	}
 	ok, err := filter.Apply(e, transaction)
 	if err != nil {
 		return false, err
@@ -283,7 +328,7 @@ func Run(ctx context.Context, spec *Spec) error {
 	if err != nil {
 		return err
 	}
-	extra, err := extraKeys(ctx, spec, src, dst)
+	extra, misplaced, err := extraKeys(ctx, spec, src, dst)
 	if err != nil {
 		return err
 	}
@@ -305,7 +350,7 @@ func Run(ctx context.Context, spec *Spec) error {
 	theWriter.StartWrite(ctx)
 	chrs := theReader.StartRead(readCtx)
 	if advanced.StatusPort != 0 {
-		status.InitMigration(theReader, theWriter, spec.OneShot(), extra)
+		status.InitMigrationWithPlacement(theReader, theWriter, spec.OneShot(), extra, misplaced)
 	}
 
 	var counts status.EntryCount

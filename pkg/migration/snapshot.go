@@ -175,6 +175,7 @@ func verifySnapshot(ctx context.Context, ep Endpoint, dst nodes, files []*os.Fil
 			return fmt.Errorf("target %s ACL DRYRUN FLUSHALL failed: %v", addr, err)
 		}
 	}
+	hasKeys := false
 	for _, f := range files {
 		dec := gob.NewDecoder(bufio.NewReaderSize(f, 256<<10))
 		for {
@@ -189,6 +190,7 @@ func verifySnapshot(ctx context.Context, ep Endpoint, dst nodes, files []*os.Fil
 			}
 			selected := probes
 			if len(e.Keys) > 0 {
+				hasKeys = true
 				var shard int
 				switch ep.Kind {
 				case EndpointCluster:
@@ -224,6 +226,9 @@ func verifySnapshot(ctx context.Context, ep Endpoint, dst nodes, files []*os.Fil
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
 			return err
 		}
+	}
+	if !hasKeys {
+		return fmt.Errorf("refused FLUSHALL: snapshot contains no keys after filtering")
 	}
 	for i := range probes {
 		if err := flush(&probes[i]); err != nil {

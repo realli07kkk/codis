@@ -4,6 +4,8 @@
 package topom
 
 import (
+	"bufio"
+	"bytes"
 	stdcontext "context"
 	"io"
 	"os"
@@ -124,7 +126,7 @@ func (m *PitrManager) stepValidate(ctx stdcontext.Context, job *PitrJob, deps Pi
 		return errors.Errorf("server %s is not the master of group %d", job.ServerAddr, gid)
 	}
 	if d, ok := deps.(*topomPitrDeps); ok {
-		return d.reserve(ctx, job)
+		return d.checkMaintenance(ctx, job, false)
 	}
 	return nil
 }
@@ -166,10 +168,14 @@ func (m *PitrManager) stepPrereq(ctx stdcontext.Context, job *PitrJob, deps Pitr
 	if dir == "" || appendfilename["appendfilename"] == "" || appenddirname["appenddirname"] == "" {
 		return errors.Errorf("prerequisites not met: could not resolve dir/appendfilename/appenddirname")
 	}
+	aofDir := filepath.Join(dir, appenddirname["appenddirname"])
+	manifest := filepath.Join(aofDir, appendfilename["appendfilename"]+".manifest")
 	job.mu.Lock()
-	job.AofDir = filepath.Join(dir, appenddirname["appenddirname"])
-	job.AofManifest = filepath.Join(job.AofDir, appendfilename["appendfilename"]+".manifest")
-	job.mu.Unlock()
+	defer job.mu.Unlock()
+	if job.AofManifest != "" && manifest != job.AofManifest {
+		return errors.New("PITR AOF configuration changed during preflight")
+	}
+	job.AofDir, job.AofManifest = aofDir, manifest
 	return nil
 }
 
@@ -194,9 +200,24 @@ func (m *PitrManager) stepFeasibility(ctx stdcontext.Context, job *PitrJob, deps
 	lastFile := segments[len(segments)-1]
 	lastPath := filepath.Join(job.AofDir, lastFile)
 
-	minTs, maxTs, err := scanPitrAofTimestamps(lastPath)
+	if job.LastSegmentFile != "" && job.LastSegmentFile != lastFile {
+		return errors.New("AOF manifest changed during preflight")
+	}
+	info, err := os.Stat(lastPath)
 	if err != nil {
 		return errors.Trace(err)
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("PITR requires a regular AOF segment")
+	}
+	// 文件未变时复用只读预检的时间范围，避免在锁槽期间重复扫描整个增量段。
+	before := job.checkedSegment
+	minTs, maxTs := job.LastSegmentTsRange[0], job.LastSegmentTsRange[1]
+	if before == nil || !os.SameFile(before, info) || info.Size() != before.Size() || !info.ModTime().Equal(before.ModTime()) {
+		minTs, maxTs, err = scanPitrAofTimestamps(ctx, lastPath)
+		if err != nil {
+			return errors.Trace(err)
+		}
 	}
 	if minTs == 0 && maxTs == 0 {
 		return errors.Errorf("feasibility: last aof segment %s has no #TS: annotations", lastFile)
@@ -219,6 +240,7 @@ func (m *PitrManager) stepFeasibility(ctx stdcontext.Context, job *PitrJob, deps
 	}
 
 	job.mu.Lock()
+	job.checkedSegment = info
 	job.LastSegmentFile = lastFile
 	job.LastSegmentTsRange = [2]int64{minTs, maxTs}
 	job.mu.Unlock()
@@ -235,6 +257,7 @@ func readPitrAofManifest(manifestPath string) ([]string, error) {
 	}
 	var base string
 	var incrs []string
+	var lastSeq int64
 	for line := range strings.SplitSeq(string(data), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -242,16 +265,31 @@ func readPitrAofManifest(manifestPath string) ([]string, error) {
 		}
 		fields := strings.Fields(line)
 		// Expected: file <name> seq <n> type <type>
-		if len(fields) < 6 || fields[0] != "file" {
-			continue
+		if len(fields) < 6 || len(fields)%2 != 0 || fields[0] != "file" || fields[2] != "seq" || fields[4] != "type" {
+			return nil, errors.New("invalid AOF manifest entry")
 		}
 		name := fields[1]
+		seq, err := strconv.ParseInt(fields[3], 10, 64)
+		if err != nil || seq <= 0 || !filepath.IsLocal(name) || filepath.Base(name) != name || name == "." {
+			return nil, errors.New("invalid AOF manifest name or sequence")
+		}
 		typ := fields[5]
 		switch typ {
 		case "b":
+			if base != "" {
+				return nil, errors.New("duplicate AOF base")
+			}
 			base = name
-		case "h", "i":
+		case "h":
+			continue // 历史段不会参与回放或截断。
+		case "i":
+			if seq <= lastSeq {
+				return nil, errors.New("unordered AOF increments")
+			}
+			lastSeq = seq
 			incrs = append(incrs, name)
+		default:
+			return nil, errors.New("unknown AOF file type")
 		}
 	}
 	out := make([]string, 0, 1+len(incrs))
@@ -262,94 +300,132 @@ func readPitrAofManifest(manifestPath string) ([]string, error) {
 	return out, nil
 }
 
-// scanPitrAofTimestamps scans an AOF segment file for #TS:<unix-seconds>
-// annotations (written when aof-timestamp-enabled is on) and returns the
-// [min, max] timestamp range. Returns (0, 0, nil) if no annotations exist.
-// It only reads annotation lines (lines starting with '#'); RESP payloads that
-// happen to contain "#TS:" are not misread because annotations are full-line
-// comments outside RESP bulk framing.
-func scanPitrAofTimestamps(path string) (minTs, maxTs int64, err error) {
+// 只在命令边界识别注解。bulk 可能包含任意二进制数据，按声明长度读取，
+// 不按行拆值，也不分配与值大小相等的内存。
+func scanPitrAofTimestamps(ctx stdcontext.Context, path string) (int64, int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return 0, 0, errors.Trace(err)
 	}
 	defer f.Close()
+	return readPitrTimestamps(ctx, bufio.NewReaderSize(f, 64<<10))
+}
 
-	buf := make([]byte, 64*1024)
-	var carry []byte
-	found := false
+func readPitrTimestamps(ctx stdcontext.Context, r *bufio.Reader) (int64, int64, error) {
+	var lo, hi int64
+	var multi bool
 	for {
-		n, readErr := f.Read(buf)
-		if n > 0 {
-			data := buf[:n]
-			if len(carry) > 0 {
-				data = append(carry, data...)
-				carry = carry[:0]
+		if err := ctx.Err(); err != nil {
+			return 0, 0, err
+		}
+		line, err := r.ReadSlice('\n')
+		if err == io.EOF && len(line) == 0 && !multi {
+			return lo, hi, nil
+		}
+		if err != nil {
+			return 0, 0, errors.Errorf("incomplete AOF record: %w", err)
+		}
+		if len(line) < 3 || line[len(line)-2] != '\r' {
+			return 0, 0, errors.New("invalid AOF line ending")
+		}
+		line = line[:len(line)-2]
+		if line[0] == '#' {
+			if len(line)+2 >= 1024 {
+				return 0, 0, errors.New("oversized AOF annotation")
 			}
-			// Process line by line. A #TS: annotation is a single full line.
-			for {
-				idx := indexByte(data, '\n')
-				if idx < 0 {
-					// Keep the trailing partial line for the next iteration.
-					carry = append(carry, data...)
-					break
+			if !bytes.HasPrefix(line, []byte("#TS:")) {
+				continue
+			}
+			ts, err := strconv.ParseInt(string(line[4:]), 10, 64)
+			if err != nil || ts <= 0 {
+				return 0, 0, errors.New("invalid AOF timestamp")
+			}
+			if lo == 0 || ts < lo {
+				lo = ts
+			}
+			if ts > hi {
+				hi = ts
+			}
+			continue
+		}
+		argc, err := strconv.ParseInt(string(line[1:]), 10, 64)
+		if line[0] != '*' || err != nil || argc <= 0 {
+			return 0, 0, errors.New("invalid AOF command header")
+		}
+		for i := int64(0); i < argc; i++ {
+			header, err := r.ReadSlice('\n')
+			if err != nil {
+				return 0, 0, errors.Errorf("incomplete AOF bulk header: %w", err)
+			}
+			if len(header) < 4 || header[0] != '$' || header[len(header)-2] != '\r' {
+				return 0, 0, errors.New("invalid AOF bulk header")
+			}
+			n, err := strconv.ParseInt(string(header[1:len(header)-2]), 10, 64)
+			if err != nil || n < 0 || (i == 0 && n == 0) {
+				return 0, 0, errors.New("invalid AOF bulk length")
+			}
+			if i == 0 && (n == 4 || n == 5) {
+				var op [5]byte
+				if _, err := io.ReadFull(r, op[:n]); err != nil {
+					return 0, 0, errors.Trace(err)
 				}
-				line := data[:idx]
-				data = data[idx+1:]
-				ts, ok := parseTsAnnotation(line)
-				if ok {
-					found = true
-					if minTs == 0 || ts < minTs {
-						minTs = ts
+				switch strings.ToUpper(string(op[:n])) {
+				case "MULTI":
+					if multi {
+						return 0, 0, errors.New("nested AOF MULTI")
 					}
-					if ts > maxTs {
-						maxTs = ts
+					multi = true
+				case "EXEC":
+					if !multi {
+						return 0, 0, errors.New("unexpected AOF EXEC")
 					}
+					multi = false
 				}
+				n = 0
+			}
+			for n > 0 {
+				if err := ctx.Err(); err != nil {
+					return 0, 0, err
+				}
+				k, err := r.Discard(int(min(n, 1<<20)))
+				if err != nil {
+					return 0, 0, errors.Errorf("incomplete AOF bulk: %w", err)
+				}
+				n -= int64(k)
+			}
+			var end [2]byte
+			if _, err := io.ReadFull(r, end[:]); err != nil {
+				return 0, 0, errors.Trace(err)
+			}
+			if end != [2]byte{'\r', '\n'} {
+				return 0, 0, errors.New("invalid AOF bulk terminator")
 			}
 		}
-		if readErr != nil {
-			break
-		}
 	}
-	// Flush any final line without trailing newline.
-	if len(carry) > 0 {
-		if ts, ok := parseTsAnnotation(carry); ok {
-			found = true
-			if minTs == 0 || ts < minTs {
-				minTs = ts
-			}
-			if ts > maxTs {
-				maxTs = ts
-			}
-		}
-	}
-	if !found {
-		return 0, 0, nil
-	}
-	return minTs, maxTs, nil
 }
 
-// parseTsAnnotation returns the unix timestamp from a "#TS:<seconds>" line.
-func parseTsAnnotation(line []byte) (int64, bool) {
-	s := strings.TrimSpace(string(line))
-	if !strings.HasPrefix(s, "#TS:") {
-		return 0, false
-	}
-	ts, err := strconv.ParseInt(strings.TrimSpace(s[4:]), 10, 64)
+func verifyPitrManifest(job *PitrJob) error {
+	segments, err := readPitrAofManifest(job.AofManifest)
 	if err != nil {
-		return 0, false
+		return err
 	}
-	return ts, true
-}
-
-func indexByte(b []byte, c byte) int {
-	for i, x := range b {
-		if x == c {
-			return i
+	if len(segments) == 0 || segments[len(segments)-1] != job.LastSegmentFile {
+		return errors.New("AOF manifest changed: last active segment differs from preflight")
+	}
+	if job.SnapshotDir != "" {
+		original, err := os.ReadFile(filepath.Join(job.SnapshotDir, filepath.Base(job.AofManifest)))
+		if err != nil {
+			return errors.Trace(err)
+		}
+		current, err := os.ReadFile(job.AofManifest)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if !bytes.Equal(original, current) {
+			return errors.New("AOF manifest changed after snapshot")
 		}
 	}
-	return -1
+	return nil
 }
 
 func fileSizePitr(path string) (int64, error) {
@@ -374,10 +450,22 @@ func freeDiskPitr(path string) (int64, error) {
 // messages (see stepSnapshot/stepTruncate).
 func (m *PitrManager) stepShutdown(ctx stdcontext.Context, job *PitrJob, deps PitrDeps) error {
 	if d, ok := deps.(*topomPitrDeps); ok {
+		// 只读预检已通过，至此才持久化组维护标记并锁槽。
+		if err := d.checkMaintenance(ctx, job, true); err != nil {
+			return err
+		}
+		if err := m.stepPrereq(ctx, job, deps); err != nil {
+			return err
+		}
+		if err := m.stepFeasibility(ctx, job, deps); err != nil {
+			return err
+		}
 		if err := d.verifyGroup(job); err != nil {
 			return err
 		}
-
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := deps.Shutdown(ctx, job.ServerAddr); err != nil {
 		return errors.Trace(err)
@@ -398,6 +486,9 @@ func (m *PitrManager) stepSnapshot(ctx stdcontext.Context, job *PitrJob, deps Pi
 		if err := d.verifyStopped(ctx, job.ServerAddr); err != nil {
 			return err
 		}
+	}
+	if err := verifyPitrManifest(job); err != nil {
+		return err
 	}
 	snapshotDir := filepath.Join(filepath.Dir(job.AofDir), ".pitr-snapshot-"+job.ID)
 	if err := os.MkdirAll(snapshotDir, 0700); err != nil {
@@ -447,6 +538,9 @@ func (m *PitrManager) stepTruncate(ctx stdcontext.Context, job *PitrJob, deps Pi
 		if err := d.verifyStopped(ctx, job.ServerAddr); err != nil {
 			return err
 		}
+	}
+	if err := verifyPitrManifest(job); err != nil {
+		return err
 	}
 	// Use CommandContext so a cancel (Cancel/Remove/Close) actually kills the
 	// valkey-check-aof child instead of leaving it running to ftruncate the AOF

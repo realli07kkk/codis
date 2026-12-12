@@ -56,14 +56,14 @@ ACL 模型：
 
 下发与同步：
 
-1. FE 或 `codis-admin` 提交完整用户列表；topom 校验后生成 `revision = 当前 revision + 1`。
+1. FE 或 `codis-admin` 提交完整用户列表。topom 校验后生成 `revision = 当前 revision + 1`。新增业务账号时，Dashboard 先在各节点执行 `ACL USERS`，将此前不存在的用户名按地址写入 coordinator 的 `/codis3/{product}/pending-acl-users`。该记录不含密码和规则。读取账号或写入记录失败会阻止后端变更。
 2. topom 用服务身份连接当前 product 的所有 Redis Server，执行 `ACL SETUSER <name> reset on|off #<hash> <rules...>`；配置了服务身份时，服务账号由 `ensureBackendServiceUser` 每轮重设为 `+@all ~*`；被移除的用户执行 `ACL DELUSER`，被移除的 `default` 用户改为 `off nopass`。
 3. 所有 Redis Server 成功后，topom 才通过 `storeUpdateACL` 写 coordinator，再通过 `syncACLToProxies` 调用每个 online proxy 的 `PUT /api/proxy/acl/:xauth`。
 4. proxy 的 `Router.SetACL` 以 copy-on-write 方式安装新 snapshot，关闭旧 user-bound backend pool，并把旧 revision 的已认证 session 标记为 stale。
 5. Redis 同步遇错即停止，coordinator 和 proxy 保持旧 revision。此前已成功执行的 ACL 命令会留在 Redis 上，同一实例也可能只更新了部分用户。若 Redis 全部更新后 coordinator 写入失败，Redis 同样保留已执行的修改。若失败发生在 proxy 下发阶段，coordinator 已保存新 revision，`sync_status` 显示 `proxy_sync_failed:<token,...>`。
 6. 新增 Redis Server 时 `GroupAddServer` 会先同步当前 ACL；proxy online/reinit 时会先收到当前 ACL snapshot，再开始接受 ACL 认证。
 
-回滚语义：重新提交旧 ACL 内容作为新 revision，proxy 不做本地手工回滚。
+回滚时可将旧 ACL 内容作为新 revision 重新提交。发生部分失败后，`--acl-sync` 按已提交版本重放配置，并在当前受管节点清理待核对记录中该版本不再需要的新增账号。记录跨 Dashboard 重启保留，首次发布失败时也能按空版本恢复。后端和配置存储均确认成功后清除记录。
 
 proxy 不实现 Redis ACL 规则解释器，授权判断分两路：
 
@@ -80,6 +80,10 @@ proxy 不实现 Redis ACL 规则解释器，授权判断分两路：
 hot key cache 命中前同样先做 `ACL DRYRUN`，未授权用户不能从 proxy 本地缓存读到 value。业务用户不需要 `SLOTSMGRT*`、`SLOTSRESTORE*`、`ACL SETUSER`、`CONFIG` 等内部权限，但需要拥有被执行的原始命令权限。
 
 ## 用户管理与 API/FE
+
+整量更新必须提交一个完整的 JSON 对象，包含 `enabled` 和 `users`，每个用户都要显式给出 `name` 与 `enabled`。清空用户需明确传 `users: []`，关闭认证传 `enabled: false` 并给出要保留的列表。可省略 `expected_revision`，提供时必须为整数。直接下发 Proxy 还需要 `revision`。缺失必填值、重复字段、必填值为 null、类型错误或多段 JSON 均拒绝写入。混合版本升级时先升级发起写入的 Dashboard，确保空用户列表编码为 `[]`。
+
+`GET` 返回的 `last_apply` 分别记录最近一次后端、存储、Proxy 阶段的结果。`backend_pending` 提示尚有账号需要恢复。`proxy_synced` 统计具有当前版本确认或有效采样的实例，`proxy_total` 为总数。`proxy_reported` 统计已上报当前版本认证状态的实例，其中 `proxy_enforcing` 台实际启用 ACL。刚下发成功或旧版 Proxy 未上报时，启用数可能尚不完整。仅在确认或采样仍有效时判断已同步，无法确认时显示 `unknown`。
 
 管理 API（全部要求 `xauth`）：
 
@@ -136,7 +140,7 @@ DB 绑定（DB-bound ACL user / Forced DB）：
 
 | 用户配置 | AUTH 后行为 |
 | --- | --- |
-| `db` 未设置 | 行为不变：db 从 0 开始，`SELECT` 正常改变路由。 |
+| `db` 未设置 | 首次认证、切换身份、解除绑定或跨 revision 重新认证均从 DB0 开始。同一版本的同一未绑定用户重复认证保留显式 `SELECT`。 |
 | `db = n` 且 `n < backend_number_databases` | session 记录 `ForcedDB=n` 并切到 db n；后续 `SELECT` 一律返回 `OK` 但不改变路由。 |
 | `db = n` 且 `n >= backend_number_databases` | AUTH fail-closed，返回 `ERR acl user ... bound db ... exceeds backend db count ...`，不写身份、不落任何命令。 |
 
@@ -170,14 +174,14 @@ Forced DB 是 proxy 的路由属性，不会渲染进 Redis `ACL SETUSER`；迁�
 
 **密码轮换**：提交 `new_password` 或新的 `password_hashes` 会生成新 revision，旧 session 随即 stale，客户端需要重新 `AUTH`。密码不可读取，丢失后只能设置新密码。
 
-**故障排查**：提交失败时检查 dashboard 返回的错误和当前 revision，并核查失败前已更新的 Redis 实例。修复故障后可重新提交目标 ACL，或用 `--acl-sync` 重推已保存的 revision。后者只重推期望用户，部分失败时新增但未写入 coordinator 的用户需要在 Redis 上核查并单独清理。`sync_status=proxy_sync_failed:<token>` 时检查对应 proxy 的 admin 地址和 xauth，再执行 `--acl-sync`。
+**故障排查**：提交失败时检查 dashboard 返回的错误和当前 revision，并核查失败前已更新的 Redis 实例。修复故障后可重新提交目标 ACL，或用 `--acl-sync` 重推已保存的 revision。重同步后确认 `backend_pending` 已清除，再核对各节点用户与 Proxy 实际启用数。`sync_status=proxy_sync_failed:<token>` 时检查对应 proxy 的 admin 地址和 xauth，再执行 `--acl-sync`。
 
 **服务账号**：`backend_auth_username` 每轮同步都会被重设为 `reset on #<hash> +@all ~*`，以保证迁移和内部命令可用。不要把该账号用作业务账号，也不要把它写进 ACL 用户列表；妥善保护 dashboard/proxy 配置中的服务密码。
 
 ## 已知限制
 
 - **Redis 重启不自动恢复**：runtime ACL 没有接入 `aclfile` 持久化，也没有后台周期对账；必须显式执行 `--acl-sync` 恢复。Redis 重启后到同步完成前，proxy 侧认证与后端权限可能不一致。
-- **无法自动清理漂移用户**：`SyncACL` 不枚举 `ACL LIST`，某台 server 在删除用户的 revision 中失联后，该 server 上会残留已删除用户；需要手工 `ACL DELUSER` 或重启该 server 后再同步。
+- **补偿范围有限**。恢复只处理已提交的受管账号和有待核对记录的新增账号。发布前已有的同名非受管账号不会被自动删除，也无法恢复其旧规则。旧版本遗留账号、已离开产品的节点和手工修改仍需人工核对。恢复完成前避免复用节点地址或账号名。
 - **brute-force 可被规避**：guard 按来源 IP 计数，且任意成功 `AUTH` 会清空该 IP 的失败记录。持有有效账号的客户端可以用“失败 N-1 次 + 成功 1 次”的方式规避锁定；当前没有按 `(ip, username)` 维度计数或成功衰减机制。该能力只用于降低高频尝试风险，不是强认证防护。
 - **user-bound backend pool 不在 KeepAlive 周期内**：`Router.KeepAlive` 只保活 service pool，ACL 用户的空闲后端连接依赖请求路径上的 `BackendConn` 自动重连；当前也没有 user pool 容量上限或 idle 淘汰。
 - **db 上限只由 proxy 兜底**：topom 只能校验 `db >= 0`，拿不到各 proxy 的 `backend_number_databases`。提交 `db=99` 这类配置会成功，直到客户端 `AUTH` 时才被 proxy fail-closed 拒绝；部署时应保持所有 proxy 的 db 数量一致。

@@ -228,12 +228,14 @@ func (ld *Loader) parseRDBEntry(ctx context.Context, rd io.Reader) {
 				for cmd := range types.ParseObject(bytes.NewReader(value.Bytes()), typeByte, key, ld.isValkey).Rewrite() {
 					e := entry.NewEntry()
 					e.DbId = ld.nowDBId
+					e.Snapshot = true
 					e.Argv = cmd
 					ld.Budget.Send(ld.ch, e)
 				}
 				if ld.expireMs != 0 {
 					e := entry.NewEntry()
 					e.DbId = ld.nowDBId
+					e.Snapshot = true
 					e.Argv = []string{"PEXPIREAT", key, strconv.FormatInt(ld.expireMs, 10)}
 					ld.Budget.Send(ld.ch, e)
 				}

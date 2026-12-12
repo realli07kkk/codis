@@ -87,6 +87,7 @@ type PitrJob struct {
 	AofManifest string `json:"aof_manifest"`
 
 	// Located during feasibility (read manifest, scan last segment #TS:).
+	checkedSegment     os.FileInfo
 	LastSegmentFile    string   `json:"last_segment_file,omitempty"`
 	LastSegmentTsRange [2]int64 `json:"last_segment_ts_range,omitempty"`
 
@@ -116,6 +117,7 @@ func (j *PitrJob) Snapshot() *PitrJob {
 	x := *j
 	x.Steps = append([]PitrStep(nil), j.Steps...)
 	x.PreStatSnapshot = nil
+	x.checkedSegment = nil
 	x.mu = nil
 	x.cancel = nil
 	return &x

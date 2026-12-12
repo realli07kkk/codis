@@ -12,7 +12,7 @@ import (
 )
 
 // legacyQPSLimiter is a frozen copy of the pre-P5 float token bucket. It is the
-// behavioral reference the lock-free limiter is differentially tested and
+// behavioral reference the integer limiter is differentially tested and
 // benchmarked against; do not "fix" it.
 type legacyQPSLimiter struct {
 	mu         sync.Mutex
@@ -202,9 +202,7 @@ func TestQPSLimiterHighLimitRefillCapIsExact(t *testing.T) {
 	}
 }
 
-// TestQPSLimiterLoweredLimitInvalidatesShardTokens is the critical regression
-// test: tokens parked inside shards under a high limit must be void as soon as
-// SetLimit lowers the limit.
+// 降额后不能复用旧额度，也不能给空桶补发令牌。
 func TestQPSLimiterLoweredLimitInvalidatesShardTokens(t *testing.T) {
 	now := time.Unix(100, 0)
 	const limit = int64(50000)
@@ -216,7 +214,6 @@ func TestQPSLimiterLoweredLimitInvalidatesShardTokens(t *testing.T) {
 		t.Fatalf("accepted = %d, want %d", got, limit)
 	}
 
-	// The global bucket is exhausted, but shards may still hold parked tokens.
 	if err := limiter.SetLimit(1, 10, now); err != nil {
 		t.Fatal(err)
 	}
@@ -355,7 +352,7 @@ func TestQPSLimiterSessionStress(t *testing.T) {
 }
 
 // TestQPSLimiterConcurrentHighLimitDoesNotExceedBudget checks that parallel
-// shard traffic can never issue more tokens than the global bucket holds.
+// requests consume exactly the global budget.
 func TestQPSLimiterConcurrentHighLimitDoesNotExceedBudget(t *testing.T) {
 	now := time.Unix(100, 0)
 	const limit = int64(100000)
@@ -375,7 +372,7 @@ func TestQPSLimiterConcurrentHighLimitDoesNotExceedBudget(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if accepted.Load() > limit {
+	if accepted.Load() != limit {
 		t.Fatalf("accepted %d requests, budget is %d", accepted.Load(), limit)
 	}
 	if got := limiter.Stats().Accepted; got != accepted.Load() {

@@ -47,6 +47,8 @@ func (dec *Decoder) readByte() (byte, error) {
 	if err != nil {
 		return 0, err
 	}
+	dec.one[0] = b
+	_, _ = dec.checksum.Write(dec.one[:])
 	dec.readCount++
 	return b, nil
 }
@@ -56,6 +58,7 @@ func (dec *Decoder) readFull(buf []byte) error {
 	if err != nil {
 		return err
 	}
+	_, _ = dec.checksum.Write(buf[:n])
 	dec.readCount += n
 	return nil
 }

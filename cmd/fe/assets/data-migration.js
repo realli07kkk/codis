@@ -149,7 +149,7 @@ dashboard.component('migrationPage', {
                         </div>
                         <p class="inline-alert inline-alert--error" ng-if="$ctrl.detailJob.abnormalStop">任务异常停止，请检查退出码、错误信息和日志，核对目标数据。</p>
                         <p class="inline-alert inline-alert--error" ng-if="$ctrl.detailJob.stats.stale">状态采集失败，当前进度已过期。请勿切流。</p>
-                        <p class="inline-alert inline-alert--error" ng-if="$ctrl.detailJob.stats.extra_keys">启动检查发现目标范围内有 {{$ctrl.detailJob.stats.extra_keys}} 个额外 key。请核对残留数据，或改用空目标重建任务。</p>
+                        <p class="inline-alert inline-alert--error" ng-if="$ctrl.detailJob.stats.extra_keys">启动检查发现目标范围内有 {{$ctrl.detailJob.stats.extra_keys}} 个额外 key，其中 {{$ctrl.detailJob.stats.misplaced_keys || 0}} 个分片归属错误。请核对残留数据，或改用空目标重建任务。</p>
                         <dl class="key-value-grid">
                             <div class="key-value-item" ng-repeat="field in $ctrl.progressFields track by field.key">
                                 <dt>{{field.label}}</dt><dd ng-attr-title="{{field.value}}">{{field.value}}</dd>
@@ -447,7 +447,8 @@ dashboard.component('migrationPage', {
                             <label class="form-label" for="migration-allow-command">allow_command</label>
                             <input id="migration-allow-command" class="form-control" type="text"
                                 ng-model="$ctrl.editor.filter.allowCommand" ng-disabled="$ctrl.submitting"
-                                placeholder="GET,SET" autocomplete="off" spellcheck="false">
+                                placeholder="RESTORE,SET" autocomplete="off" spellcheck="false">
+                            <p class="form-hint">全量回放需要 RESTORE。填写白名单时须包含 RESTORE，黑名单中不能包含它。清库前若快照没有可回放的键，任务将中止。</p>
                         </div>
                         <div class="form-group">
                             <label class="form-label" for="migration-block-command">block_command</label>

@@ -47,7 +47,7 @@ aof-timestamp-enabled yes
 
 ## 恢复流程
 
-Dashboard 在内存中保存任务详情和步骤记录，另将 `pitr_job_id` 持久化到目标组并向 Proxy 下发锁槽。维护期间不允许切主、迁槽、调整组成员或创建复制同步任务。存在 Sentinel、切主、同步、迁槽或待补发路由冲突时拒绝进入维护。
+Dashboard 在内存中保存任务详情、步骤记录和单实例任务锁。validate、prereq 和 feasibility 只读检查期间，业务槽保持原路由。预检通过后，进入 shutdown 时重新核对组成员和版本，才将 `pitr_job_id` 持久化到目标组并向 Proxy 下发锁槽。维护期间不允许切主、迁槽、调整组成员或创建复制同步任务。存在 Sentinel、切主、同步、迁槽或待补发路由冲突时拒绝进入维护。
 
 恢复操作要求 Dashboard 和目标主库在同一主机、同一 PID 命名空间。仅挂载共享存储无法确认目标进程退出。开始前请暂停进程管理器的自动重启，确认有权核对主库 PID，并保存任务 ID。
 
@@ -65,8 +65,8 @@ Dashboard 在内存中保存任务详情和步骤记录，另将 `pitr_job_id` �
 | --- | --- | --- |
 | validate（`validating`） | 对已创建的 job 检查目标是否属于当前 product 且为 master。 | 失败即 `failed`，此时尚未向目标发送 Redis 命令。 |
 | prereq（`checking_prereq`） | `CONFIG GET appendonly / aof-timestamp-enabled / dir / appendfilename / appenddirname`。 | 两个开关必须为 `yes`；只读这 5 个键，不读 port/bind。失败时 server 未被触碰。 |
-| feasibility（`checking_feasibility`） | 读 MP-AOF manifest 定位最后一个 segment，扫描 `#TS:` 得到 `[min,max]`；best-effort 检查可用空间。 | `truncate_ts` 必须在范围内；失败时 server 仍在线，绝大多数截断错误在停服前被拦截。 |
-| shutdown（`shutting_down`） | 复核主库身份，读取本机 PID 后发送 `SHUTDOWN NOSAVE`。 | 明确拒绝、超时或不能确认原 PID 已消失且端口拒绝连接时中止。快照和截断前再核对进程与组版本。 |
+| feasibility（`checking_feasibility`） | 排除 manifest 历史段，定位最后一个活动段。按 RESP 帧长度跳过业务值，只识别命令边界的 `#TS:`，拒绝残缺的帧和未结束的事务。检查时间范围及可用空间。 | `truncate_ts` 必须在范围内；失败时 server 仍在线，绝大多数截断错误在停服前被拦截。 |
+| shutdown（`shutting_down`） | 锁槽后复核 AOF 配置、活动段、时间范围及主库身份。文件发生变化时重扫。读取本机 PID 后发送 `SHUTDOWN NOSAVE`。 | 明确拒绝、超时或不能确认原 PID 已消失且端口拒绝连接时中止。快照和截断前再次核对进程、组版本和活动段。截断前还需确认 manifest 与快照内容一致。 |
 | snapshot（`snapshotting`） | 把 manifest 和最后一个 segment 复制到与 AOF 目录同级的 `.pitr-snapshot-<jobid>/`，并记录 AOF 目录所有文件的 size+mtime。 | 只拷真实写入面，不做全目录 `cp -r`；失败时清理半成品，AOF 未被截断。 |
 | truncate（`truncating`） | 执行 `valkey-check-aof --truncate-to-timestamp <ts> <manifest>`（不附加 `--fix`）；退出后重扫 AOF 目录做 pre/post stat diff。 | 非 0 退出 → `failed` 并给出从 snapshot 恢复的指引；最后一个文件以外的文件变化 → 归“不确定”类 `failed`（model drift）。 |
 | restart（`restarting`） | 可选执行 `pitr_restart_command`，随后始终轮询 `INFO`。 | 不 fork valkey-server；轮询超时 → `failed`。 |

@@ -116,9 +116,9 @@ type Topom struct {
 		proxyQPSLimit *models.ProxyQPSLimit
 	}
 	aclSync struct {
+		pending   pendingACLUsers
 		lastApply ACLApplyStatus
-		revision  int64
-		failed    []string
+		proxies   map[string]aclProxyResult
 	}
 
 	exit struct {
@@ -389,6 +389,9 @@ func (s *Topom) Start(routines bool) error {
 
 	// 即使调用方自行调度后台任务，也需要恢复上一任期的待同步槽。
 	err := s.loadPendingSlots()
+	if err == nil {
+		err = s.loadPendingACL()
+	}
 	var ctx *context
 	if err == nil && routines {
 		ctx, err = s.newContext()

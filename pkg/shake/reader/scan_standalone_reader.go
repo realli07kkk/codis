@@ -614,12 +614,14 @@ func (r *scanStandaloneReader) restoreBatch(c *client.Redis, batch []dbKey, nowD
 			for cmd := range cmdC {
 				e := entry.NewEntry()
 				e.DbId = dbId
+				e.Snapshot = true
 				e.Argv = cmd
 				r.budget.Send(r.ch, e)
 			}
 			if expires != 0 {
 				e := entry.NewEntry()
 				e.DbId = dbId
+				e.Snapshot = true
 				e.Argv = []string{"PEXPIREAT", key, strconv.FormatInt(expires, 10)}
 				r.budget.Send(r.ch, e)
 			}

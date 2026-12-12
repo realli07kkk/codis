@@ -127,6 +127,7 @@ func (s *Session) handleACLAuth(r *Request, d *Router) error {
 		forcedDB = &db
 	}
 
+	previous := s.getACLIdentity()
 	s.setACLIdentity(&SessionACLIdentity{
 		Username:       username,
 		CredentialHash: hash,
@@ -136,6 +137,9 @@ func (s *Session) handleACLAuth(r *Request, d *Router) error {
 	})
 	if forcedDB != nil {
 		s.setDatabase(int32(*forcedDB))
+	} else if previous == nil || previous.Username != username || previous.ForcedDB != nil || previous.Revision != snapshot.Revision {
+		// 新身份从默认库开始。同一未绑定身份重复认证保留显式 SELECT。
+		s.setDatabase(0)
 	}
 	s.setAuthorized(true)
 	s.authBruteforce.RecordAuthSuccess(remoteAddr)

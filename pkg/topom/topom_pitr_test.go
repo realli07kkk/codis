@@ -4,16 +4,22 @@
 package topom
 
 import (
+	"bufio"
 	stdcontext "context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
+	"github.com/CodisLabs/codis/pkg/models"
+	"github.com/CodisLabs/codis/pkg/utils/assert"
 	"github.com/CodisLabs/codis/pkg/utils/errors"
 )
 
@@ -189,12 +195,12 @@ func TestPitrFeasibilityTsOutOfRange(t *testing.T) {
 	}
 	// manifest: one base, one incr (incr is the last/truncatable file).
 	manifest := "file appendonly.aof.1.base.rdb seq 1 type b\n" +
-		"file appendonly.aof.1.incr.aof seq 1 type h\n"
+		"file appendonly.aof.1.incr.aof seq 1 type i\n"
 	if err := os.WriteFile(filepath.Join(aofDir, "appendonly.aof.manifest"), []byte(manifest), 0644); err != nil {
 		t.Fatal(err)
 	}
 	// incr with #TS: 1000 and 2000.
-	incr := "#TS:1000\n*2\r\n$3\r\nSET\r\n$1\r\na\r\n#TS:2000\n*2\r\n$3\r\nSET\r\n$1\r\nb\r\n"
+	incr := "#TS:1000\r\n*2\r\n$3\r\nSET\r\n$1\r\na\r\n#TS:2000\r\n*2\r\n$3\r\nSET\r\n$1\r\nb\r\n"
 	if err := os.WriteFile(filepath.Join(aofDir, "appendonly.aof.1.incr.aof"), []byte(incr), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -237,11 +243,11 @@ func TestPitrFeasibilityTsOutOfRange(t *testing.T) {
 func TestPitrScanTimestamps(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "seg.aof")
-	content := "#TS:100\nstuff\n#TS:200\nmore\n#TS:150\n"
+	content := "#TS:100\r\n*1\r\n$4\r\nPING\r\n#TS:200\r\n*1\r\n$4\r\nPING\r\n#TS:150\r\n"
 	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
 		t.Fatal(err)
 	}
-	min, max, err := scanPitrAofTimestamps(path)
+	min, max, err := scanPitrAofTimestamps(stdcontext.Background(), path)
 	if err != nil {
 		t.Fatalf("scan failed: %v", err)
 	}
@@ -256,9 +262,9 @@ func TestPitrReadManifest(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "appendonly.aof.manifest")
 	content := "file appendonly.aof.2.base.rdb seq 2 type b\n" +
-		"file appendonly.aof.1.incr.aof seq 1 type h\n" +
-		"file appendonly.aof.2.incr.aof seq 2 type h\n" +
-		"# a comment line\n"
+		"file appendonly.aof.1.incr.aof seq 1 type i\n" +
+		"file appendonly.aof.2.incr.aof seq 2 type i\n" +
+		"file history.aof seq 3 type h\n" + "# a comment line\n"
 	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -395,12 +401,12 @@ func setupAofDir(t *testing.T, ts int64) (aofDir, manifest, lastSeg string) {
 	}
 	manifest = filepath.Join(aofDir, "appendonly.aof.manifest")
 	content := "file appendonly.aof.1.base.rdb seq 1 type b\n" +
-		"file appendonly.aof.1.incr.aof seq 1 type h\n"
+		"file appendonly.aof.1.incr.aof seq 1 type i\n"
 	if err := os.WriteFile(manifest, []byte(content), 0644); err != nil {
 		t.Fatal(err)
 	}
 	lastSeg = "appendonly.aof.1.incr.aof"
-	incr := "#TS:" + strconv.FormatInt(ts, 10) + "\n*2\r\n$3\r\nSET\r\n$1\r\na\r\n"
+	incr := "#TS:" + strconv.FormatInt(ts, 10) + "\r\n*2\r\n$3\r\nSET\r\n$1\r\na\r\n"
 	if err := os.WriteFile(filepath.Join(aofDir, lastSeg), []byte(incr), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -1047,5 +1053,112 @@ func TestPitrCreateResponseWireContract(t *testing.T) {
 	}
 	if strings.Contains(out, `"id"`) {
 		t.Fatalf("response must NOT use bare 'id' field, got %s", out)
+	}
+}
+
+func TestPitrRESPTimestamps(t *testing.T) {
+	dir, manifest, last := setupAofDir(t, 100)
+	path := filepath.Join(dir, last)
+	payload := "a\x00\r\n#TS:1\r\n" + strings.Repeat("x", 128<<10) + "\r\n#TS:300\r\n"
+	content := fmt.Sprintf("#TS:100\r\n*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$%d\r\n%s\r\n#TS:200\r\n", len(payload), payload)
+	assert.MustNoError(t, os.WriteFile(path, []byte(content), 0600))
+	lo, hi, err := scanPitrAofTimestamps(stdcontext.Background(), path)
+	if err != nil || lo != 100 || hi != 200 {
+		t.Errorf("range [%d,%d], err=%v", lo, hi, err)
+	}
+	m := newTestPitrManager(t, true)
+	j := &PitrJob{AofDir: dir, AofManifest: manifest, TruncateTs: 50, mu: &sync.Mutex{}}
+	if m.stepFeasibility(stdcontext.Background(), j, nil) == nil {
+		t.Error("accepted timestamp inside payload")
+	}
+	for _, tail := range []string{"#TS:5", "#TS:xyz\r\n", "*1\r\n$2\r\na", "*1\r\n$1\r\naXX", "*-2\r\n", "*1\r\n$-1\r\n", "*1\r\n$5\r\nMULTI\r\n"} {
+		assert.MustNoError(t, os.WriteFile(path, []byte(content+tail), 0600))
+		if _, _, err := scanPitrAofTimestamps(stdcontext.Background(), path); err == nil {
+			t.Errorf("accepted malformed tail %q", tail)
+		}
+	}
+}
+
+func TestPitrRejectsRotatedManifest(t *testing.T) {
+	dir, manifest, last := setupAofDir(t, 100)
+	m := newTestPitrManager(t, true)
+	j := &PitrJob{ID: "rotate", AofDir: dir, AofManifest: manifest, LastSegmentFile: last, TruncateTs: 100, mu: &sync.Mutex{}}
+	ctx := stdcontext.Background()
+	assert.MustNoError(t, m.stepSnapshot(ctx, j, nil))
+	assert.MustNoError(t, os.WriteFile(manifest, []byte("file new.aof seq 2 type i\n"), 0600))
+	if err := m.stepTruncate(ctx, j, nil); err == nil || !strings.Contains(err.Error(), "manifest changed") {
+		t.Errorf("truncate without checking last segment: %v", err)
+	}
+	if err := m.stepSnapshot(ctx, j, nil); err == nil {
+		t.Error("snapshot accepted rotated manifest")
+	}
+}
+
+func TestPitrPrerequisitesDoNotLockSlots(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		args         []string
+	}{
+		{"disabled", "appendonly=", nil},
+		{"no-timestamps", "aof-timestamp-enabled=", []string{"--appendonly", "yes", "--aof-timestamp-enabled", "no"}},
+		{"out-of-range", "not in last aof segment", []string{"--appendonly", "yes", "--aof-timestamp-enabled", "yes", "--appendfsync", "always"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := startMigrationRedis(t, migrationServerBinary(t), append([]string{"--codis-enabled", "yes"}, tc.args...)...)
+			v.do("SET", "k", "v")
+			cfg := NewDefaultConfig()
+			cfg.AdminAddr, cfg.ProductName, cfg.ProductAuth = "127.0.0.1:0", "precheck", ""
+			s := openTopomWithConfig(t, cfg)
+			defer s.Close()
+			contextCreateGroup(t, s, statsTestGroup(1, v.addr))
+			contextUpdateSlotMapping(t, s, &models.SlotMapping{Id: 3, GroupId: 1})
+			m := newTestPitrManager(t, true)
+			m.topom = s
+			j, err := m.Create(cfg.ProductName, v.addr, 1700000100, s.newPitrDeps())
+			assert.MustNoError(t, err)
+			assert.Must(t, waitForTerminal(t, m, j.ID, 5*time.Second) == PitrStateFailed)
+			done, err := m.Get(j.ID)
+			assert.MustNoError(t, err)
+			if !strings.Contains(done.Error, tc.reason) {
+				t.Errorf("unexpected error %s", done.Error)
+			}
+			ctx := s.topo.Load().newContext()
+			if ctx.isSlotLocked(ctx.slots[3]) || ctx.group[1].PitrJobID != "" {
+				t.Errorf("preflight took maintenance lock: %s", done.Error)
+			}
+			v.do("PING")
+			assert.MustNoError(t, m.Remove(j.ID))
+		})
+	}
+}
+
+func TestPitrRechecksGroupBeforeMaintenance(t *testing.T) {
+	s := openTopom(t)
+	defer s.Close()
+	addr := "127.0.0.1:6379"
+	contextCreateGroup(t, s, statsTestGroup(1, addr))
+	job := &PitrJob{ID: "check-group", ServerAddr: addr, mu: &sync.Mutex{}}
+	deps := s.newPitrDeps().(*topomPitrDeps)
+	m := newTestPitrManager(t, true)
+	ctx := stdcontext.Background()
+	assert.MustNoError(t, m.stepValidate(ctx, job, deps))
+	s.mu.Lock()
+	s.groupOps[1].version++
+	s.mu.Unlock()
+	if err := deps.checkMaintenance(ctx, job, true); err == nil {
+		t.Fatal("changed topology accepted")
+	}
+	assert.Must(t, s.topo.Load().group[1].PitrJobID == "")
+	assert.MustNoError(t, m.stepValidate(ctx, job, deps))
+	assert.MustNoError(t, deps.checkMaintenance(ctx, job, true))
+	assert.MustNoError(t, deps.verifyGroup(job))
+	assert.Must(t, s.topo.Load().group[1].PitrJobID == job.ID)
+	assert.MustNoError(t, s.endPitrMaintenance(job.ID, false))
+}
+
+func TestPitrReadErrors(t *testing.T) {
+	r := io.MultiReader(strings.NewReader("#TS:100\r\n*1\r\n$4\r\nPING\r\n"), iotest.ErrReader(io.ErrClosedPipe))
+	if _, _, err := readPitrTimestamps(stdcontext.Background(), bufio.NewReader(r)); err == nil || !strings.Contains(err.Error(), io.ErrClosedPipe.Error()) {
+		t.Fatalf("lost I/O error: %v", err)
 	}
 }

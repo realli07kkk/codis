@@ -13,10 +13,11 @@ type Statusable interface {
 }
 
 type Stat struct {
-	Completed  bool   `json:"completed,omitempty"`
-	ExtraKeys  int64  `json:"extra_keys,omitempty"`
-	Time       string `json:"start_time"`
-	Consistent bool   `json:"consistent"`
+	Completed     bool   `json:"completed,omitempty"`
+	MisplacedKeys int64  `json:"misplaced_keys,omitempty"`
+	ExtraKeys     int64  `json:"extra_keys,omitempty"`
+	Time          string `json:"start_time"`
+	Consistent    bool   `json:"consistent"`
 	// function
 	TotalEntriesCount  EntryCount            `json:"total_entries_count"`
 	PerCmdEntriesCount map[string]EntryCount `json:"per_cmd_entries_count"`
@@ -88,10 +89,10 @@ var (
 	theReader Statusable
 	theWriter Statusable
 
-	startTime string
-	totalOps  EntryCount
-	oneShot   bool
-	extraKeys int64
+	startTime                string
+	totalOps                 EntryCount
+	oneShot                  bool
+	extraKeys, misplacedKeys int64
 
 	// tickInterval is a variable so tests can neutralize the background ticker.
 	tickInterval = time.Second
@@ -175,6 +176,7 @@ func buildStat() *Stat {
 		},
 		PerCmdEntriesCount: perCmd,
 		ExtraKeys:          extraKeys,
+		MisplacedKeys:      misplacedKeys,
 	}
 	r, w, snapshot := theReader, theWriter, oneShot
 	stateMu.RUnlock()
@@ -205,8 +207,13 @@ func Init(r Statusable, w Statusable) {
 }
 
 func InitMigration(r Statusable, w Statusable, snapshot bool, extra int64) {
+	InitMigrationWithPlacement(r, w, snapshot, extra, 0)
+}
+
+// InitMigrationWithPlacement 的 misplaced 是 extra 中归属分片不匹配的子集。
+func InitMigrationWithPlacement(r Statusable, w Statusable, snapshot bool, extra, misplaced int64) {
 	stateMu.Lock()
-	oneShot, extraKeys = snapshot, extra
+	oneShot, extraKeys, misplacedKeys = snapshot, extra, misplaced
 	theReader = r
 	theWriter = w
 	startTime = time.Now().Format("2006-01-02 15:04:05")

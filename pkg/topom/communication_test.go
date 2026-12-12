@@ -127,6 +127,9 @@ func TestCommunicationPitrOvertakes(t *testing.T) {
 	if e := tm.pitr.stepValidate(stdcontext.Background(), job, d); e != nil {
 		t.Fatal(e)
 	}
+	if e := d.checkMaintenance(stdcontext.Background(), job, true); e != nil {
+		t.Fatal(e)
+	}
 	if e := tm.SwitchMasters(map[int]string{1: b.Addr()}); e == nil {
 		t.Fatal("switched group under maintenance")
 	}
@@ -816,7 +819,11 @@ func TestCommunicationPitrMaintenanceSurvivesRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	job := &PitrJob{ID: "old-job", ServerAddr: a.Addr(), mu: &sync.Mutex{}}
-	if err := tm.pitr.stepValidate(stdcontext.Background(), job, tm.newPitrDeps()); err != nil {
+	d := &topomPitrDeps{topom: tm}
+	if err := tm.pitr.stepValidate(stdcontext.Background(), job, d); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.checkMaintenance(stdcontext.Background(), job, true); err != nil {
 		t.Fatal(err)
 	}
 	tm.Close()

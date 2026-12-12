@@ -5,7 +5,6 @@ package topom
 
 import (
 	"net"
-	"strings"
 	"time"
 
 	"github.com/CodisLabs/codis/pkg/models"
@@ -37,11 +36,9 @@ type topoSnapshot struct {
 	// forwardMethod is the parsed config.MigrationMethod the slot views render.
 	forwardMethod int
 
-	// aclSyncRevision/aclSyncFailed mirror Topom.aclSync so GetACL can render
-	// sync_status without taking Topom.mu.
-	aclApply        ACLApplyStatus
-	aclSyncRevision int64
-	aclSyncFailed   []string
+	aclPending bool
+	aclApply   ACLApplyStatus
+	aclProxies map[string]aclProxyResult
 }
 
 // newContext builds the historical read context over the snapshot. It is only
@@ -61,17 +58,6 @@ func (s *topoSnapshot) newContext() *context {
 
 func (s *topoSnapshot) toSlotSlice(p *models.Proxy) []*models.Slot {
 	return s.newContext().toSlotSlice(s.slots, p)
-}
-
-// aclSyncStatus mirrors Topom.aclSyncStatus for the snapshot's ACL revision.
-func (s *topoSnapshot) aclSyncStatus() string {
-	if s.acl == nil {
-		return "not_configured"
-	}
-	if s.aclSyncRevision == s.acl.Revision && len(s.aclSyncFailed) != 0 {
-		return "proxy_sync_failed:" + strings.Join(s.aclSyncFailed, ",")
-	}
-	return "ready"
 }
 
 // statsSnapshot is the immutable view of the asynchronously collected stats that
@@ -156,7 +142,7 @@ func (s *Topom) publishTopoSnapshot() {
 			}
 		}
 		for token, p := range old.proxy {
-			if cur := proxy[token]; cur == nil || cur.AdminAddr != p.AdminAddr {
+			if cur := proxy[token]; cur == nil || cur.AdminAddr != p.AdminAddr || cur.StartTime != p.StartTime {
 				delete(s.stats.proxies, token)
 				pruned = true
 			}
@@ -167,18 +153,18 @@ func (s *Topom) publishTopoSnapshot() {
 	}
 	method, _ := models.ParseForwardMethod(s.config.MigrationMethod)
 	s.topo.Store(&topoSnapshot{
-		publishedUnix:   time.Now().Unix(),
-		members:         members,
-		slots:           slots,
-		group:           group,
-		proxy:           proxy,
-		sentinel:        cloneSentinel(s.cache.sentinel),
-		acl:             cloneACL(s.cache.acl),
-		proxyQPSLimit:   cloneProxyQPSLimit(s.cache.proxyQPSLimit),
-		forwardMethod:   method,
-		aclApply:        s.aclSync.lastApply,
-		aclSyncRevision: s.aclSync.revision,
-		aclSyncFailed:   append([]string(nil), s.aclSync.failed...),
+		publishedUnix: time.Now().Unix(),
+		members:       members,
+		slots:         slots,
+		group:         group,
+		proxy:         proxy,
+		sentinel:      cloneSentinel(s.cache.sentinel),
+		acl:           cloneACL(s.cache.acl),
+		proxyQPSLimit: cloneProxyQPSLimit(s.cache.proxyQPSLimit),
+		forwardMethod: method,
+		aclPending:    len(s.aclSync.pending) > 0,
+		aclApply:      s.aclSync.lastApply,
+		aclProxies:    s.aclSync.proxies,
 	})
 }
 

@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/CodisLabs/codis/pkg/models"
 	"github.com/CodisLabs/codis/pkg/topom"
+	"github.com/CodisLabs/codis/pkg/utils/httpx"
 	"github.com/CodisLabs/codis/pkg/utils/log"
 )
 
@@ -304,7 +306,7 @@ func (t *cmdDashboard) handleACLCommand(cfg *adminConfig) {
 			log.PanicErrorf(err, "read acl file failed")
 		}
 		req := &topom.ACLUpdateRequest{}
-		if err := json.Unmarshal(b, req); err != nil {
+		if err := httpx.DecodeACLJSON(bytes.NewReader(b), req); err != nil {
 			log.PanicErrorf(err, "decode acl file failed")
 		}
 		if !cfg.Confirm.Value {

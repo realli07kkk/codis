@@ -196,7 +196,6 @@ func (m *RDBAnalysisManager) startRemoteFetch(ctx stdcontext.Context, target rdb
 	}
 	job, err := m.startStreamingJob(file.source, file.body, size, m.maxUpload, options)
 	if err != nil {
-		_ = file.body.Close()
 		log.Warnf("rdb analysis remote fetch server-[%s] create job failed source=%s size=%d err=%s",
 			target.serverAddr, file.source, file.size, err)
 		return nil, err

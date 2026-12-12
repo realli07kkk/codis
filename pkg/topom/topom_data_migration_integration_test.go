@@ -80,15 +80,25 @@ func waitMigrationCheck(t *testing.T, check func() bool) {
 	t.Fatal("migration condition not met")
 }
 
+func migrationServerBinary(t *testing.T) string {
+	t.Helper()
+	if path := os.Getenv("CODIS_TEST_CODIS_SERVER"); path != "" {
+		return path
+	}
+	const valkey = "../../bin/codis-server"
+	if _, err := os.Stat(valkey); err != nil {
+		t.Skip("make codis-server to enable integration tests")
+	}
+	return valkey
+}
+
 func TestDataMigrationRealWorker(t *testing.T) {
 	if testing.Short() {
 		t.Skip("真实 worker 需要临时 Redis 进程")
 	}
-	valkey := "../../bin/codis-server"
+	valkey := migrationServerBinary(t)
 	externalRedis := os.Getenv("CODIS_TEST_REDIS_SERVER")
-	if _, err := os.Stat(valkey); err != nil {
-		t.Skip("make codis-server to enable migration integration tests")
-	}
+
 	bin := filepath.Join(t.TempDir(), "codis-shake")
 	if out, err := exec.Command("go", "build", "-mod=readonly", "-o", bin, "../../cmd/shake").CombinedOutput(); err != nil {
 		t.Fatalf("build worker: %s (%v)", out, err)
@@ -133,6 +143,63 @@ func TestDataMigrationRealWorker(t *testing.T) {
 		}
 	}
 
+	t.Run("filtered-snapshot-keeps-target", func(t *testing.T) {
+		src := startMigrationRedis(t, valkey)
+		dst := startMigrationRedis(t, valkey)
+		m := manager(t)
+		src.do("SET", "source", "one")
+		dst.do("SET", "target", "keep")
+		for _, mode := range []string{"scan", "rdb", "sync"} {
+			r := request(src, dst, mode)
+			r.EmptyDBBeforeSync = true
+			r.Filter.AllowCommand = []string{"GET", "SET"}
+			if _, err := m.Create(r); err == nil || !strings.Contains(err.Error(), "RESTORE") {
+				t.Fatalf("%s accepted unsafe whitelist: %v", mode, err)
+			}
+			r.Filter = migration.Filter{AllowKeyPrefix: []string{"missing:"}}
+			j := end(t, m, create(t, m, r), DataMigrationStateFailed)
+			if !strings.Contains(j.ConsoleTail, "refused FLUSHALL") || dst.get("target") != "keep" {
+				t.Fatalf("%s empty snapshot: %s", mode, j.ConsoleTail)
+			}
+		}
+	})
+	t.Run("cross-db-incremental", func(t *testing.T) {
+		src := startMigrationRedis(t, valkey)
+		dst := startMigrationRedis(t, valkey)
+		m := manager(t)
+		src.do("SET", "original", "value")
+		r := request(src, dst, "sync")
+		r.Filter.AllowDB = []int{0}
+		id := create(t, m, r)
+		waitDataMigrationPhase(t, m, id, "syncing aof")
+		src.do("COPY", "original", "copy", "DB", 1)
+		j := end(t, m, id, DataMigrationStateFailed)
+		dst.do("SELECT", 1)
+		if !strings.Contains(j.ConsoleTail, "DB filter boundary") || dst.do("GET", "copy") != nil || j.Stats.Consistent {
+			t.Fatalf("bad cross-DB replay: %s", j.ConsoleTail)
+		}
+	})
+	t.Run("wrong-target-shard", func(t *testing.T) {
+		src := startMigrationRedis(t, valkey)
+		a := startMigrationRedis(t, valkey, "--codis-enabled", "yes")
+		b := startMigrationRedis(t, valkey, "--codis-enabled", "yes")
+		m := manager(t)
+		const key = "app:63"
+		src.do("SET", key, "source")
+		b.do("SET", key, "old")
+		b.do("SELECT", 1)
+		b.do("SET", key, "wrong-db-old")
+		b.do("SELECT", 0)
+		r := request(src, a, "sync")
+		r.Target = DataMigrationEndpointRequest{Kind: "codis", CodisScope: "manual", Shards: []DataMigrationShardRequest{{Address: a.addr, SlotEnd: 511}, {Address: b.addr, SlotStart: 512, SlotEnd: 1023}}}
+		id := create(t, m, r)
+		waitMigrationCheck(t, func() bool { return a.get(key) == "source" })
+		stop(t, m, id)
+		j, _ := m.Get(id)
+		if j.Stats.Consistent || j.Stats.ExtraKeys != 2 || j.Stats.MisplacedKeys != 2 || b.get(key) != "old" {
+			t.Fatalf("unaccounted wrong shard: %+v", j.Stats)
+		}
+	})
 	t.Run("protect-existing-db", func(t *testing.T) {
 		s := startMigrationRedis(t, valkey)
 		d := startMigrationRedis(t, valkey, "--databases", "1")

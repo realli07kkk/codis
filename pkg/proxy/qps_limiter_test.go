@@ -333,3 +333,33 @@ func qpsLimitSessionRequest(t *testing.T, session *Session, router *Router, args
 	}
 	return r, resp
 }
+
+func TestQPSExactPartialRefill(t *testing.T) {
+	now := time.Unix(100, 0)
+	for _, limit := range []int64{1023, 1024, 4095, 4096, 10000, 50000} {
+		l := newTestQPSLimiter(t, limit, now)
+		for i := int64(0); i < limit; i++ {
+			if !l.Allow(now) {
+				t.Fatalf("limit %d: first rejection at %d", limit, i)
+			}
+		}
+		if l.Allow(now) {
+			t.Fatalf("exceeded %d", limit)
+		}
+		l = newTestQPSLimiter(t, limit, now)
+		for range 64 {
+			l.Allow(now)
+		}
+		later := now.Add(2 * time.Second)
+		for i := int64(0); i < limit; i++ {
+			if !l.Allow(later) {
+				t.Fatalf("limit %d: idle burst rejected at %d", limit, i)
+			}
+		}
+		for range 4096 {
+			if l.Allow(later) {
+				t.Fatalf("limit %d: stale credits after refill", limit)
+			}
+		}
+	}
+}

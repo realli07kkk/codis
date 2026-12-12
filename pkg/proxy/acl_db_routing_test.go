@@ -411,3 +411,33 @@ func TestACLDBBoundUserMigratingSlotDryRunSucceeds(t *testing.T) {
 	assert.Must(t, sourceSawDryRunOnBoundDB)
 	assert.Must(t, commandExists(source.Commands(), []string{"SELECT", "3"}))
 }
+
+func TestACLReauthDatabaseTransition(t *testing.T) {
+	cfg := newProxyConfig()
+	cfg.CodisACLEnabled = true
+	rt := NewRouter(cfg)
+	sess := &Session{config: cfg}
+	db := 3
+	hash := models.ACLPasswordHash([]byte("test"))
+	users := []*models.ACLUser{{Name: "bound", DB: &db, Enabled: true, PasswordHashes: []string{hash}}, {Name: "free", Enabled: true, PasswordHashes: []string{hash}}}
+	assert.MustNoError(t, rt.SetACL(&models.ACL{Revision: 1, Enabled: true, Users: users}))
+	auth := func(user, pw string, ok bool, want int32) {
+		t.Helper()
+		r := qpsLimitSessionCall(t, sess, rt, "AUTH", user, pw)
+		if r.IsString() != ok || sess.getDatabase() != want {
+			t.Fatalf("AUTH %s: reply=%s db=%d, want %d", user, r.Value, sess.getDatabase(), want)
+		}
+	}
+	auth("bound", "test", true, 3)
+	auth("free", "bad", false, 3)
+	auth("free", "test", true, 0)
+	sess.setDatabase(2)
+	auth("free", "test", true, 2)
+	auth("bound", "test", true, 3)
+	users[0].DB = nil
+	assert.MustNoError(t, rt.SetACL(&models.ACL{Revision: 2, Enabled: true, Users: users}))
+	if !qpsLimitSessionCall(t, sess, rt, "ACL", "WHOAMI").IsError() {
+		t.Fatal("expected stale session")
+	}
+	auth("bound", "test", true, 0)
+}

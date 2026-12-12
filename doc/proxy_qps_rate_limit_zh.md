@@ -49,7 +49,11 @@ PUT body 示例：
 - `ready`：目标 revision 已成功下发给当前 online proxy，或当前没有 online proxy。
 - `proxy_sync_failed:<token>`：目标配置已保存，但部分 proxy 下发失败。可以排查对应 proxy admin 地址连通性后重新提交或 reinit。
 
+Dashboard 更新必须在单个 JSON 对象中明确提交整数 `limit`，直接更新 Proxy 还需提交 `revision`。空请求、缺失字段、null、重复字段和无效 JSON 都会返回错误。关闭限流请显式传 `{"limit":0}`。
+
 ## 请求行为
+
+所有非零限额使用一个共享令牌桶，容量与每秒补充速率均为 `limit`。首次启用时桶为满，空闲后最多积累一桶，降额时截断超出新容量的余额。并发申请和调额串行更新余额，关闭限流时请求直接放行。
 
 QPS 限流只作用于普通 Redis 请求。`AUTH`、`QUIT` 和 proxy admin HTTP API 不被 QPS limit 阻断，避免错误配置后无法认证、退出或恢复。
 

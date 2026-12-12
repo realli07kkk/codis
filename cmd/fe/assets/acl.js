@@ -52,7 +52,10 @@ dashboard.component('securityPage', {
                         <div class="card-header">
                             <div>
                                 <h2 class="card-title">访问控制</h2>
-                                <p>所有修改都会整量提交用户列表；未修改用户的既有密码由 Dashboard 保留。</p>
+                                <p>所有修改都会整量提交用户列表，未修改用户的既有密码由 Dashboard 保留。</p>
+                                <p ng-if="$ctrl.acl.model.proxyTotal != null">当前版本已同步 {{$ctrl.acl.model.proxySynced}} / {{$ctrl.acl.model.proxyTotal}} 台 Proxy。已上报本地认证状态 {{$ctrl.acl.model.proxyReported}} 台，其中实际启用 {{$ctrl.acl.model.proxyEnforcing}} 台。</p>
+                                <p ng-if="$ctrl.acl.model.lastApply">最近操作 #{{$ctrl.acl.model.lastApply.revision}} · 后端 {{$ctrl.acl.model.lastApply.backend}} · 存储 {{$ctrl.acl.model.lastApply.store}} · Proxy {{$ctrl.acl.model.lastApply.proxy}}</p>
+                                <p ng-if="$ctrl.acl.model.backendPending" role="alert">上次发布仍有后端账号待核对。请检查后重新同步当前版本。</p>
                             </div>
                             <div class="card-actions">
                                 <button class="button button-secondary" type="button" ng-if="$ctrl.acl.needsSync"
@@ -331,6 +334,12 @@ dashboard.component('securityPage', {
                 return {
                     enabled: typeof data.enabled === 'boolean' ? data.enabled : null,
                     revision: hasValue(data.revision) ? data.revision : null,
+                    backendPending: data.backend_pending === true,
+                    lastApply: data.last_apply || null,
+                    proxyTotal: data.proxy_total,
+                    proxySynced: data.proxy_synced,
+                    proxyReported: data.proxy_reported,
+                    proxyEnforcing: data.proxy_enforcing,
                     syncStatus: hasValue(data.sync_status) ? String(data.sync_status) : '',
                     updatedAt: hasValue(data.updated_at) ? data.updated_at : null
                 };
@@ -388,6 +397,7 @@ dashboard.component('securityPage', {
             };
 
             acl.syncLabel = function () {
+                if (acl.model.backendPending) { return '后端待核对'; }
                 if (acl.refreshError || acl.syncUncertain) { return '同步状态未知'; }
                 var status = acl.model.syncStatus;
                 if (status === 'ready') { return '已同步'; }
@@ -397,7 +407,7 @@ dashboard.component('securityPage', {
             };
 
             acl.syncTone = function () {
-                if (acl.refreshError || acl.syncUncertain) { return 'warning'; }
+                if (acl.refreshError || acl.syncUncertain || acl.model.backendPending) { return 'warning'; }
                 var status = acl.model.syncStatus;
                 if (status === 'ready') { return 'success'; }
                 if (status && status.indexOf('proxy_sync_failed:') === 0) { return 'error'; }
@@ -520,7 +530,7 @@ dashboard.component('securityPage', {
                     data = data || {};
                     if (acl.model.revision !== data.revision) { acl.syncUncertain = false; }
                     acl.model = normalizeModel(data);
-                    acl.needsSync = acl.model.syncStatus.indexOf('proxy_sync_failed:') === 0 || (acl.syncUncertain && acl.model.revision > 0);
+                    acl.needsSync = acl.model.backendPending || acl.model.syncStatus.indexOf('proxy_sync_failed:') === 0 || (acl.syncUncertain && acl.model.revision > 0);
                     acl.users = (angular.isArray(data.users) ? data.users : []).map(normalizeUser);
                     acl.loaded = true;
                     acl.lastUpdated = new Date();
@@ -763,7 +773,7 @@ dashboard.component('securityPage', {
                         } else {
                             result = '配置版本未变化，部分 Redis 节点可能已应用变更，请核对后再操作。';
                             acl.syncUncertain = true;
-                            acl.needsSync = acl.model.revision > 0;
+                            acl.needsSync = acl.model.backendPending || acl.model.revision > 0;
                             updateMetrics();
                         }
                         acl[options.kind === 'user' ? 'drawerError' : 'operationError'] = result + ' ' + message;

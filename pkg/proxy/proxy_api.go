@@ -254,7 +254,10 @@ func (s *apiServer) SetACL(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var acl models.ACL
-	httpx.BindJSON(req, &acl)
+	if err := httpx.DecodeACLJSON(req.Body, &acl, "revision"); err != nil {
+		s.writeError(w, err)
+		return
+	}
 	if err := s.proxy.SetACL(&acl); err != nil {
 		s.writeError(w, err)
 		return
@@ -268,7 +271,10 @@ func (s *apiServer) SetQPSLimit(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var config QPSLimitConfig
-	httpx.BindJSON(req, &config)
+	if err := httpx.DecodeConfigJSON(req.Body, &config, "revision", "limit"); err != nil {
+		s.writeError(w, err)
+		return
+	}
 	if err := s.proxy.SetQPSLimit(&config); err != nil {
 		s.writeError(w, err)
 		return
@@ -418,6 +424,11 @@ func (c *ApiClient) RewatchSentinels() error {
 }
 
 func (c *ApiClient) SetACL(acl *models.ACL) error {
+	if acl != nil && acl.Users == nil {
+		cp := *acl
+		cp.Users = []*models.ACLUser{}
+		acl = &cp
+	}
 	url := c.encodeURL("/api/proxy/acl/%s", c.xauth)
 	return rpc.ApiPutJsonWithTimeout(url, acl, nil, c.timeout)
 }

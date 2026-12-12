@@ -279,7 +279,7 @@ func (s *Topom) resyncSlotMappings(ctx *context, slots ...*models.SlotMapping) e
 // 以实际生效版本为准。未上报 ACL 或回调地址的老 Proxy 仍走原纳管流程。
 func (s *Topom) reconcileProxyConfig(p *models.Proxy, st *proxy.Stats) {
 	snap := s.topo.Load()
-	if snap == nil || snap.proxy[p.Token] == nil || snap.proxy[p.Token].AdminAddr != p.AdminAddr || s.closedFlag.Load() {
+	if snap == nil || snap.proxy[p.Token] == nil || snap.proxy[p.Token].AdminAddr != p.AdminAddr || snap.proxy[p.Token].StartTime != p.StartTime || s.closedFlag.Load() {
 		return
 	}
 	c := s.newProxyClient(p)

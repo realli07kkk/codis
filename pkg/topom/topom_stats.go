@@ -442,8 +442,10 @@ func (s *Topom) RefreshProxyStats(timeout time.Duration) (*sync2.Future, error) 
 	for _, p := range snap.proxy {
 		fut.Add()
 		go func(p *models.Proxy) {
+			// 跨越一次发布的请求只能代表发起采样时的状态。
+			started := time.Now()
 			stats := s.newProxyStatsContext(stdcontext.Background(), p, timeout)
-			stats.sampled = time.Now()
+			stats.sampled = started
 			stats.UnixTime = stats.sampled.Unix()
 
 			switch x := stats.Stats; {
@@ -469,7 +471,7 @@ func (s *Topom) RefreshProxyStats(timeout time.Duration) (*sync2.Future, error) 
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		for token, st := range stats {
-			if cur := s.topo.Load().proxy[token]; cur == nil || cur.AdminAddr != snap.proxy[token].AdminAddr {
+			if cur := s.topo.Load().proxy[token]; cur == nil || cur.AdminAddr != snap.proxy[token].AdminAddr || cur.StartTime != snap.proxy[token].StartTime {
 				delete(stats, token)
 				continue
 			}

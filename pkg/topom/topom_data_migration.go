@@ -64,6 +64,7 @@ func dataMigrationStateIsTerminal(state string) bool {
 
 // DataMigrationStats is the compact view of the RedisShake status document.
 type DataMigrationStats struct {
+	MisplacedKeys    int64   `json:"misplaced_keys,omitempty"`
 	ExtraKeys        int64   `json:"extra_keys,omitempty"`
 	Stale            bool    `json:"stale,omitempty"`
 	PendingEntries   int64   `json:"pending_entries,omitempty"`
@@ -970,10 +971,11 @@ func (m *DataMigrationManager) supervise(t *dataMigrationTask) {
 
 // shakeStatusReply mirrors the RedisShake status document.
 type shakeStatusReply struct {
-	Completed  bool  `json:"completed"`
-	ExtraKeys  int64 `json:"extra_keys"`
-	Consistent bool  `json:"consistent"`
-	Total      struct {
+	MisplacedKeys int64 `json:"misplaced_keys,omitempty"`
+	Completed     bool  `json:"completed"`
+	ExtraKeys     int64 `json:"extra_keys"`
+	Consistent    bool  `json:"consistent"`
+	Total         struct {
 		ReadCount  uint64  `json:"read_count"`
 		ReadOps    float64 `json:"read_ops"`
 		WriteCount uint64  `json:"write_count"`
@@ -1054,12 +1056,13 @@ func dataMigrationPhase(stats []shakeReaderStat) string {
 
 func dataMigrationStats(reply *shakeStatusReply, oneShot bool) DataMigrationStats {
 	stats := DataMigrationStats{
-		ReadCount:  reply.Total.ReadCount,
-		WriteCount: reply.Total.WriteCount,
-		ReadOps:    reply.Total.ReadOps,
-		WriteOps:   reply.Total.WriteOps,
-		Consistent: reply.Consistent && reply.ExtraKeys == 0,
-		ExtraKeys:  reply.ExtraKeys,
+		ReadCount:     reply.Total.ReadCount,
+		WriteCount:    reply.Total.WriteCount,
+		ReadOps:       reply.Total.ReadOps,
+		WriteOps:      reply.Total.WriteOps,
+		Consistent:    reply.Consistent && reply.ExtraKeys == 0,
+		ExtraKeys:     reply.ExtraKeys,
+		MisplacedKeys: reply.MisplacedKeys,
 	}
 	readers := dataMigrationReaderStats(reply.Reader)
 	stats.Shards = len(readers)

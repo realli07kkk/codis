@@ -81,8 +81,10 @@ flowchart LR
 | `scan` | SCAN 遍历 keyspace，DUMP 后以 RESTORE 写入 | 一次性；扫描 + 写入队列排空后自动结束 | 数据量较小、或不能用 PSYNC 的场景 |
 | `rdb` | 复用 sync reader，只同步 RDB、关闭 AOF | 一次性；RDB 传完并加载完自动结束 | 只需要一次性快照 |
 
-组合限制：
+组合限制
 
+- `scan`、`rdb` 和 `sync` 都要回放全量快照。若命令白名单非空，必须包含 `RESTORE`，黑名单不得包含它。拆分的大对象及其过期时间也按一个快照对象过滤。勾选清库后，空源或过滤后没有任何可回放的键都会在 `FLUSHALL` 前失败并保留目标数据。
+- 配置 DB 过滤时，增量 `MOVE` 和带 `DB` 选项的 `COPY` 会同时核对源库与目的库。两端都在范围外时跳过，一端在范围外时终止任务，事务同样检查。
 - 每条写连接必须收到 `SELECT` 的 `OK` 才能写新 DB。目标 DB 数不足、拒绝切库或不支持非零 DB 时任务失败。只需 DB0 可配置 `allow_db = [0]`。
 - `cluster` 源端的拓扑由 `CLUSTER NODES` 自动发现；`cluster` 目标由 RedisShake 的 cluster writer 写入（按 16384 个 Redis Cluster slot 路由）。
 - FE 在确认当前集群的端点时，将拓扑预览的 `groups` 原样放入该端点的 `expected_groups`。创建时若分组、Master 或槽范围已变化，Dashboard 拒绝本次请求。此字段可选，旧客户端可继续省略。
@@ -340,7 +342,8 @@ pending → starting → running → succeeded | failed | stopped
 | `shards` | reader 数量：standalone 源为 1，`static` / `cluster` 源为分片数 |
 | `consistent_shards` | 符合读取阶段条件的分片数，sync 需要全量已确认、接收/解析/确认位置相等，scan 需要扫描和 DUMP 完成 |
 | `pending_entries` | 分发、连接队列、限速等待及等待回复的在途条目总数 |
-| `extra_keys` | 启动检查时发现的目标额外 key 数量，保持到任务结束，0 时省略 |
+| `extra_keys` | 不清库的 sync 任务启动时发现的范围内目标额外 key 数量，含错分片键。保持到任务结束，0 时省略 |
+| `misplaced_keys` | `extra_keys` 中与目标静态分片槽范围不符的数量。即使源端存在同名键也计入，保留原数据并阻止 `consistent=true` |
 | `stale` | 轮询失败或同步停止时缺少最终位置证明，置为 true 并撤销追平标记。其他统计可能仍为前一次结果 |
 
 任务记录里的其它字段：

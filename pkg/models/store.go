@@ -67,6 +67,10 @@ func SentinelPath(product string) string {
 	return filepath.Join(CodisDir, product, "sentinel")
 }
 
+func PendingACLPath(product string) string {
+	return filepath.Join(ProductDir(product), "pending-acl-users")
+}
+
 func ACLPath(product string) string {
 	return filepath.Join(CodisDir, product, "acl")
 }

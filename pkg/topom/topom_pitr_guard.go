@@ -16,9 +16,12 @@ import (
 )
 
 // 维护标记与组成员一起持久化，Dashboard 重启也不能恢复自动升主。
-func (d *topomPitrDeps) reserve(parent stdcontext.Context, job *PitrJob) error {
+func (d *topomPitrDeps) checkMaintenance(parent stdcontext.Context, job *PitrJob, reserve bool) error {
 	if !localPitrAddress(parent, job.ServerAddr) {
 		return errors.New("cannot verify PITR process on a remote host")
+	}
+	if err := parent.Err(); err != nil {
+		return err
 	}
 	s := d.topom
 	s.topoWriteMu.Lock()
@@ -45,11 +48,23 @@ func (d *topomPitrDeps) reserve(parent stdcontext.Context, job *PitrJob) error {
 		}
 	}
 	g := ctx.group[gid]
+	members := make([]string, 0, len(g.Servers))
 	for _, x := range g.Servers {
 		if x.Action.State == models.ActionPending || x.Action.State == models.ActionSyncing {
 			return errors.New("PITR conflicts with replication action")
 		}
-		d.members = append(d.members, x.Addr)
+		members = append(members, x.Addr)
+	}
+	// 第一次只读取成员和版本。文件检查期间释放拓扑锁，进入维护前重新核对。
+	if !reserve {
+		d.members, d.version = members, s.groupOps[gid].version
+		return nil
+	}
+	if d.version != s.groupOps[gid].version || !slices.Equal(d.members, members) {
+		return errors.New("PITR group changed during preflight")
+	}
+	if err := parent.Err(); err != nil {
+		return err
 	}
 	defer s.dirtyGroupCache(gid)
 	g.PitrJobID = job.ID

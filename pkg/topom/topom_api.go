@@ -224,7 +224,10 @@ func (s *apiServer) SetACL(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var request ACLUpdateRequest
-	httpx.BindJSON(req, &request)
+	if err := httpx.DecodeACLJSON(req.Body, &request); err != nil {
+		s.writeError(w, err)
+		return
+	}
 	view, err := s.topom.UpdateACL(&request)
 	if err != nil {
 		s.writeError(w, err)
@@ -265,7 +268,10 @@ func (s *apiServer) SetProxyQPSLimit(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var request ProxyQPSLimitUpdateRequest
-	httpx.BindJSON(req, &request)
+	if err := httpx.DecodeConfigJSON(req.Body, &request, "limit"); err != nil {
+		s.writeError(w, err)
+		return
+	}
 	view, err := s.topom.UpdateProxyQPSLimit(&request)
 	if err != nil {
 		s.writeError(w, err)
@@ -1140,6 +1146,11 @@ func (c *ApiClient) GetACL() (*ACLView, error) {
 }
 
 func (c *ApiClient) SetACL(req *ACLUpdateRequest) (*ACLView, error) {
+	if req != nil && req.Users == nil {
+		cp := *req
+		cp.Users = []*ACLUserUpdate{}
+		req = &cp
+	}
 	url := c.encodeURL("/api/topom/acl/%s", c.xauth)
 	view := &ACLView{}
 	if err := rpc.ApiPutJson(url, req, view); err != nil {

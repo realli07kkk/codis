@@ -33,13 +33,26 @@ type ACLApplyStatus struct {
 	Proxy    string `json:"proxy"`
 }
 
+// 同一 token 重新注册后，只接受当前进程的确认。每次发布整张替换，供快照共享。
+type aclProxyResult struct {
+	addr, start string
+	revision    int64
+	at          time.Time
+	failed      bool
+}
+
 type ACLView struct {
-	LastApply  *ACLApplyStatus `json:"last_apply,omitempty"`
-	UpdatedAt  string          `json:"updated_at,omitempty"`
-	Revision   int64           `json:"revision"`
-	Enabled    bool            `json:"enabled"`
-	SyncStatus string          `json:"sync_status"`
-	Users      []*ACLUserView  `json:"users"`
+	ProxyTotal     int             `json:"proxy_total"`
+	ProxySynced    int             `json:"proxy_synced"`
+	ProxyReported  int             `json:"proxy_reported"`
+	ProxyEnforcing int             `json:"proxy_enforcing"`
+	BackendPending bool            `json:"backend_pending,omitempty"`
+	LastApply      *ACLApplyStatus `json:"last_apply,omitempty"`
+	UpdatedAt      string          `json:"updated_at,omitempty"`
+	Revision       int64           `json:"revision"`
+	Enabled        bool            `json:"enabled"`
+	SyncStatus     string          `json:"sync_status"`
+	Users          []*ACLUserView  `json:"users"`
 }
 
 type ACLUserView struct {
@@ -80,30 +93,49 @@ func (s *Topom) GetACL() (*ACLView, error) {
 	if err != nil {
 		return nil, err
 	}
-	status := snap.aclSyncStatus()
-	if shouldSyncACLRuntime(snap.acl) && len(snap.proxy) > 0 {
-		view := s.readStatsView()
-		var failed []string
-		unknown := false
-		for token := range snap.proxy {
-			st := view.proxies[token]
-			if st == nil || st.Stats == nil || st.Stats.ACLRevision == nil || time.Since(st.sampled) > 2*s.statsCollectTimeout() {
-				unknown = true
-			} else if *st.Stats.ACLRevision != snap.acl.Revision {
+	view := newACLView(snap.acl, "ready", snap.aclApply)
+	view.BackendPending = snap.aclPending
+	view.ProxyTotal = len(snap.proxy)
+	if !shouldSyncACLRuntime(snap.acl) {
+		return view, nil
+	}
+	stats := s.readStatsView()
+	updated, _ := time.Parse(time.RFC3339Nano, snap.acl.UpdatedAt)
+	fresh := time.Now().Add(-2 * s.statsCollectTimeout())
+	var failed []string
+	for token, p := range snap.proxy {
+		ack, ok := snap.aclProxies[token]
+		if !ok || ack.revision != view.Revision || ack.addr != p.AdminAddr || ack.start != p.StartTime {
+			ack = aclProxyResult{}
+		}
+		st := stats.proxies[token]
+		if st == nil || st.Stats == nil || st.Stats.ACLRevision == nil || st.sampled.Before(fresh) || st.sampled.Before(updated) || st.sampled.Before(ack.at) {
+			if ack.failed {
 				failed = append(failed, token)
+			} else if !ack.at.Before(fresh) {
+				view.ProxySynced++
+			}
+			continue
+		}
+		if *st.Stats.ACLRevision != view.Revision {
+			failed = append(failed, token)
+			continue
+		}
+		view.ProxySynced++
+		if enabled := st.Stats.ACLAuthEnabled; enabled != nil {
+			view.ProxyReported++
+			if *enabled {
+				view.ProxyEnforcing++
 			}
 		}
-		switch {
-		case len(failed) > 0:
-			slices.Sort(failed)
-			status = "proxy_sync_failed:" + strings.Join(failed, ",")
-		case !unknown:
-			status = "ready"
-		case snap.aclApply.Revision != snap.acl.Revision && status == "ready":
-			status = "unknown"
-		}
 	}
-	return newACLView(snap.acl, status, snap.aclApply), nil
+	if len(failed) > 0 {
+		slices.Sort(failed)
+		view.SyncStatus = "proxy_sync_failed:" + strings.Join(failed, ",")
+	} else if view.ProxySynced < view.ProxyTotal {
+		view.SyncStatus = "unknown"
+	}
+	return view, nil
 }
 
 func (s *Topom) UpdateACL(req *ACLUpdateRequest) (*ACLView, error) {
@@ -145,6 +177,11 @@ func (s *Topom) applyACL(ctx *context, acl *models.ACL, persist bool) (*ACLView,
 		s.aclSync.lastApply = result
 		s.publishTopoSnapshot()
 	}()
+	if persist {
+		if err := s.prepareACLRecovery(ctx, acl); err != nil {
+			return nil, err
+		}
+	}
 	if err := s.syncACLToRedis(ctx, acl); err != nil {
 		return nil, err
 	}
@@ -160,6 +197,12 @@ func (s *Topom) applyACL(ctx *context, acl *models.ACL, persist bool) (*ACLView,
 		result.Store = "confirmed"
 		s.dirtyACLCache()
 	}
+	if len(s.aclSync.pending) > 0 {
+		if err := s.store.Client().Delete(models.PendingACLPath(s.config.ProductName)); err != nil {
+			return nil, errors.Errorf("clear pending ACL users: %w", err)
+		}
+		s.aclSync.pending = nil
+	}
 	// 后端和存储完成后用不可变快照下发，ACL 版本间仍由 aclWriteMu 串行化。
 	snap := s.topo.Load()
 	failed, err := func() ([]string, error) {
@@ -167,14 +210,25 @@ func (s *Topom) applyACL(ctx *context, acl *models.ACL, persist bool) (*ACLView,
 		defer s.mu.Lock()
 		return s.syncACLToProxies(snap.newContext(), snap.acl)
 	}()
-	s.aclSync.revision = acl.Revision
-	s.aclSync.failed = append(s.aclSync.failed[:0], failed...)
+	results := make(map[string]aclProxyResult, len(snap.proxy))
+	now := time.Now()
+	for token, p := range snap.proxy {
+		results[token] = aclProxyResult{addr: p.AdminAddr, start: p.StartTime, revision: acl.Revision, at: now}
+	}
+	for _, token := range failed {
+		r := results[token]
+		r.failed = true
+		results[token] = r
+	}
+	s.aclSync.proxies = results
 	if err != nil {
 		result.Proxy = "failed"
 		return nil, err
 	}
 	result.Proxy = "ok"
-	return newACLView(acl, s.aclSyncStatus(acl), result), nil
+	view := newACLView(acl, "ready", result)
+	view.ProxyTotal, view.ProxySynced = len(results), len(results)
+	return view, nil
 }
 
 func shouldSyncACLRuntime(acl *models.ACL) bool {
@@ -363,18 +417,8 @@ func newACLView(acl *models.ACL, status string, last ACLApplyStatus) *ACLView {
 	return view
 }
 
-func (s *Topom) aclSyncStatus(acl *models.ACL) string {
-	if acl == nil {
-		return "not_configured"
-	}
-	if s.aclSync.revision == acl.Revision && len(s.aclSync.failed) != 0 {
-		return "proxy_sync_failed:" + strings.Join(s.aclSync.failed, ",")
-	}
-	return "ready"
-}
-
 func (s *Topom) syncACLToRedis(ctx *context, acl *models.ACL) error {
-	if !shouldSyncACLRuntime(acl) {
+	if !shouldSyncACLRuntime(acl) && len(s.aclSync.pending) == 0 {
 		return nil
 	}
 	return s.syncACLToRedisAddrs(aclTargetServerAddrs(ctx), acl, ctx.acl, aclPublishConcurrency)
@@ -394,13 +438,18 @@ func (s *Topom) aclRedisPool() *redis.Pool {
 // which persists the etcd revision only after this returns nil — never advances
 // the stored revision while a backend is known to have failed.
 func (s *Topom) syncACLToRedisAddrs(addrs []string, acl, current *models.ACL, limit int) error {
+	return forACLServers(addrs, limit, func(_ int, addr string) error {
+		return s.syncACLToRedisServerPooled(s.aclRedisPool(), addr, acl, s.aclBeforePublish(addr, current))
+	})
+}
+
+func forACLServers(addrs []string, limit int, call func(int, string) error) error {
 	if len(addrs) == 0 {
 		return nil
 	}
 	if limit <= 0 {
 		limit = aclPublishConcurrency
 	}
-	pool := s.aclRedisPool()
 	ctx, cancel := stdcontext.WithCancel(stdcontext.Background())
 	defer cancel()
 
@@ -423,7 +472,7 @@ func (s *Topom) syncACLToRedisAddrs(addrs []string, acl, current *models.ACL, li
 		go func(i int, addr string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			if err := s.syncACLToRedisServerPooled(pool, addr, acl, current); err != nil {
+			if err := call(i, addr); err != nil {
 				errs[i] = err
 				cancel()
 			}

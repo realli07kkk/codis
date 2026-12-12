@@ -124,6 +124,8 @@ func (s *aclWireServer) serveConn(c net.Conn, id int) {
 		var resp *redis.Resp
 		if strings.EqualFold(args[0], "HELLO") {
 			resp = redistest.Error("ERR unknown command 'HELLO'")
+		} else if slices.Equal(args, []string{"ACL", "USERS"}) {
+			resp = redistest.Array(redistest.Bulk("default"))
 		} else if s.handler != nil {
 			resp = s.handler(args)
 		}

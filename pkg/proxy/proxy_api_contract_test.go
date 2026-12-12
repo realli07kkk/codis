@@ -561,3 +561,20 @@ func TestProxyAPIAuditLogRedaction(t *testing.T) {
 		t.Fatalf("GET request was audited: before=%d after=%d logs=%s", before, after, logs())
 	}
 }
+
+func TestProxyRejectsIncompleteConfigBeforeFirstRevision(t *testing.T) {
+	s, h, x := newProxyContractServer(t)
+	for path, body := range map[string]string{"acl": `{"revision":1,"enabled":false}`, "qps-limit": `{"revision":2,"limit":null}`} {
+		for _, b := range []string{body, "{", "null", "{}"} {
+			rec := serveAPIRequest(t, h, apiContractRequest{method: "PUT", path: "/api/proxy/" + path + "/" + x, body: b})
+			requireAPIStatus(t, rec, 800)
+		}
+	}
+	for _, u := range []string{"null", `{"name":"a","enabled":null}`, `{"name":"a","enabled":true,"enabled":false}`} {
+		rec := serveAPIRequest(t, h, apiContractRequest{method: "PUT", path: "/api/proxy/acl/" + x, body: `{"revision":1,"enabled":true,"users":[` + u + `]}`})
+		requireAPIStatus(t, rec, 800)
+	}
+	if s.ACLSnapshot() != nil || s.router.qpsLimiter.Stats().Revision != 0 {
+		t.Fatal("invalid update changed runtime")
+	}
+}

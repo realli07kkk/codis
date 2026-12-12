@@ -105,9 +105,12 @@ dashboard.component('analysisPage', {
                     <p class="form-hint" ng-if="$ctrl.refreshFeedback">{{$ctrl.refreshFeedback}}</p>
                 </section>
 
+                <div class="inline-alert inline-alert--warning" ng-if="$ctrl.job.truncated" role="status">
+                    <div><strong>部分明细已截断</strong><p>键名或分组数量超过预算。总量包含省略项，前缀排名只覆盖已保留的分组。</p></div>
+                </div>
                 <div class="inline-alert inline-alert--error" ng-if="$ctrl.job.error" role="alert">
                     <ui-icon name="alert" size="18"></ui-icon>
-                    <div><strong>分析任务返回错误</strong><p>{{$ctrl.job.error}}</p></div>
+                    <div><strong>分析失败，统计可能不完整</strong><p>{{$ctrl.job.error}}</p></div>
                 </div>
 
                 <section class="panel" aria-label="RDB 分析结果" style="margin-top:20px">
@@ -597,6 +600,7 @@ dashboard.component('analysisPage', {
                         });
                     }
                     var children = (angular.isArray(node.children) ? node.children : []).slice(0);
+                    if (node.other_size > 0) { children.push({name: '其他（已省略）', value: node.other_size}); }
                     children.sort(function (left, right) {
                         var leftSize = Number(left && left.value) || 0;
                         var rightSize = Number(right && right.value) || 0;

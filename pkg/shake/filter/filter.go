@@ -35,14 +35,19 @@ func Filter(e *entry.Entry) bool {
 	}
 
 	// Check if the command matches any of the allowed commands
+	// 超大对象拆出的各条写命令按同一个快照对象处理，避免只过滤其中一部分。
+	command := e.CmdName
+	if e.Snapshot {
+		command = "RESTORE"
+	}
 	if len(config.Opt.Filter.AllowCommand) > 0 {
-		if !slices.Contains(config.Opt.Filter.AllowCommand, e.CmdName) {
+		if !slices.Contains(config.Opt.Filter.AllowCommand, command) {
 			return false
 		}
 	}
 	// Check if the command matches any of the blocked commands
 	if len(config.Opt.Filter.BlockCommand) > 0 {
-		if slices.Contains(config.Opt.Filter.BlockCommand, e.CmdName) {
+		if slices.Contains(config.Opt.Filter.BlockCommand, command) {
 			return false
 		}
 	}

@@ -251,11 +251,12 @@ func TestTopomAPIJSONBodyBinding(t *testing.T) {
 		t.Fatalf("qps limit view = %+v, want revision 2 limit 33", view)
 	}
 
-	// binding.Json does not install an error handler: malformed JSON is
-	// silently bound as the zero value and the handler still runs.
-	view = putQPSLimit(t, "application/json", `{"limit":`)
-	if view.Revision != 3 || view.Limit != 0 {
-		t.Fatalf("qps limit view = %+v, want revision 3 limit 0", view)
+	// 只有显式传入 0 才能关闭限流；失败请求不能消耗版本号。
+	recBad := serveTopomAPIRequest(t, h, topomAPIRequest{method: "PUT", path: "/api/topom/proxy/qps-limit/" + xauth, body: `{"limit":`})
+	requireTopomAPIStatus(t, recBad, 800)
+	view = putQPSLimit(t, "application/json", `{"limit":0}`)
+	if view.Revision != 3 || view.Limit != 0 || view.Enabled {
+		t.Fatalf("explicit disable: %+v", view)
 	}
 
 	aclJSON := `{

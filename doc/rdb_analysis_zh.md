@@ -29,7 +29,7 @@ rdb_analysis_max_top_n = 100
 
 ## 远程拉取
 
-`Remote Server` 通过 [Codis Server 的 RDB HTTP 导出接口](valkey_codis_server_zh.md)拉取快照。dashboard 向当前 product 内目标节点的服务端口发送 `GET /codis/rdb/latest`，将响应流式写入临时文件，再创建分析任务。
+`Remote Server` 通过 [Codis Server 的 RDB HTTP 导出接口](valkey_codis_server_zh.md)拉取快照。dashboard 向当前 product 内目标节点的服务端口发送 `GET /codis/rdb/latest`，将响应体直接交给后台解析任务。
 
 ```toml
 rdb_analysis_remote_fetch_enabled = false
@@ -48,7 +48,7 @@ rdb_analysis_remote_fetch_max_concurrent = 1
 
 - `server_addr` 必须精确匹配当前 product 拓扑中的 server 地址，不接受任意 URL、scheme、path 或跨 product 目标。
 - 目标 server 必须已开启 RDB HTTP 导出并配置了同样的密钥；导出返回 `403` 表示密钥不匹配或缺失，`404` 表示导出未开启或没有有效的 `dbfilename` 文件。
-- dashboard 不跟随 redirect，避免把 `X-Codis-RDB-Auth` 发给其他 host；失败或取消时删除未完成的临时文件。
+- dashboard 不跟随 redirect，避免把 `X-Codis-RDB-Auth` 发给其他 host；失败、取消或删除时关闭输入流并释放拉取名额。
 - 不执行 `SAVE`、`BGSAVE`，也不使用 `scp`、`rsync`、tus 或断点续传；需要新快照时先在 Codis Server 侧完成备份流程。
 - 任务 `source` 记为 `remote-http:<server>/<filename>` 形式的安全摘要，不包含密钥和 dashboard 本地路径。
 - `codis-admin --dashboard=ADDR --rdb-analysis-remote-fetch --server=ADDR` 是同一 dashboard API 的命令行入口，密钥同样只来自 dashboard 配置。
@@ -66,7 +66,12 @@ rdb_analysis_remote_fetch_max_concurrent = 1
 
 升级上游时需保留这些解析能力，并用两种格式的样本回归。`Upload` 和 `Workspace` 仍可分析旧文件。当前内嵌引擎的远程导出只提供 `VALKEY081`。
 
+解析器检查 AUX、RESIZEDB 和文件尾完整性。Redis RDB 5 及以上和 Valkey 文件必须带 8 字节校验字段。非零时校验 CRC64，全零表示生成端关闭校验。任务为 `error` 时结果可能只包含出错前的对象。
+
 ## 边界
+
+- 解析并发检查和任务登记同时完成。取消会关闭流式输入，删除运行中任务会等解析退出再归还名额。Workspace 只接受普通文件。
+- 每任务最多保留 16,384 个前缀和 4 MiB 前缀名称。火焰图含根节点最多 1,024 个节点，分支名称最多 256 KiB。超出预算后继续累计已有分组，省略的分支计入父节点 `other_size`。前缀排名只覆盖已保留分组。超过 1,024 字节的键名只在大键或热键列表显示截断名称，不参与按名称分组。发生上述省略时返回 `truncated=true`，总对象数和总大小仍按所有匹配对象统计。这些上限只约束聚合明细，解码单个大对象仍需额外内存。
 
 - 该能力只分析已有 RDB 文件，不会自动对后端 Redis 执行 `BGSAVE`；`Remote Server` 入口同样只下载本机已存在的 `dbfilename`，不生成新快照。
 - 分析任务状态保存在当前 dashboard 进程内，不写入 coordinator；dashboard 重启后任务消失。

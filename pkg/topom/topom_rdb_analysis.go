@@ -42,6 +42,13 @@ const (
 	rdbAnalysisDefaultMaxDepth  = 3
 	rdbAnalysisMaxDepth         = 16
 	rdbAnalysisProgressInterval = 128
+
+	// 分别约束聚合基数和名称字节数，避免长键或宽树撑大常驻结果。
+	rdbAnalysisMaxKeyBytes    = 1024
+	rdbAnalysisMaxPrefixes    = 16384
+	rdbAnalysisMaxPrefixBytes = 4 << 20
+	rdbAnalysisMaxFlameNodes  = 1024
+	rdbAnalysisMaxFlameBytes  = 256 << 10
 	// rdbAnalysisReadBufferSize is the D1c read buffer used by parseJob. The
 	// decoder wraps its reader in its own small bufio.Reader, so handing it a
 	// large buffered reader is what turns the OS reads into 4 MiB chunks.
@@ -76,12 +83,14 @@ type RDBAnalysisKeyEntry struct {
 }
 
 type RDBAnalysisFlameNode struct {
-	Name     string                  `json:"name"`
-	Value    int64                   `json:"value"`
-	Children []*RDBAnalysisFlameNode `json:"children,omitempty"`
+	OtherSize int64                   `json:"other_size,omitempty"`
+	Name      string                  `json:"name"`
+	Value     int64                   `json:"value"`
+	Children  []*RDBAnalysisFlameNode `json:"children,omitempty"`
 }
 
 type RDBAnalysisJob struct {
+	Truncated   bool               `json:"truncated,omitempty"`
 	ID          string             `json:"id"`
 	CreatedAt   time.Time          `json:"created_at"`
 	UpdatedAt   time.Time          `json:"updated_at"`
@@ -104,6 +113,7 @@ type RDBAnalysisJob struct {
 
 	mu      *sync.Mutex
 	cancel  stdcontext.CancelFunc
+	done    chan struct{}
 	path    string
 	cleanup bool
 	// reader is set only for jobs whose payload is streamed (uploaded multipart
@@ -127,6 +137,7 @@ func (j *RDBAnalysisJob) Snapshot() *RDBAnalysisJob {
 	x.FlameGraph = cloneRDBAnalysisFlameNode(j.FlameGraph)
 	x.mu = nil
 	x.cancel = nil
+	x.done = nil
 	x.path = ""
 	x.cleanup = false
 	x.reader = nil
@@ -178,6 +189,7 @@ func (j *RDBAnalysisJob) applyProgressLocked(snapshot *rdbAnalysisSnapshot) {
 	j.ObjectsRead = snapshot.objectsRead
 	j.DBCount = len(snapshot.dbSet)
 	j.TotalSize = snapshot.totalSize
+	j.Truncated = snapshot.truncated
 }
 
 type RDBAnalysisManager struct {
@@ -186,6 +198,7 @@ type RDBAnalysisManager struct {
 	workspace     string
 	maxUpload     int64
 	maxConcurrent int
+	closed        bool
 	maxRetained   int
 	maxTopN       int
 
@@ -254,8 +267,8 @@ func (m *RDBAnalysisManager) StartWorkspace(path string, options RDBAnalysisOpti
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
-	if st.IsDir() {
-		return nil, errors.Errorf("rdb analysis path is a directory")
+	if !st.Mode().IsRegular() {
+		return nil, errors.Errorf("rdb analysis path must be a regular file")
 	}
 	return m.startJob("workspace:"+rel, abs, st.Size(), false, options)
 }
@@ -383,9 +396,6 @@ func (m *RDBAnalysisManager) Cancel(id string) error {
 func (m *RDBAnalysisManager) Remove(id string) error {
 	m.mu.Lock()
 	job := m.jobs[id]
-	if job != nil {
-		delete(m.jobs, id)
-	}
 	m.mu.Unlock()
 	if job == nil {
 		return errors.Errorf("rdb analysis job %s not found", id)
@@ -398,6 +408,13 @@ func (m *RDBAnalysisManager) Remove(id string) error {
 	if cancel != nil {
 		cancel()
 	}
+	// 解析退出前保留登记和并发名额，等待期间不得持有管理器锁。
+	if job.done != nil {
+		<-job.done
+	}
+	m.mu.Lock()
+	delete(m.jobs, id)
+	m.mu.Unlock()
 	if cleanup && path != "" {
 		_ = os.Remove(path)
 	}
@@ -406,6 +423,7 @@ func (m *RDBAnalysisManager) Remove(id string) error {
 
 func (m *RDBAnalysisManager) Close() {
 	m.mu.Lock()
+	m.closed = true
 	jobs := make([]*RDBAnalysisJob, 0, len(m.jobs))
 	for _, job := range m.jobs {
 		jobs = append(jobs, job)
@@ -442,19 +460,26 @@ func (m *RDBAnalysisManager) startJobWithReader(source, path string, reader io.R
 			_ = os.Remove(path)
 		}
 	}
-	if err := m.checkConcurrentLimit(); err != nil {
-		cleanupOnError()
-		return nil, err
-	}
 	id, err := newRDBAnalysisJobID()
 	if err != nil {
 		cleanupOnError()
 		return nil, err
 	}
 
-	ctx, cancel := stdcontext.WithCancel(stdcontext.Background())
-	now := time.Now()
 	m.mu.Lock()
+	if err := m.checkConcurrentLimitLocked(); err != nil {
+		m.mu.Unlock()
+		cleanupOnError()
+		return nil, err
+	}
+	ctx, cancel := stdcontext.WithCancel(stdcontext.Background())
+	// 关闭输入才能唤醒阻塞在文件头或对象中间的读取，远程名额只归还一次。
+	closeInput := sync.OnceFunc(func() {
+		if reader != nil {
+			_ = reader.Close()
+		}
+	})
+	now := time.Now()
 	job := &RDBAnalysisJob{
 		ID:        id,
 		CreatedAt: now,
@@ -464,7 +489,8 @@ func (m *RDBAnalysisManager) startJobWithReader(source, path string, reader io.R
 		Options:   options,
 		FileSize:  fileSize,
 		mu:        &sync.Mutex{},
-		cancel:    cancel,
+		cancel:    func() { cancel(); closeInput() },
+		done:      make(chan struct{}),
 		path:      path,
 		cleanup:   cleanup,
 		reader:    reader,
@@ -474,7 +500,11 @@ func (m *RDBAnalysisManager) startJobWithReader(source, path string, reader io.R
 	m.pruneLocked()
 	m.mu.Unlock()
 
-	go m.runJob(ctx, job)
+	go func() {
+		defer close(job.done)
+		defer cancel()
+		m.runJob(ctx, job, closeInput)
+	}()
 	return job.Snapshot(), nil
 }
 
@@ -486,9 +516,10 @@ func newRDBAnalysisJobID() (string, error) {
 	return id.String(), nil
 }
 
-func (m *RDBAnalysisManager) checkConcurrentLimit() error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+func (m *RDBAnalysisManager) checkConcurrentLimitLocked() error {
+	if m.closed {
+		return errors.New("rdb analysis manager closed")
+	}
 	var n int
 	for _, job := range m.jobs {
 		job.mu.Lock()
@@ -582,12 +613,16 @@ func (m *RDBAnalysisManager) resolveWorkspacePath(path string) (string, string, 
 	return abs, rel, nil
 }
 
-func (m *RDBAnalysisManager) runJob(ctx stdcontext.Context, job *RDBAnalysisJob) {
+func (m *RDBAnalysisManager) runJob(ctx stdcontext.Context, job *RDBAnalysisJob, closeInput func()) {
 	job.setStatus(RDBAnalysisStatusRunning, nil)
 	start := time.Now()
 	log.Warnf("rdb analysis job-[%s] start source=%s size=%d", job.ID, job.Source, job.FileSize)
 
 	err := m.parseJob(ctx, job)
+	closeInput()
+	job.mu.Lock()
+	job.reader, job.cancel = nil, nil
+	job.mu.Unlock()
 	switch {
 	case ctx.Err() != nil:
 		job.setStatus(RDBAnalysisStatusCanceled, nil)
@@ -605,7 +640,6 @@ func (m *RDBAnalysisManager) parseJob(ctx stdcontext.Context, job *RDBAnalysisJo
 	var source io.Reader
 	if job.reader != nil {
 		source = job.reader
-		defer job.reader.Close()
 	} else {
 		file, err := os.Open(job.path)
 		if err != nil {
@@ -642,10 +676,10 @@ func (m *RDBAnalysisManager) parseJob(ctx stdcontext.Context, job *RDBAnalysisJo
 		return true
 	})
 	snapshot.bytesRead = int64(decoder.GetReadCount())
-	job.updateSnapshot(snapshot)
 	if ctx.Err() != nil {
 		return nil
 	}
+	job.updateSnapshot(snapshot)
 	if limiter != nil && limiter.exceeded {
 		return errors.Errorf("rdb remote fetch exceeds max size %s", bytesize.Int64(m.maxUpload).HumanString())
 	}
@@ -683,6 +717,10 @@ func (l *rdbAnalysisLimitReader) Read(p []byte) (int, error) {
 }
 
 type rdbAnalysisSnapshot struct {
+	truncated   bool
+	prefixBytes int
+	flameNodes  int
+	flameBytes  int
 	options     RDBAnalysisOptions
 	regex       *regexp.Regexp
 	bytesRead   int64
@@ -759,6 +797,11 @@ func (s *rdbAnalysisSnapshot) add(object rdbmodel.RedisObject, bytesRead int64) 
 
 	s.seq++
 	entry := newRDBAnalysisKeyEntry(object)
+	longKey := len(entry.Key) > rdbAnalysisMaxKeyBytes
+	if longKey {
+		entry.Key = entry.Key[:rdbAnalysisMaxKeyBytes-len("…")] + "…"
+		s.truncated = true
+	}
 	s.topBigKeys.add(entry, s.seq)
 	if evict, ok := object.(rdbmodel.EvictionInfo); ok {
 		if freq := evict.GetFreq(); freq >= 0 {
@@ -767,16 +810,27 @@ func (s *rdbAnalysisSnapshot) add(object rdbmodel.RedisObject, bytesRead int64) 
 		}
 	}
 
-	for _, prefix := range analysisPrefixes(db, object.GetKey(), s.options.PrefixSeparators, s.options.MaxDepth) {
+	// 超长键不参与按名称分组，避免显示截断后误合并两个不同的键。
+	if longKey {
+		s.flameRoot.value += size
+		s.flameRoot.otherSize += size
+		return
+	}
+	for _, prefix := range analysisPrefixes(db, entry.Key, s.options.PrefixSeparators, s.options.MaxDepth) {
 		stat := s.prefixStats[prefix]
 		if stat == nil {
+			if len(s.prefixStats) >= rdbAnalysisMaxPrefixes || s.prefixBytes+len(prefix) > rdbAnalysisMaxPrefixBytes {
+				s.truncated = true
+				break
+			}
+			s.prefixBytes += len(prefix)
 			stat = &RDBAnalysisSummary{Name: prefix, DB: db}
 			s.prefixStats[prefix] = stat
 		}
 		stat.Size += size
 		stat.KeyCount++
 	}
-	s.flameRoot.add(db, object.GetKey(), size, s.options.PrefixSeparators, s.options.MaxDepth)
+	s.addFlame(db, entry.Key, size)
 }
 
 func (s *rdbAnalysisSnapshot) typeSummary() []RDBAnalysisSummary {
@@ -807,7 +861,7 @@ func (s *rdbAnalysisSnapshot) dbSummary() []RDBAnalysisSummary {
 func (s *rdbAnalysisSnapshot) prefixSummary() []RDBAnalysisSummary {
 	list := make([]RDBAnalysisSummary, 0, len(s.prefixStats))
 	for _, stat := range s.prefixStats {
-		list = append(list, exportRDBAnalysisSummary(stat))
+		list = append(list, *stat)
 	}
 	slices.SortStableFunc(list, func(a, b RDBAnalysisSummary) int {
 		if a.Size == b.Size {
@@ -816,7 +870,10 @@ func (s *rdbAnalysisSnapshot) prefixSummary() []RDBAnalysisSummary {
 		return cmp.Compare(b.Size, a.Size)
 	})
 	if len(list) > s.options.TopN {
-		list = list[:s.options.TopN]
+		list = slices.Clone(list[:s.options.TopN])
+	}
+	for i := range list {
+		list[i] = exportRDBAnalysisSummary(&list[i])
 	}
 	return list
 }
@@ -968,20 +1025,23 @@ func splitAnalysisKey(key string, separators []string) []string {
 			normalized = strings.ReplaceAll(normalized, separators[i], sep)
 		}
 	}
-	return strings.Split(normalized, sep)
+	return strings.SplitN(normalized, sep, rdbAnalysisMaxDepth+1)
 }
 
 type rdbAnalysisFlameBuilder struct {
-	name     string
-	value    int64
-	children map[string]*rdbAnalysisFlameBuilder
+	otherSize int64
+	name      string
+	value     int64
+	children  map[string]*rdbAnalysisFlameBuilder
 }
 
 func newRDBAnalysisFlameBuilder(name string) *rdbAnalysisFlameBuilder {
 	return &rdbAnalysisFlameBuilder{name: name, children: make(map[string]*rdbAnalysisFlameBuilder)}
 }
 
-func (n *rdbAnalysisFlameBuilder) add(db int, key string, size int64, separators []string, maxDepth int) {
+func (s *rdbAnalysisSnapshot) addFlame(db int, key string, size int64) {
+	n := s.flameRoot
+	separators, maxDepth := s.options.PrefixSeparators, s.options.MaxDepth
 	parts := append([]string{fmt.Sprintf("db%d", db)}, splitAnalysisKey(key, separators)...)
 	maxDepth = maxRDBAnalysisDepth(maxDepth)
 	limit := maxDepth + 1
@@ -993,6 +1053,15 @@ func (n *rdbAnalysisFlameBuilder) add(db int, key string, size int64, separators
 	for _, part := range parts[:limit] {
 		child := node.children[part]
 		if child == nil {
+			// 达到预算后仍更新已有路径，未保留的分支只累计字节数。
+			if s.flameNodes+1 >= rdbAnalysisMaxFlameNodes || s.flameBytes+len(part) > rdbAnalysisMaxFlameBytes {
+				node.otherSize += size
+				s.truncated = true
+				break
+			}
+			s.flameNodes++
+			s.flameBytes += len(part)
+			part = strings.Clone(part)
 			child = newRDBAnalysisFlameBuilder(part)
 			node.children[part] = child
 		}
@@ -1005,7 +1074,7 @@ func (n *rdbAnalysisFlameBuilder) export() *RDBAnalysisFlameNode {
 	if n == nil {
 		return nil
 	}
-	out := &RDBAnalysisFlameNode{Name: n.name, Value: n.value}
+	out := &RDBAnalysisFlameNode{Name: n.name, Value: n.value, OtherSize: n.otherSize}
 	names := make([]string, 0, len(n.children))
 	for name := range n.children {
 		names = append(names, name)
@@ -1021,7 +1090,7 @@ func cloneRDBAnalysisFlameNode(n *RDBAnalysisFlameNode) *RDBAnalysisFlameNode {
 	if n == nil {
 		return nil
 	}
-	x := &RDBAnalysisFlameNode{Name: n.Name, Value: n.Value}
+	x := &RDBAnalysisFlameNode{Name: n.Name, Value: n.Value, OtherSize: n.OtherSize}
 	for _, child := range n.Children {
 		x.Children = append(x.Children, cloneRDBAnalysisFlameNode(child))
 	}

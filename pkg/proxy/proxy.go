@@ -926,6 +926,7 @@ type Stats struct {
 
 	HotKeyCache           *HotKeyCacheStats    `json:"hot_key_cache,omitempty"`
 	SessionAuthBruteforce *AuthBruteforceStats `json:"session_auth_bruteforce,omitempty"`
+	ACLAuthEnabled        *bool                `json:"acl_auth_enabled,omitempty"`
 	ACLRevision           *int64               `json:"acl_revision,omitempty"`
 	BroadcastDashboard    *string              `json:"broadcast_dashboard,omitempty"`
 	QPSLimit              *QPSLimitStats       `json:"qps_limit,omitempty"`
@@ -1037,7 +1038,9 @@ func (s *Proxy) Stats(flags StatsFlags) *Stats {
 	if authBruteforce := s.authBruteforce.Stats(); authBruteforce.Visible() {
 		stats.SessionAuthBruteforce = &authBruteforce
 	}
+	stats.ACLAuthEnabled = new(bool)
 	if acl := s.router.ACLSnapshot(); acl != nil {
+		*stats.ACLAuthEnabled = s.Config().CodisACLEnabled && acl.Enabled
 		revision := acl.Revision
 		stats.ACLRevision = &revision
 	} else {

@@ -5,6 +5,7 @@ package topom
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -12,11 +13,28 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/CodisLabs/codis/pkg/models"
+	"github.com/CodisLabs/codis/pkg/models/modelstest"
+	"github.com/CodisLabs/codis/pkg/proxy"
+	"github.com/CodisLabs/codis/pkg/proxy/redis"
 	"github.com/CodisLabs/codis/pkg/proxy/redis/redistest"
 	"github.com/CodisLabs/codis/pkg/utils/assert"
 )
+
+func newACLBackend(t *testing.T, handler redistest.Handler) *redistest.Server {
+	t.Helper()
+	return redistest.NewServer(t, func(args []string) *redistest.Resp {
+		if len(args) == 2 && args[0] == "ACL" && args[1] == "USERS" {
+			return redistest.Array(redistest.Bulk("default"))
+		}
+		if handler != nil {
+			return handler(args)
+		}
+		return redistest.OK()
+	})
+}
 
 func openACLTopom(x *testing.T) *Topom {
 	cfg := NewDefaultConfig()
@@ -33,9 +51,7 @@ func TestUpdateACLSyncsRedisAndStoresRedactedView(x *testing.T) {
 	t := openACLTopom(x)
 	defer t.Close()
 
-	server := redistest.NewServer(x, func(args []string) *redistest.Resp {
-		return redistest.OK()
-	})
+	server := newACLBackend(x, nil)
 
 	g := &models.Group{Id: 1, Servers: []*models.GroupServer{{Addr: server.Addr()}}}
 	t.dirtyGroupCache(g.Id)
@@ -81,9 +97,7 @@ func TestUpdateACLSyncsBackendServiceUserWithHash(x *testing.T) {
 	assert.MustNoError(x, topom.Start(false))
 	defer topom.Close()
 
-	server := redistest.NewServer(x, func(args []string) *redistest.Resp {
-		return redistest.OK()
-	})
+	server := newACLBackend(x, nil)
 
 	g := &models.Group{Id: 1, Servers: []*models.GroupServer{{Addr: server.Addr()}}}
 	topom.dirtyGroupCache(g.Id)
@@ -109,7 +123,7 @@ func TestUpdateACLFailureDoesNotStoreRevision(x *testing.T) {
 	t := openACLTopom(x)
 	defer t.Close()
 
-	server := redistest.NewServer(x, func(args []string) *redistest.Resp {
+	server := newACLBackend(x, func(args []string) *redistest.Resp {
 		if strings.EqualFold(args[0], "ACL") {
 			return redistest.Error("ERR acl failed")
 		}
@@ -252,7 +266,7 @@ func TestGroupAddServerSyncsStoredACL(x *testing.T) {
 	})
 	assert.MustNoError(x, err)
 
-	server := redistest.NewServer(x, func(args []string) *redistest.Resp {
+	server := newACLBackend(x, func(args []string) *redistest.Resp {
 		switch {
 		case strings.EqualFold(args[0], "INFO"):
 			return redistest.Bulk("# Server\r\nserver_name:valkey\r\nvalkey_version:9.2.1\r\nredis_version:7.2.4\r\n")
@@ -278,9 +292,7 @@ func TestUpdateACLEchoesDBAndKeepsRedisACLEndpointClean(x *testing.T) {
 	t := openACLTopom(x)
 	defer t.Close()
 
-	server := redistest.NewServer(x, func(args []string) *redistest.Resp {
-		return redistest.OK()
-	})
+	server := newACLBackend(x, nil)
 
 	g := &models.Group{Id: 1, Servers: []*models.GroupServer{{Addr: server.Addr()}}}
 	t.dirtyGroupCache(g.Id)
@@ -350,9 +362,7 @@ func TestUpdateACLEditDBToUnbound(x *testing.T) {
 	t := openACLTopom(x)
 	defer t.Close()
 
-	server := redistest.NewServer(x, func(args []string) *redistest.Resp {
-		return redistest.OK()
-	})
+	server := newACLBackend(x, nil)
 
 	g := &models.Group{Id: 1, Servers: []*models.GroupServer{{Addr: server.Addr()}}}
 	t.dirtyGroupCache(g.Id)
@@ -403,4 +413,200 @@ func commandExists(commands [][]string, want []string) bool {
 		}
 	}
 	return false
+}
+
+func TestInvalidAdminUpdatesLeaveRuntimeUntouched(t *testing.T) {
+	s, h, x := newTopomContractServer(t)
+	backend := newACLBackend(t, nil)
+	contextCreateGroup(t, s, &models.Group{Id: 1, Servers: []*models.GroupServer{{Addr: backend.Addr()}}})
+	if _, err := s.UpdateACL(&ACLUpdateRequest{Enabled: true, Users: []*ACLUserUpdate{aclTestUpdate("existing")}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpdateProxyQPSLimit(&ProxyQPSLimitUpdateRequest{Limit: 100}); err != nil {
+		t.Fatal(err)
+	}
+	before := backend.CountCommand("ACL")
+	for path, bodies := range map[string][]string{
+		"acl":             {"", "{", "null", "{}", `{"enabled":false}`, `{"enabled":null,"users":[]}`, `{"enabled":false,"users":null}`, `{"enabled":true,"users":[],"expected_revision":"1"}`, `{"enabled":false,"users":[]} {}`, `{"enabled":true,"users":[],"Users":[] }`, `{"enabled":true,"users":[],"expected_revision":null}`, `{"enabled":true,"users":[{"name":"existing","rules":["+get"]}]}`},
+		"proxy/qps-limit": {"", "{", "null", "{}", `{"limit":null}`, `{"limit":"100"}`, `{"limit":0} {}`, `{"limit":100,"limit":0}`},
+	} {
+		for _, body := range bodies {
+			rec := serveTopomAPIRequest(t, h, topomAPIRequest{method: "PUT", path: "/api/topom/" + path + "/" + x, body: body})
+			if rec.Code != 800 {
+				t.Errorf("%s %q: code=%d", path, body, rec.Code)
+			}
+		}
+	}
+	acl, err := s.store.LoadACL(true)
+	if err != nil || acl.Revision != 1 || !acl.Enabled || len(acl.Users) != 1 || backend.CountCommand("ACL") != before {
+		t.Fatalf("unexpected ACL write: %+v %v", acl, err)
+	}
+	q, err := s.store.LoadProxyQPSLimit(true)
+	if err != nil || q.Revision != 1 || q.Limit != 100 {
+		t.Fatalf("unexpected QPS write: %+v %v", q, err)
+	}
+	for path, body := range map[string]string{"acl": `{"enabled":false,"users":[]}`, "proxy/qps-limit": `{"limit":0}`} {
+		requireTopomAPIStatus(t, serveTopomAPIRequest(t, h, topomAPIRequest{method: "PUT", path: "/api/topom/" + path + "/" + x, body: body}), 200)
+	}
+}
+
+func TestACLPartialPublishRecoveredAfterRestart(t *testing.T) {
+	v := startMigrationRedis(t, migrationServerBinary(t))
+	cfg := NewDefaultConfig()
+	cfg.AdminAddr = "127.0.0.1:0"
+	cfg.ProductName = "acl_recovery"
+	cfg.ProductAuth = ""
+	c := newDiskClient(t)
+	next := newForkClient(t, c)
+	s := openACLTestTopom(t, cfg, c)
+	contextCreateGroup(t, s, statsTestGroup(1, v.addr))
+	v.do("ACL", "SETUSER", "manual", "on", "nopass", "+ping")
+	base := aclTestUpdate("base")
+	_, err := s.UpdateACL(&ACLUpdateRequest{Enabled: true, Users: []*ACLUserUpdate{base}})
+	assert.MustNoError(t, err)
+	bad := aclTestUpdate("z_invalid")
+	bad.Rules = []string{"+invalid_command"}
+	_, err = s.UpdateACL(&ACLUpdateRequest{Enabled: true, Users: []*ACLUserUpdate{base, aclTestUpdate("created"), bad}})
+	if err == nil {
+		t.Fatal("invalid command accepted")
+	}
+	if v.do("ACL", "GETUSER", "created") == nil {
+		t.Fatal("fixture did not apply the first user")
+	}
+	assert.MustNoError(t, s.Close())
+	s = openACLTestTopom(t, cfg, next)
+	defer s.Close()
+	view, err := s.SyncACL()
+	assert.MustNoError(t, err)
+	if view.Revision != 1 || v.do("ACL", "GETUSER", "created") != nil || v.do("ACL", "GETUSER", "base") == nil || v.do("ACL", "GETUSER", "manual") == nil {
+		t.Fatalf("unexpected users after recovery: %v", v.do("ACL", "USERS"))
+	}
+}
+
+func TestACLReadAfterPublishIgnoresPreviousSample(t *testing.T) {
+	s := openTopom(t)
+	defer s.Close()
+	p, c := openProxy(t)
+	defer c.Shutdown()
+	assert.MustNoError(t, s.OnlineProxy(p.AdminAddr))
+	active, ac := openProxyWithACL(t, true)
+	defer ac.Shutdown()
+	assert.MustNoError(t, s.OnlineProxy(active.AdminAddr))
+	f, err := s.RefreshProxyStats(time.Second)
+	assert.MustNoError(t, err)
+	f.Wait()
+	_, err = s.UpdateACL(&ACLUpdateRequest{Enabled: true, Users: []*ACLUserUpdate{aclTestUpdate("base")}})
+	assert.MustNoError(t, err)
+	got, err := s.GetACL()
+	assert.MustNoError(t, err)
+	if got.SyncStatus != "ready" {
+		t.Errorf("status after confirmed fanout = %s", got.SyncStatus)
+	}
+
+	if got.ProxySynced != 2 || got.ProxyReported != 0 {
+		t.Fatalf("stale sample counted: %+v", got)
+	}
+	f, err = s.RefreshProxyStats(time.Second)
+	assert.MustNoError(t, err)
+	f.Wait()
+	got, err = s.GetACL()
+	assert.MustNoError(t, err)
+	if got.SyncStatus != "ready" || got.ProxySynced != 2 || got.ProxyReported != 2 || got.ProxyEnforcing != 1 {
+		t.Fatalf("mixed local flags: %+v", got)
+	}
+	s.mu.Lock()
+	s.cache.proxy[p.Token].StartTime = "new process"
+	s.publishTopoSnapshot()
+	s.mu.Unlock()
+	got, err = s.GetACL()
+	assert.MustNoError(t, err)
+	if got.SyncStatus != "unknown" || got.ProxySynced != 1 || got.ProxyReported != 1 {
+		t.Fatalf("reused old process confirmation: %+v", got)
+	}
+}
+
+type failACLUpdateClient struct {
+	*modelstest.Client
+	failPath string
+}
+
+func (c *failACLUpdateClient) Update(path string, value []byte) error {
+	if path == c.failPath {
+		return errors.New("injected coordinator failure")
+	}
+	return c.Client.Update(path, value)
+}
+
+func TestACLRecoveryBeforeFirstCommit(t *testing.T) {
+	v := startMigrationRedis(t, migrationServerBinary(t))
+	cfg := aclTestConfig("acl_first_commit")
+	cfg.ProductAuth = ""
+	c := &failACLUpdateClient{Client: newDiskClient(t), failPath: models.PendingACLPath(cfg.ProductName)}
+	s := openACLTestTopom(t, cfg, c)
+	defer s.Close()
+	contextCreateGroup(t, s, statsTestGroup(1, v.addr))
+	req := &ACLUpdateRequest{Enabled: true, Users: []*ACLUserUpdate{aclTestUpdate("created")}}
+	if _, err := s.UpdateACL(req); err == nil || v.do("ACL", "GETUSER", "created") != nil {
+		t.Fatalf("wrote without recovery record: %v", err)
+	}
+	c.failPath = models.ACLPath(cfg.ProductName)
+	if _, err := s.UpdateACL(req); err == nil || v.do("ACL", "GETUSER", "created") == nil {
+		t.Fatalf("missing partial publish: %v", err)
+	}
+	view, err := s.GetACL()
+	assert.MustNoError(t, err)
+	assert.Must(t, view.BackendPending && view.Revision == 0 && view.LastApply.Store == "unknown")
+	view, err = s.SyncACL()
+	assert.MustNoError(t, err)
+	if view.BackendPending || view.Revision != 0 || v.do("ACL", "GETUSER", "created") != nil {
+		t.Fatalf("failed to restore empty revision: %+v", view)
+	}
+}
+
+func TestACLReauthRoutesSameConnectionToDB0(t *testing.T) {
+	v := startMigrationRedis(t, migrationServerBinary(t))
+	v.do("SET", "key", "zero")
+	v.do("SELECT", 3)
+	v.do("SET", "key", "three")
+	cfg := proxy.NewDefaultConfig()
+	cfg.AdminAddr, cfg.ProxyAddr = "127.0.0.1:0", "127.0.0.1:0"
+	cfg.ProxyHeapPlaceholder, cfg.ProxyMaxOffheapBytes = 0, 0
+	cfg.CodisACLEnabled = true
+	p, err := proxy.New(cfg)
+	assert.MustNoError(t, err)
+	defer p.Close()
+	db3 := 3
+	users := []*models.ACLUser{aclTestUser("bound", "secret"), aclTestUser("free", "secret")}
+	users[0].DB = &db3
+	for _, u := range users {
+		v.do("ACL", "SETUSER", u.Name, "on", ">secret", "~*", "+get", "+set", "+select")
+	}
+	assert.MustNoError(t, p.SetACL(&models.ACL{Revision: 1, Enabled: true, Users: users}))
+	assert.MustNoError(t, p.FillSlot(&models.Slot{Id: int(proxy.Hash([]byte("key")) % proxy.MaxSlotNum), BackendAddr: v.addr, BackendAddrGroupId: 1, ForwardMethod: models.ForwardSync}))
+	assert.MustNoError(t, p.Start())
+	c, err := redis.DialTimeout(p.Model().ProxyAddr, 3*time.Second, 4096, 4096)
+	assert.MustNoError(t, err)
+	defer c.Close()
+	c.ReaderTimeout = 3 * time.Second
+	expect := func(want string, args ...string) {
+		t.Helper()
+		var req []*redis.Resp
+		for _, a := range args {
+			req = append(req, redis.NewBulkBytes([]byte(a)))
+		}
+		assert.MustNoError(t, c.EncodeMultiBulk(req, true))
+		resp, err := c.Decode()
+		assert.MustNoError(t, err)
+		if string(resp.Value) != want {
+			t.Fatalf("%s returned %s, want %s", args[0], resp.Value, want)
+		}
+	}
+	expect("OK", "AUTH", "bound", "secret")
+	expect("three", "GET", "key")
+	expect("OK", "AUTH", "free", "secret")
+	expect("zero", "GET", "key")
+	expect("OK", "SET", "key", "new")
+	assert.Must(t, v.get("key") == "three")
+	v.do("SELECT", 0)
+	assert.Must(t, v.get("key") == "new")
 }

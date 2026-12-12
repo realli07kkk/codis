@@ -173,9 +173,9 @@ func ownsSlot(ranges []SlotRange, slot int) bool {
 
 // 重建 sync 不删除额外 key。检查目标上迁移范围内、源端已不存在的 key，
 // 避免离线期间的删除被当成全量覆盖成功。源端没有槽表时需逐分片查询。
-func extraKeys(ctx context.Context, s *Spec, src, dst nodes) (int64, error) {
+func extraKeys(ctx context.Context, s *Spec, src, dst nodes) (int64, int64, error) {
 	if s.Mode != ModeSync || s.Advanced.EmptyDBBeforeSync {
-		return 0, nil
+		return 0, 0, nil
 	}
 	readers := make(map[int]*client.Redis)
 	defer func() {
@@ -190,12 +190,18 @@ func extraKeys(ctx context.Context, s *Spec, src, dst nodes) (int64, error) {
 		}
 	}
 	// 按 SCAN 批次合并 EXISTS 往返，避免对大目标逐键等待网络。
-	check := func(keys []string, db int) (int64, error) {
+	var misplaced int64
+	check := func(keys []string, db, targetIndex int) (int64, error) {
 		pending := make(map[int][]int)
 		found := make([]bool, len(keys))
 		for index, k := range keys {
 			if !filter.KeyAllowed(k) {
 				found[index] = true
+				continue
+			}
+			// 错分片的键即使在源端存在，也是当前目标分片的额外键；不要重复计数。
+			if s.Target.Kind == EndpointStatic && !ownsSlot(s.Target.Shards[targetIndex].Slots, CodisSlot(k)) {
+				misplaced++
 				continue
 			}
 			switch s.Source.Kind {
@@ -250,7 +256,7 @@ func extraKeys(ctx context.Context, s *Spec, src, dst nodes) (int64, error) {
 		return missing, nil
 	}
 	var extra int64
-	for _, addr := range dst.addresses {
+	for targetIndex, addr := range dst.addresses {
 		target := connect(ctx, s.Target, addr)
 		defer target.Close()
 		for _, db := range utils.ParseDBs(target.DoWithStringReply("INFO", "keyspace")) {
@@ -268,14 +274,14 @@ func extraKeys(ctx context.Context, s *Spec, src, dst nodes) (int64, error) {
 			var cursor uint64
 			for {
 				if err := ctx.Err(); err != nil {
-					return 0, err
+					return 0, 0, err
 				}
 				var keys []string
 				cursor, keys = target.Scan(cursor, 1000)
 				for batch := range slices.Chunk(keys, 256) {
-					n, err := check(batch, db)
+					n, err := check(batch, db, targetIndex)
 					if err != nil {
-						return 0, err
+						return 0, 0, err
 					}
 					extra += n
 				}
@@ -285,5 +291,5 @@ func extraKeys(ctx context.Context, s *Spec, src, dst nodes) (int64, error) {
 			}
 		}
 	}
-	return extra, nil
+	return extra, misplaced, nil
 }

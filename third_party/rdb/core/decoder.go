@@ -7,10 +7,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"strconv"
 	"time"
 
+	"github.com/hdt3213/rdb/crc64jones"
 	"github.com/hdt3213/rdb/memprofiler"
 	"github.com/hdt3213/rdb/model"
 )
@@ -18,6 +20,8 @@ import (
 // Decoder is an instance of rdb parsing process
 type Decoder struct {
 	input     *bufio.Reader
+	checksum  hash.Hash64
+	one       [1]byte
 	readCount int
 	buffer    []byte
 
@@ -32,6 +36,7 @@ type Decoder struct {
 func NewDecoder(reader io.Reader) *Decoder {
 	parser := new(Decoder)
 	parser.input = bufio.NewReader(reader)
+	parser.checksum = crc64jones.New()
 	parser.buffer = make([]byte, 8)
 	parser.withSpecialTypes = make(map[string]ModuleTypeHandleFunc)
 	return parser
@@ -453,8 +458,7 @@ func (dec *Decoder) parse(cb func(object model.RedisObject) bool) error {
 			}
 			ttlCount, _, err := dec.readLength()
 			if err != nil {
-				err = errors.New("Parse Aux value failed: " + err.Error())
-				break
+				return fmt.Errorf("read RESIZEDB TTL count: %w", err)
 			}
 			if dec.withSpecialOpCode {
 				obj := &model.DBSizeObject{
@@ -465,7 +469,7 @@ func (dec *Decoder) parse(cb func(object model.RedisObject) bool) error {
 				obj.TTLCount = ttlCount
 				tbc := cb(obj)
 				if !tbc {
-					break
+					return nil
 				}
 			}
 			continue
@@ -476,8 +480,7 @@ func (dec *Decoder) parse(cb func(object model.RedisObject) bool) error {
 			}
 			value, err := dec.readString()
 			if err != nil {
-				err = errors.New("Parse Aux value failed: " + err.Error())
-				break
+				return fmt.Errorf("read AUX value: %w", err)
 			}
 			if dec.withSpecialOpCode {
 				obj := &model.AuxObject{
@@ -488,7 +491,7 @@ func (dec *Decoder) parse(cb func(object model.RedisObject) bool) error {
 				obj.Value = unsafeBytes2Str(value)
 				tbc := cb(obj)
 				if !tbc {
-					break
+					return nil
 				}
 			}
 			continue
@@ -529,7 +532,7 @@ func (dec *Decoder) parse(cb func(object model.RedisObject) bool) error {
 				obj.FunctionsLua = unsafeBytes2Str(functionsLua)
 				tbc := cb(obj)
 				if !tbc {
-					break
+					return nil
 				}
 			}
 			continue
@@ -611,11 +614,20 @@ func (dec *Decoder) parse(cb func(object model.RedisObject) bool) error {
 		base.Type = obj.GetType()
 		tbc := cb(obj)
 		if !tbc {
-			break
+			return nil
 		}
 	}
-	// read crc64 at the end
-	_ = dec.readFull(dec.buffer)
+	// 校验范围包括文件头和 EOF，不含尾部校验值。早期 Redis 没有该字段。
+	if !dec.valkey && dec.rdbVersion < 5 {
+		return nil
+	}
+	got := dec.checksum.Sum64()
+	if err := dec.readFull(dec.buffer); err != nil {
+		return fmt.Errorf("read RDB checksum: %w", err)
+	}
+	if want := binary.LittleEndian.Uint64(dec.buffer); want != 0 && got != want {
+		return fmt.Errorf("RDB checksum mismatch: got %016x, want %016x", got, want)
+	}
 	return nil
 }
 

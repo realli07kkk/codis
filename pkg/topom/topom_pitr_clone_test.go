@@ -167,7 +167,7 @@ func setupPitrBenchSource(b *testing.B, size int) (aofDir, manifest, lastSeg str
 	}
 	manifest = filepath.Join(aofDir, "appendonly.aof.manifest")
 	content := "file appendonly.aof.1.base.rdb seq 1 type b\n" +
-		"file appendonly.aof.1.incr.aof seq 1 type h\n"
+		"file appendonly.aof.1.incr.aof seq 1 type i\n"
 	if err := os.WriteFile(manifest, []byte(content), 0644); err != nil {
 		b.Fatal(err)
 	}
