@@ -17,6 +17,23 @@ import (
 // ---------------------------------------------------------------------------
 // (b) pendingRing high-water / (d) backpressure restore
 
+func TestReactorBufferedInputRespectsWritePause(t *testing.T) {
+	cfg := newProxyConfig()
+	rt := &reactor{config: cfg}
+	c := newReactorClient(rt, &Session{config: cfg}, nil)
+	c.in = []byte("*1\r\n$4\r\nQUIT\r\n")
+	c.writePaused = true
+	rt.processClientInput(c)
+	if c.closing || len(c.in) == 0 {
+		t.Fatal("写出暂停时仍在消费已读入的命令")
+	}
+	c.writePaused = false
+	rt.processClientInput(c)
+	if !c.closing || len(c.in) != 0 {
+		t.Fatal("解除背压后未恢复消费")
+	}
+}
+
 // TestReactorPendingRingHighWater fills one client's pendingRing, checks that the
 // reactor stopped reading from it, that the ring never exceeds
 // session_max_pipeline, that a second client on the same core keeps working, and

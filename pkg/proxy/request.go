@@ -44,6 +44,7 @@ type Request struct {
 	// seed is computed once when the session creates the request. Seed16 only
 	// reads it, so repeated calls return the same value for the same request.
 	seed uint32
+	done uint32
 
 	ACLIdentity         *SessionACLIdentity
 	SkipRedisErrorStats bool
@@ -62,6 +63,9 @@ type Request struct {
 
 	*redis.Resp
 	Err error
+
+	// 无参 SLOTSMAPPING 持有选定的不可变快照，直到该次回复写完。
+	slotsMapping *slotsMappingCacheEntry
 
 	Coalesce func() error
 
@@ -100,8 +104,13 @@ type Request struct {
 	// Requests that are not pooled (MGET/MSET/DEL subrequests, tests,
 	// internal backend requests).
 	alloc *requestAlloc
+}
 
-	done uint32
+func (r *Request) slotsMappingCachedRaw(resp *redis.Resp) []byte {
+	if e := r.slotsMapping; e != nil && e.resp == resp {
+		return e.rawBytes
+	}
+	return nil
 }
 
 // requestAlloc joins a Request with the WaitGroup that tracks its backend

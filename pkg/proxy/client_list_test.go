@@ -4,7 +4,9 @@
 package proxy
 
 import (
+	"bytes"
 	"net"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +14,152 @@ import (
 	"github.com/CodisLabs/codis/pkg/proxy/redis"
 	"github.com/CodisLabs/codis/pkg/utils/assert"
 )
+
+type listTestConn struct {
+	net.Conn
+	remote, local net.TCPAddr
+}
+
+func (c *listTestConn) RemoteAddr() net.Addr { return &c.remote }
+func (c *listTestConn) LocalAddr() net.Addr  { return &c.local }
+
+func benchmarkClients(n int) *clientSessionRegistry {
+	reg := &clientSessionRegistry{sessions: make(map[int64]*Session, n)}
+	now := time.Now().Unix()
+	for i := 1; i <= n; i++ {
+		conn := &listTestConn{
+			remote: net.TCPAddr{IP: net.IPv4(10, 24, 0, 3), Port: 35000 + i},
+			local:  net.TCPAddr{IP: net.IPv4(10, 24, 0, 7), Port: 19000},
+		}
+		s := &Session{Id: int64(i), Conn: &redis.Conn{Sock: conn}, CreateUnix: now - 100}
+		s.setLastOpStr("GET")
+		s.LastOpUnix.Store(now - 1)
+		reg.register(s, n)
+	}
+	return reg
+}
+
+func BenchmarkClientList(b *testing.B) {
+	for _, n := range []int{100, 1000, 10000} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			reg := benchmarkClients(n)
+			req := &Request{Multi: redisMultiBulk("CLIENT", "LIST")}
+			caller := reg.sessions[1]
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := reg.handleRequestClient(caller, req); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestClientListOrderingAndDynamicFields(t *testing.T) {
+	reg := benchmarkClients(32)
+	for _, tc := range []struct {
+		args []string
+		ids  []int
+	}{
+		{[]string{"CLIENT", "LIST"}, nil},
+		{[]string{"CLIENT", "LIST", "ID", "9", "77", "1", "9"}, []int{9, 1, 9}},
+	} {
+		req := &Request{Multi: redisMultiBulk(tc.args...)}
+		for db := range 2 {
+			reg.sessions[1].setDatabase(int32(db))
+			if err := reg.handleRequestClient(reg.sessions[1], req); err != nil {
+				t.Fatal(err)
+			}
+			rows := parseClientList(req.Resp.Value)
+			if tc.ids == nil && len(rows) != 32 || tc.ids != nil && len(rows) != len(tc.ids) {
+				t.Fatalf("行数错误: %d", len(rows))
+			}
+			for i, row := range rows {
+				id := i + 1
+				if tc.ids != nil {
+					id = tc.ids[i]
+				}
+				if row["id"] != strconv.Itoa(id) || id == 1 && row["db"] != strconv.Itoa(db) {
+					t.Fatalf("第 %d 行: %v", i, row)
+				}
+			}
+		}
+	}
+}
+
+func TestClientListBackpressure(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		lines, replies int
+		disconnect     bool
+	}{
+		{"single", 1800, 1, false},
+		{"accumulated", 900, 2, false},
+		{"disconnect", 1800, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := newProxyConfig()
+			d := NewRouter(cfg)
+			defer d.Close()
+			d.Start()
+			client, server := net.Pipe()
+			defer client.Close()
+			if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			s := NewSession(server, cfg)
+			s.Start(d)
+			defer s.CloseWithError(nil)
+			// 按 ID 重复查询，单份或累计回复超过 256 KiB。客户端暂不读取回复。
+			args := []string{"CLIENT", "LIST", "ID"}
+			for range tc.lines {
+				args = append(args, strconv.FormatInt(s.Id, 10))
+			}
+			var buf bytes.Buffer
+			if err := redis.NewEncoder(&buf).EncodeMultiBulk(redisMultiBulk(args...), true); err != nil {
+				t.Fatal(err)
+			}
+			for range tc.replies {
+				if _, err := client.Write(buf.Bytes()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			second := make(chan error, 1)
+			go func() {
+				_, err := client.Write([]byte("*2\r\n$6\r\nCLIENT\r\n$4\r\nINFO\r\n"))
+				second <- err
+			}()
+			select {
+			case err := <-second:
+				t.Fatalf("大回复未发送时已读取后续命令: %v", err)
+			case <-time.After(50 * time.Millisecond):
+			}
+			if tc.disconnect {
+				client.Close()
+				waitUntil(t, func() bool {
+					clientSessions.RLock()
+					defer clientSessions.RUnlock()
+					return clientSessions.sessions[s.Id] == nil
+				})
+				return
+			}
+			dec := redis.NewDecoder(client)
+			for i := range tc.replies + 1 {
+				lines := tc.lines
+				if i == tc.replies {
+					lines = 1
+				}
+				resp, err := dec.Decode()
+				if err != nil || !resp.IsBulkBytes() || bytes.Count(resp.Value, []byte("\n")) != lines {
+					t.Fatalf("回复未按序写出: %v", err)
+				}
+			}
+			if err := <-second; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
 
 func openStartedProxy(t *testing.T, config *Config) (*Proxy, string) {
 	s, err := New(config)
@@ -147,7 +295,7 @@ func TestClientListFilters(t *testing.T) {
 
 	resp = proxyCall(t, c, "CLIENT", "LIST", "TYPE", "replica")
 	assert.Must(t, resp.IsBulkBytes())
-	assert.Must(t, string(resp.Value) == "")
+	assert.Must(t, resp.Value == nil)
 
 	resp = proxyCall(t, c, "CLIENT", "LIST", "TYPE", "master")
 	assert.Must(t, resp.IsBulkBytes())

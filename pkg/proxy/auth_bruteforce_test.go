@@ -170,6 +170,80 @@ func TestAuthBruteforceGuardCleansExpiredBeforeInsert(t *testing.T) {
 	}
 }
 
+func TestAuthBruteforceEvictsOldestUnlocked(t *testing.T) {
+	cfg := newAuthBruteforceTestConfig()
+	cfg.SessionAuthBruteforceLockDuration.Set(time.Minute)
+	g := newAuthBruteforceGuard(cfg)
+	g.maxTrackedIPs = 3
+	now := time.Now()
+	fail := func(ip string, offset int) bool {
+		return g.RecordAuthFailure(ip, false, now.Add(time.Duration(offset)*time.Second))
+	}
+	const a, b, c, d = "10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"
+	fail(a, 0)
+	fail(a, 1)
+	fail(a, 2)
+	fail(b, 3)
+	fail(c, 4)
+	fail(b, 5)
+	fail(d, 6)
+	if !g.BeforeAuth(a, false, now.Add(7*time.Second)) || g.records[c] != nil || !fail(b, 7) {
+		t.Fatal("应保留已锁定和最近更新的记录")
+	}
+	fail(d, 8)
+	fail(d, 9)
+	if fail(c, 10) || g.records[c] != nil || g.Stats().LockedIPs != 3 {
+		t.Fatal("全锁定时不应挤出已有记录")
+	}
+	fail(c, 63)
+	if stats := g.Stats(); stats.Unlocks != 1 || stats.LockedIPs != 2 || stats.TrackedIPs != 3 {
+		t.Fatalf("应仅清理最早到期的一条锁定记录: %+v", stats)
+	}
+	g.RecordAuthSuccess(c)
+	if g.Stats().TrackedIPs != 2 {
+		t.Fatal("成功认证没有清理记录")
+	}
+}
+
+func TestAuthBruteforceBoundedExpiry(t *testing.T) {
+	g := newAuthBruteforceGuard(newAuthBruteforceTestConfig())
+	now := time.Now()
+	const n = authBruteforceExpiryBatch * 4
+	var ip string
+	for i := range n {
+		ip = fmt.Sprintf("10.0.0.%d", i)
+		g.RecordAuthFailure(ip, false, now.Add(time.Duration(i)))
+	}
+	// 全部到期时仅批量清理前几条，但当前 IP 仍须立即重新计数。
+	g.RecordAuthFailure(ip, false, now.Add(time.Second))
+	if len(g.records) != n-authBruteforceExpiryBatch || g.records[ip].failures != 1 {
+		t.Fatalf("过期处理有误: records=%d current=%+v", len(g.records), g.records[ip])
+	}
+	if len(g.pending) != len(g.records) || len(g.locked) != 0 {
+		t.Fatal("过期索引与来源表不一致")
+	}
+}
+
+func BenchmarkAuthBruteforceNewSource(b *testing.B) {
+	cfg := newAuthBruteforceTestConfig()
+	cfg.SessionAuthBruteforceLockDuration.Set(time.Hour)
+	g := newAuthBruteforceGuard(cfg)
+	now := time.Now()
+	ips := make([]string, g.maxTrackedIPs+1)
+	for i := range ips {
+		ips[i] = fmt.Sprintf("10.0.%d.%d:1234", i/256, i%256)
+		if i < g.maxTrackedIPs {
+			g.RecordAuthFailure(ips[i], false, now.Add(time.Duration(i)))
+		}
+	}
+	i := g.maxTrackedIPs
+	b.ReportAllocs()
+	for b.Loop() {
+		g.RecordAuthFailure(ips[i%len(ips)], false, now.Add(time.Duration(i)))
+		i++
+	}
+}
+
 func TestSessionAuthBruteforceDefaultDisabledKeepsAuthErrors(t *testing.T) {
 	config := newProxyConfig()
 	config.SessionAuth = "secret"

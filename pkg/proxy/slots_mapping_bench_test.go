@@ -112,10 +112,11 @@ func BenchmarkSlotMappingHandlerCached(b *testing.B) {
 	router := newSlotMappingTestRouter(b)
 	session := &Session{config: router.config}
 	multi := redisMultiBulk("SLOTSMAPPING")
-	if r := (&Request{Multi: multi, Batch: &sync.WaitGroup{}}); session.handleRequest(r, router) != nil {
+	warmup := &Request{Multi: multi, Batch: &sync.WaitGroup{}}
+	if session.handleRequest(warmup, router) != nil {
 		b.Fatal("warm-up failed")
 	}
-	raw := router.slotsMappingCachedRaw(router.slotsMappingResponse().resp)
+	raw := warmup.slotsMappingCachedRaw(warmup.Resp)
 	if len(raw) == 0 {
 		b.Fatal("cache built without pre-encoded bytes")
 	}
@@ -127,7 +128,7 @@ func BenchmarkSlotMappingHandlerCached(b *testing.B) {
 		if err := session.handleRequest(r, router); err != nil {
 			b.Fatal(err)
 		}
-		raw := router.slotsMappingCachedRaw(r.Resp)
+		raw := r.slotsMappingCachedRaw(r.Resp)
 		if raw == nil {
 			b.Fatal("cached reply lost its pre-encoded bytes")
 		}

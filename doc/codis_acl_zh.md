@@ -70,7 +70,12 @@ proxy 不实现 Redis ACL 规则解释器，授权判断分两路：
 | 路径 | 连接身份 | 授权方式 |
 | --- | --- | --- |
 | 稳定 slot 普通客户端命令 | user pool，key 为 `addr + db + username + credential hash + revision` | Redis 后端按该用户 ACL 执行期判断。 |
-| 本地 proxy 命令（`SELECT`、`CLIENT LIST`、`CLUSTER NODES`、`SLOTSMAPPING` 等）与迁移包装 | 本地处理；迁移包装使用 service pool | 先对原始命令执行 `ACL DRYRUN <username> <command> <args...>`，通过后本地返回或用服务身份执行包装命令。 |
+| 未绑定 db 的 `SELECT`、`CLIENT LIST`、`CLIENT INFO`、`CLUSTER NODES` 与迁移包装 | service pool | 对原始命令执行 `ACL DRYRUN <username> <command> <args...>`，通过后本地返回或用服务身份执行包装命令。 |
+| `SLOTSMAPPING [slot]` | service pool | Valkey 未注册此 Proxy 专属命令。两种形式均用 `ACL DRYRUN <username> CLUSTER SLOTS` 检查拓扑读取权限，通过后由 Proxy 返回真实的 Codis 路由。 |
+
+**升级时请核对拓扑权限。** 已拥有 `CLUSTER SLOTS` 权限的用户可以通过 `SLOTSMAPPING` 看到后端和迁移源地址。最小授权为 `+cluster|slots`。若用户通过 `+@all` 等规则获得该权限，可在授权规则后追加 `-cluster|slots` 撤销。此检查独立于 `cluster_nodes_compat`，客户端仍不能通过 Proxy 执行 `CLUSTER SLOTS`。
+
+无 key 的本地权限检查轮转选择主库，跳过锁定的 slot，优先选择稳定且队列未满的后端。收到拒绝后直接返回，不会换节点重试。Valkey 9.2.1 的 `ACL DRYRUN` 拒绝原因以 bulk string 返回，Proxy 将其转为单行 `NOPERM` 错误。只有 `+OK` 放行。
 
 hot key cache 命中前同样先做 `ACL DRYRUN`，未授权用户不能从 proxy 本地缓存读到 value。业务用户不需要 `SLOTSMGRT*`、`SLOTSRESTORE*`、`ACL SETUSER`、`CONFIG` 等内部权限，但需要拥有被执行的原始命令权限。
 
@@ -143,7 +148,7 @@ Forced DB 是 proxy 的路由属性，不会渲染进 Redis `ACL SETUSER`；迁�
 - ACL 允许不会扩大 proxy 的命令边界：原本不支持的命令、`CONFIG` / `SUBSCRIBE` / `MONITOR` 等危险命令仍按既有规则拒绝。
 - 普通客户端不能通过 proxy 执行 ACL 管理命令；ACL 管理只走 dashboard/topom、`codis-admin` 和 FE。
 - 不在 coordinator、日志、stats、API 响应或 FE 中保存或回显客户端明文密码，只保存 SHA-256 hash。
-- ACL 只面向 Redis 8 backend；`codis_acl_enabled=false` 时保留旧 `session_auth` 与 `product_auth` 语义。
+- 当前后端为 Valkey 9.2.1。`codis_acl_enabled=false` 时保留旧 `session_auth` 与 `product_auth` 语义。
 - 同一 product 由持有拓扑锁的 dashboard 管理。ACL 更新依次写入 Redis、coordinator，再下发 proxy，各阶段可能分别失败。
 - 直连 Redis Server 手工执行 `ACL SETUSER` 会在下一次 topom 同步时被覆盖。proxy 管理面的下发模式与 [Codis Proxy QPS 限流](proxy_qps_rate_limit_zh.md) 类似：coordinator 保存目标状态，topom 负责 fan-out 和重放。
 

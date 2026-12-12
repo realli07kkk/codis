@@ -53,8 +53,55 @@ func TestSlotsMappingCachedBytesMatchLegacy(t *testing.T) {
 	if r.Resp != entry.resp {
 		t.Fatal("no-argument SLOTSMAPPING did not reuse the cached response object")
 	}
-	if raw := router.slotsMappingCachedRaw(r.Resp); !bytes.Equal(raw, want) {
+	if raw := r.slotsMappingCachedRaw(r.Resp); !bytes.Equal(raw, want) {
 		t.Fatalf("raw path bytes differ from legacy encoding (len raw=%d legacy=%d)", len(raw), len(want))
+	}
+}
+
+func TestSlotsMappingConcurrentMiss(t *testing.T) {
+	d := newSlotMappingTestRouter(t)
+	d.slotsMappingResponse()
+	const n = 16
+	entries := make(chan *slotsMappingCacheEntry, n)
+	var ready sync.WaitGroup
+	ready.Add(n)
+	// 模拟拓扑写锁尚未释放时多个读请求同时发现缓存失效。
+	d.mu.Lock()
+	d.bumpTopoVersion()
+	for range n {
+		go func() {
+			ready.Done()
+			entries <- d.slotsMappingResponse()
+		}()
+	}
+	ready.Wait()
+	d.mu.Unlock()
+	first := <-entries
+	for range n - 1 {
+		if got := <-entries; got != first {
+			t.Errorf("同一拓扑版本重复构建: %p != %p", got, first)
+		}
+	}
+}
+
+func TestSlotsMappingPinnedUntilWrite(t *testing.T) {
+	d := newSlotMappingTestRouter(t)
+	s := &Session{config: d.config}
+	r := &Request{Multi: redisMultiBulk("SLOTSMAPPING"), Batch: new(sync.WaitGroup)}
+	if err := s.handleRequest(r, d); err != nil {
+		t.Fatal(err)
+	}
+	old := d.slotsMappingResponse()
+	if err := d.FillSlot(&models.Slot{Id: 0, BackendAddr: "127.0.0.1:49000"}); err != nil {
+		t.Fatal(err)
+	}
+	next := d.slotsMappingResponse()
+	job := &slowJob{rt: &reactor{router: d}, req: r}
+	if raw := job.encode(r.Resp); len(raw) == 0 || &raw[0] != &old.rawBytes[0] {
+		t.Fatal("拓扑更新后，已受理请求丢失了原快照的预编码字节")
+	}
+	if raw := job.encode(next.resp); !bytes.Equal(raw, next.rawBytes) {
+		t.Fatal("误用了其他响应的预编码字节")
 	}
 }
 

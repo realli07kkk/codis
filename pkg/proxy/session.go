@@ -45,6 +45,16 @@ type Session struct {
 	// setLastOpStr); nil means no command has been recorded yet.
 	lastOp atomic.Pointer[string]
 
+	clientAddr struct {
+		once          sync.Once
+		remote, local string
+	}
+	localReplies struct {
+		sync.Mutex
+		pending int
+		drained *sync.Cond
+	}
+
 	database atomic.Int32
 
 	// seedBase is the random per-session offset of the request rotation seed
@@ -152,6 +162,12 @@ func (s *Session) CloseWithError(err error) error {
 	})
 	s.clearACLIdentity()
 	s.broken.Set(true)
+	// writer 退出时会等待 reader 关闭队列，先唤醒因大回复暂停的 reader。
+	s.localReplies.Lock()
+	if s.localReplies.drained != nil {
+		s.localReplies.drained.Signal()
+	}
+	s.localReplies.Unlock()
 	return s.Conn.Close()
 }
 
@@ -336,12 +352,59 @@ func (s *Session) loopReader(tasks *RequestChan, d *Router) (err error) {
 			if breakOnFailure {
 				return err
 			}
-		} else if !tasks.PushBackTracked(r) {
+		} else if !s.enqueueResponse(tasks, r) {
 			s.abandonRequest(r)
 			return errSessionClosed
 		}
 	}
 	return nil
+}
+
+func (c *Config) sessionWriteHighWater() int {
+	return max(256<<10, c.SessionSendBufsize.AsInt()*2)
+}
+
+// 只计入 reader 已经生成的本地大回复。转发请求的 Resp 由后端异步
+// 填写，不能在 reader 中读取。CLIENT 按实际保留的缓冲区容量计费。
+func (r *Request) localReplyBytes() int {
+	if r.mirrorRouted {
+		return 0
+	}
+	if r.slotsMapping != nil {
+		return len(r.slotsMapping.rawBytes)
+	}
+	switch r.OpStr {
+	case "CLIENT", "CLUSTER", "ACL":
+		if r.Resp != nil && r.Resp.IsBulkBytes() {
+			return cap(r.Resp.Value)
+		}
+	}
+	return 0
+}
+
+func (s *Session) enqueueResponse(tasks *RequestChan, r *Request) bool {
+	n := r.localReplyBytes()
+	if n == 0 {
+		return tasks.PushBackTracked(r)
+	}
+	b := &s.localReplies
+	b.Lock()
+	defer b.Unlock()
+	if s.broken.IsTrue() || !tasks.PushBackTracked(r) {
+		return false
+	}
+	// 先入队再暂停，保证超过高水位的单条回复也能由 writer 消费。
+	b.pending += n
+	high := s.config.sessionWriteHighWater()
+	if b.pending >= high {
+		if b.drained == nil {
+			b.drained = sync.NewCond(&b.Mutex)
+		}
+		for b.pending > high/2 && !s.broken.IsTrue() {
+			b.drained.Wait()
+		}
+	}
+	return true
 }
 
 func (s *Session) loopWriter(tasks *RequestChan, d *Router) (err error) {
@@ -389,9 +452,23 @@ func (s *Session) loopWriter(tasks *RequestChan, d *Router) (err error) {
 				}
 				return e
 			}
+			size := r.localReplyBytes()
 			releaseRequest(r)
+			if size > 0 {
+				s.localReplyWritten(size)
+			}
 		}
 	}
+}
+
+func (s *Session) localReplyWritten(size int) {
+	b := &s.localReplies
+	b.Lock()
+	b.pending -= size
+	if b.drained != nil && b.pending <= s.config.sessionWriteHighWater()/2 {
+		b.drained.Signal()
+	}
+	b.Unlock()
 }
 
 // abandonRequest gives up on a request the session writer will never read. The
@@ -437,7 +514,7 @@ func (s *Session) writeResponse(r *Request, d *Router, p *redis.FlushEncoder, ta
 		d.mirrorResponded(r, resp)
 	}
 	fflush := isLast && tasks.IsEmpty()
-	if raw := d.slotsMappingCachedRaw(resp); raw != nil {
+	if raw := r.slotsMappingCachedRaw(resp); raw != nil {
 		// The no-argument SLOTSMAPPING reply already has its complete
 		// pre-encoded RESP2 bytes. Flush anything buffered for this client
 		// first so wire order is preserved, then write the bytes without
@@ -1350,10 +1427,8 @@ func (s *Session) handleRequestSlotsMapping(r *Request, d *Router) error {
 		return nil
 	}
 	if nblks == 0 {
-		// Served from a version-guarded cache: the *redis.Resp tree is shared
-		// read-only and its matching pre-encoded bytes travel to loopWriter via
-		// slotsMappingCachedRaw.
-		r.Resp = d.slotsMappingResponse().resp
+		r.slotsMapping = d.slotsMappingResponse()
+		r.Resp = r.slotsMapping.resp
 		return nil
 	}
 	switch slot, err := redis.Btoi64(r.Multi[1].Value); {

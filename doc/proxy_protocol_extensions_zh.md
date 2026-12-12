@@ -1,6 +1,6 @@
 # Codis Proxy 协议扩展
 
-Codis Proxy 以普通 Redis 协议面向客户端，除常规 key 路由外还在协议层提供了三类兼容/扩展行为：proxy 本地的 `CLIENT LIST`、可选的伪 `CLUSTER NODES` 节点清单，以及 Redis 8 Stream 命令的受控路由子集。它们都由 `Session.handleRequest` 在默认后端转发之前分流：`CLIENT LIST` 与 Stream 路由默认生效，`CLUSTER NODES` 需要显式配置才开启。
+Codis Proxy 通过 `Session.handleRequest` 分流连接查询、slot 路由查询、可选的 `CLUSTER NODES` 兼容输出以及 Stream 命令。启用 Codis ACL 后，本地查询仍需通过[权限检查](codis_acl_zh.md#架构与数据流)。
 
 ## CLIENT LIST
 
@@ -13,7 +13,7 @@ Codis Proxy 以普通 Redis 协议面向客户端，除常规 key 路由外还�
 | `CLIENT INFO` | 返回当前 session 的一行信息，包括实际的 `db`。镜像握手用它验证目标 DB |
 | `CLIENT LIST` | 返回全部活动 session，按 `id` 升序 |
 | `CLIENT LIST TYPE normal` | 等价于 `CLIENT LIST` |
-| `CLIENT LIST TYPE master` / `replica` / `pubsub` | 返回空 bulk string：proxy 不把这些角色暴露为客户端 session |
+| `CLIENT LIST TYPE master` / `replica` / `pubsub` | 没有匹配的 session，沿用 RESP2 null bulk（`$-1`） |
 | `CLIENT LIST TYPE <unknown>` | `ERR Unknown client type '<type>'` |
 | `CLIENT LIST ID <id> [id ...]` | 只返回 id 命中的 session，不存在的 id 被忽略；非数字返回 `ERR Invalid client ID` |
 | 其他参数组合 | `ERR syntax error` |
@@ -44,6 +44,15 @@ Codis Proxy 以普通 Redis 协议面向客户端，除常规 key 路由外还�
 - 不聚合 dashboard/topom 中所有 proxy 的连接；查看其他 proxy 的连接必须连到那个 proxy。
 - 数据来自 `clientSessionRegistry`：`Session.Start` 调 `register` 并同时执行 `proxy_max_clients` 上限判断，writer 退出时 `unregister`；`snapshot` 在短锁内复制 session 指针，释放锁后再格式化。
 - 该 registry 同时是 `SessionsAlive()` 的权威来源，只在单 proxy 进程内存在，不写入 coordinator、不跨 proxy 同步。
+
+全量查询在锁外按 ID 排序连接指针，只缓存每个连接的地址字符串。时间、DB、用户和最近命令在每次查询时读取。只需要当前连接时可用 `CLIENT INFO`，已知连接 ID 时可用 `CLIENT LIST ID ...`。
+
+默认 `legacy` 引擎对 `CLIENT`、`CLUSTER`、`ACL WHOAMI` 的本地 bulk 回复和无参 `SLOTSMAPPING` 的预编码回复累计待写字节。单连接达到 `max(256 KiB, 2 × session_send_bufsize)` 后暂停读取下一条命令，降至一半或以下时恢复。触发暂停的回复仍会完整入队，因此单条大回复可能超过该阈值。`session_max_pipeline` 仍限制排队条数。实验性 `reactor` 使用同样的水位控制待写字节，暂停期间也停止处理输入缓冲区里的后续命令。
+
+## Slot 和后端查询
+
+- `SLOTSMAPPING` 返回全部 1,024 个 slot，`SLOTSMAPPING <slot>` 只返回指定 slot。并发全量查询共享同一拓扑版本的重建结果。已受理的查询保留自己的快照，后续拓扑更新不会改变该次回复。启用 ACL 时两种形式都需要 `CLUSTER SLOTS` 权限。
+- `PING <backend-addr> [message]`、`INFO <backend-addr> [section ...]` 和 `SLOTSINFO <backend-addr>` 只接受路由表中已知的地址。Proxy 移除地址参数后，将命令排入指定后端及当前 DB 的连接队列。首次请求会等待建连。队列满时不占用全局路由锁，期间若后端连接关闭，请求可收到连接重置错误。
 
 ## CLUSTER NODES
 

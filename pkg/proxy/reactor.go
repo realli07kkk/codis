@@ -59,8 +59,6 @@ const (
 	// is deliberately finite so a saturated pool rejects a job instead of
 	// blocking the event-loop thread that submitted it.
 	reactorSlowQueue = 65536
-	// reactorDefaultWriteHighWater is the minimum send-buffer high-water mark.
-	reactorDefaultWriteHighWater = 256 * 1024
 )
 
 var (
@@ -997,7 +995,7 @@ func newReactorClient(rt *reactor, sess *Session, conn *reactorConn) *reactorCli
 	cfg := rt.config
 	ringMax := max(1, cfg.SessionMaxPipeline)
 	ringCap := nextPowerOfTwo(ringMax)
-	high := max(reactorDefaultWriteHighWater, cfg.SessionSendBufsize.AsInt()*2)
+	high := cfg.sessionWriteHighWater()
 	c := &reactorClient{
 		rt: rt, session: sess, conn: conn,
 		orderIdx:       -1,

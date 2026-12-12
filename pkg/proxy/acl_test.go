@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/CodisLabs/codis/pkg/models"
 	"github.com/CodisLabs/codis/pkg/proxy/redis/redistest"
@@ -362,6 +363,114 @@ func TestACLLocalCommandDryRunDenied(x *testing.T) {
 	assert.Must(x, resp.IsError())
 	assert.Must(x, strings.HasPrefix(string(resp.Value), "NOPERM"))
 	assert.Must(x, commandExists(backend.Commands(), []string{"ACL", "DRYRUN", "app_ro", "CLIENT", "LIST"}))
+}
+
+func TestACLLocalTopologyAndBulkDenial(t *testing.T) {
+	cfg := newProxyConfig()
+	cfg.CodisACLEnabled = true
+	backend := redistest.NewServer(t, func(args []string) *redistest.Resp {
+		if reflect.DeepEqual(args, []string{"ACL", "DRYRUN", "reader", "CLUSTER", "SLOTS"}) {
+			return redistest.OK()
+		}
+		if len(args) >= 4 && args[0] == "ACL" && args[1] == "DRYRUN" {
+			if args[3] == "SLOTSMAPPING" {
+				return redistest.Error("ERR Command 'SLOTSMAPPING' not found")
+			}
+			// Valkey 9.2.1 使用 bulk string 传递 DRYRUN 的拒绝原因。
+			return redistest.Bulk("User has no permissions\r\nto run this command")
+		}
+		return redistest.Error("ERR unexpected command")
+	})
+	p, addr := openStartedProxy(t, cfg)
+	defer p.Close()
+	if err := p.SetACL(&models.ACL{Enabled: true, Revision: 1, Users: []*models.ACLUser{
+		{Name: "reader", Enabled: true, Rules: []string{"nopass", "+cluster|slots"}},
+		{Name: "other", Enabled: true, Rules: []string{"nopass", "+get"}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	fillProxySlotForKey(t, p, []byte("a"), backend.Addr())
+	c := dialProxy(t, addr)
+	defer c.Close()
+	for _, user := range []string{"reader", "other"} {
+		if !proxyCall(t, c, "AUTH", user, "test").IsString() {
+			t.Fatal("AUTH failed")
+		}
+		for _, cmd := range [][]string{{"SLOTSMAPPING"}, {"SLOTSMAPPING", "0"}, {"CLIENT", "LIST"}, {"SELECT", "1"}} {
+			resp := proxyCall(t, c, cmd...)
+			if user == "reader" && cmd[0] == "SLOTSMAPPING" {
+				if !resp.IsArray() {
+					t.Errorf("%s %v 未返回路由表: %q", user, cmd, resp.Value)
+				}
+			} else if !resp.IsError() || !strings.HasPrefix(string(resp.Value), "NOPERM ") || strings.ContainsAny(string(resp.Value), "\r\n") {
+				t.Errorf("%s %v 应返回单行 NOPERM，实际为 %q", user, cmd, resp.Value)
+			}
+		}
+	}
+	if backend.CountCommand("ACL") != 8 || backend.CountCommand("CLUSTER") != 0 {
+		t.Fatalf("授权探测次数或命令错误: %v", backend.Commands())
+	}
+}
+
+func TestACLLocalProbeSkipsLockedAndRotates(t *testing.T) {
+	d := NewRouter(newProxyConfig())
+	defer d.Close()
+	a := redistest.NewServer(t, nil)
+	b := redistest.NewServer(t, nil)
+	if err := d.FillSlots([]*models.Slot{
+		{Id: 0, BackendAddr: a.Addr(), Locked: true},
+		{Id: 1, BackendAddr: b.Addr()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	probe := func() error {
+		return d.aclDryRunLocal(&Request{Multi: redisMultiBulk("CLIENT", "INFO"), ACLIdentity: &SessionACLIdentity{Username: "reader"}})
+	}
+	done := make(chan error, 1)
+	go func() { done <- probe() }()
+	select {
+	case err := <-done:
+		if err != nil || b.CountCommand("ACL") != 1 {
+			t.Fatalf("未选中活动 slot: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("本地命令被锁定的 slot 阻塞")
+	}
+	if err := d.FillSlot(&models.Slot{Id: 0, BackendAddr: a.Addr()}); err != nil {
+		t.Fatal(err)
+	}
+	for range 4 {
+		if err := probe(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if a.CountCommand("ACL") != 2 || b.CountCommand("ACL") != 3 {
+		t.Fatalf("探测未轮转: %v, %v", a.Commands(), b.Commands())
+	}
+}
+
+func TestACLLocalProbeSpreadsContiguousGroups(t *testing.T) {
+	d := NewRouter(newProxyConfig())
+	defer d.Close()
+	a, b := redistest.NewServer(t, nil), redistest.NewServer(t, nil)
+	for i := range MaxSlotNum {
+		addr := a.Addr()
+		if i >= MaxSlotNum/2 {
+			addr = b.Addr()
+		}
+		if err := d.FillSlot(&models.Slot{Id: i, BackendAddr: addr}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 4 {
+		r := &Request{Multi: redisMultiBulk("CLIENT", "INFO"), ACLIdentity: &SessionACLIdentity{Username: "reader"}}
+		if err := d.aclDryRunLocal(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if a.CountCommand("ACL") != 2 || b.CountCommand("ACL") != 2 {
+		t.Fatalf("连续分组的探测未分散: %v, %v", a.Commands(), b.Commands())
+	}
 }
 
 func TestACLSelectDryRunDenied(x *testing.T) {

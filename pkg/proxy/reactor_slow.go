@@ -234,7 +234,7 @@ func (j *slowJob) reply(sess *Session, r *Request) (*redis.Resp, redis.RespType,
 }
 
 func (j *slowJob) encode(resp *redis.Resp) []byte {
-	if raw := j.rt.router.slotsMappingCachedRaw(resp); raw != nil {
+	if raw := j.req.slotsMappingCachedRaw(resp); raw != nil {
 		return raw
 	}
 	out, _ := redis.EncodeToBytes(resp)

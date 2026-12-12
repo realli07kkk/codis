@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"container/heap"
 	"net"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 const (
 	authBruteforceLockedMessage = "ERR too many invalid AUTH attempts, try again later"
 	authBruteforceMaxTrackedIPs = 4096
+	authBruteforceExpiryBatch   = 8
 )
 
 type AuthBruteforceStats struct {
@@ -32,9 +34,35 @@ func (s AuthBruteforceStats) Visible() bool {
 }
 
 type authFailureRecord struct {
-	failures      int
-	lastFailureAt time.Time
-	lockedUntil   time.Time
+	ip       string
+	failures int
+	deadline time.Time
+	locked   bool
+	index    int
+}
+
+// 失败计数和锁定记录分别按到期时间排堆。所有记录的有效期相同，
+// 未锁定堆的堆顶也就是达到容量上限时最早失败的可淘汰来源。
+type authExpiryHeap []*authFailureRecord
+
+func (h authExpiryHeap) Len() int           { return len(h) }
+func (h authExpiryHeap) Less(i, j int) bool { return h[i].deadline.Before(h[j].deadline) }
+func (h authExpiryHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index, h[j].index = i, j
+}
+func (h *authExpiryHeap) Push(x any) {
+	r := x.(*authFailureRecord)
+	r.index = len(*h)
+	*h = append(*h, r)
+}
+func (h *authExpiryHeap) Pop() any {
+	last := len(*h) - 1
+	r := (*h)[last]
+	(*h)[last] = nil
+	*h = (*h)[:last]
+	r.index = -1
+	return r
 }
 
 type AuthBruteforceGuard struct {
@@ -45,8 +73,9 @@ type AuthBruteforceGuard struct {
 	lockDuration  time.Duration
 	maxTrackedIPs int
 
-	records map[string]*authFailureRecord
-	stats   AuthBruteforceStats
+	records         map[string]*authFailureRecord
+	pending, locked authExpiryHeap
+	stats           AuthBruteforceStats
 }
 
 func newAuthBruteforceGuard(config *Config) *AuthBruteforceGuard {
@@ -89,19 +118,15 @@ func (g *AuthBruteforceGuard) BeforeAuth(remoteAddr string, authorized bool, now
 		return false
 	}
 	g.mu.Lock()
-	defer g.mu.Unlock()
-
-	record := g.records[ip]
-	if record == nil {
-		return false
+	r := g.records[ip]
+	expired := g.expireRecordLocked(r, now)
+	locked := r != nil && r.locked && !expired
+	unlocked := expired && r.locked
+	g.mu.Unlock()
+	if unlocked {
+		log.Warnf("session auth brute-force unlocked ip=%s", ip)
 	}
-	if record.isLocked(now) {
-		return true
-	}
-	if g.expireRecordLocked(ip, record, now) {
-		return false
-	}
-	return false
+	return locked
 }
 
 func (g *AuthBruteforceGuard) RecordAuthFailure(remoteAddr string, authorized bool, now time.Time) bool {
@@ -113,34 +138,59 @@ func (g *AuthBruteforceGuard) RecordAuthFailure(remoteAddr string, authorized bo
 		log.Warnf("session auth brute-force skip untrackable remote addr=%q", remoteAddr)
 		return false
 	}
+
 	g.mu.Lock()
-	defer g.mu.Unlock()
-
-	record := g.records[ip]
-	if record != nil && record.isLocked(now) {
-		return true
-	}
-	if record == nil || g.expireRecordLocked(ip, record, now) {
-		if !g.ensureCapacityLocked(now) {
-			return false
+	// 每次只推进少量过期记录，避免集中到期让单次 AUTH 承担全表清理。
+	unlocked := g.expireLocked(now, authBruteforceExpiryBatch)
+	r := g.records[ip]
+	if g.expireRecordLocked(r, now) {
+		// 当前来源必须立即过期，不受上面的批次限制。
+		if r.locked {
+			unlocked = append(unlocked, ip)
 		}
-		record = &authFailureRecord{}
-		g.records[ip] = record
+		r = nil
 	}
-	if !record.lastFailureAt.IsZero() && now.Sub(record.lastFailureAt) >= g.lockDuration {
-		record.failures = 0
-	}
-
-	record.failures++
-	record.lastFailureAt = now
-	g.stats.Failures++
-	if record.failures >= g.maxFailures {
-		record.lockedUntil = now.Add(g.lockDuration)
-		g.stats.Locks++
-		log.Warnf("session auth brute-force locked ip=%s failures=%d until=%s", ip, record.failures, record.lockedUntil.Format(time.RFC3339))
+	if r != nil && r.locked {
+		g.mu.Unlock()
+		logAuthUnlocks(unlocked)
 		return true
 	}
-	return false
+	if r == nil {
+		if len(g.records) >= g.maxTrackedIPs {
+			if len(g.pending) == 0 {
+				g.mu.Unlock()
+				logAuthUnlocks(unlocked)
+				return false
+			}
+			g.removeLocked(g.pending[0])
+		}
+		r = &authFailureRecord{ip: ip, index: -1}
+		g.records[ip] = r
+	}
+
+	r.failures++
+	r.deadline = now.Add(g.lockDuration)
+	g.stats.Failures++
+	if r.failures >= g.maxFailures {
+		if r.index >= 0 {
+			heap.Remove(&g.pending, r.index)
+		}
+		r.locked = true
+		heap.Push(&g.locked, r)
+		g.stats.Locks++
+	} else if r.index < 0 {
+		heap.Push(&g.pending, r)
+	} else {
+		heap.Fix(&g.pending, r.index)
+	}
+	locked, failures, deadline := r.locked, r.failures, r.deadline
+	g.mu.Unlock()
+
+	logAuthUnlocks(unlocked)
+	if locked {
+		log.Warnf("session auth brute-force locked ip=%s failures=%d until=%s", ip, failures, deadline.Format(time.RFC3339))
+	}
+	return locked
 }
 
 func (g *AuthBruteforceGuard) RecordAuthSuccess(remoteAddr string) {
@@ -152,82 +202,64 @@ func (g *AuthBruteforceGuard) RecordAuthSuccess(remoteAddr string) {
 		return
 	}
 	g.mu.Lock()
-	defer g.mu.Unlock()
-	delete(g.records, ip)
+	if r := g.records[ip]; r != nil {
+		g.removeLocked(r)
+	}
+	g.mu.Unlock()
 }
 
 func (g *AuthBruteforceGuard) Stats() AuthBruteforceStats {
 	if g == nil {
 		return AuthBruteforceStats{}
 	}
-	now := time.Now()
 	g.mu.Lock()
-	defer g.mu.Unlock()
-
-	for ip, record := range g.records {
-		g.expireRecordLocked(ip, record, now)
-	}
+	unlocked := g.expireLocked(time.Now(), len(g.records))
 	stats := g.stats
 	stats.TrackedIPs = len(g.records)
-	for _, record := range g.records {
-		if record.isLocked(now) {
-			stats.LockedIPs++
-		}
-	}
+	stats.LockedIPs = len(g.locked)
+	g.mu.Unlock()
+	logAuthUnlocks(unlocked)
 	return stats
 }
 
-func (g *AuthBruteforceGuard) ensureCapacityLocked(now time.Time) bool {
-	g.cleanupExpiredLocked(now)
-	if len(g.records) < g.maxTrackedIPs {
-		return true
+func (g *AuthBruteforceGuard) removeLocked(r *authFailureRecord) {
+	if r.locked {
+		heap.Remove(&g.locked, r.index)
+	} else {
+		heap.Remove(&g.pending, r.index)
 	}
-	var (
-		evictIP string
-		evictAt time.Time
-	)
-	for ip, record := range g.records {
-		if record.isLocked(now) {
-			continue
-		}
-		if evictIP == "" || record.lastFailureAt.Before(evictAt) {
-			evictIP = ip
-			evictAt = record.lastFailureAt
-		}
-	}
-	if evictIP == "" {
+	delete(g.records, r.ip)
+}
+
+func (g *AuthBruteforceGuard) expireRecordLocked(r *authFailureRecord, now time.Time) bool {
+	if r == nil || now.Before(r.deadline) {
 		return false
 	}
-	delete(g.records, evictIP)
+	g.removeLocked(r)
+	if r.locked {
+		g.stats.Unlocks++
+	}
 	return true
 }
 
-func (g *AuthBruteforceGuard) cleanupExpiredLocked(now time.Time) {
-	for ip, record := range g.records {
-		g.expireRecordLocked(ip, record, now)
-	}
-}
-
-func (r *authFailureRecord) isLocked(now time.Time) bool {
-	return !r.lockedUntil.IsZero() && now.Before(r.lockedUntil)
-}
-
-func (g *AuthBruteforceGuard) expireRecordLocked(ip string, record *authFailureRecord, now time.Time) bool {
-	if record == nil {
-		return false
-	}
-	if !record.lockedUntil.IsZero() {
-		if now.Before(record.lockedUntil) {
-			return false
+func (g *AuthBruteforceGuard) expireLocked(now time.Time, limit int) (unlocked []string) {
+	for _, h := range []*authExpiryHeap{&g.locked, &g.pending} {
+		for limit > 0 && len(*h) != 0 {
+			r := (*h)[0]
+			if !g.expireRecordLocked(r, now) {
+				break
+			}
+			if r.locked {
+				unlocked = append(unlocked, r.ip)
+			}
+			limit--
 		}
-		delete(g.records, ip)
-		g.stats.Unlocks++
+	}
+	return unlocked
+}
+
+func logAuthUnlocks(ips []string) {
+	for _, ip := range ips {
 		log.Warnf("session auth brute-force unlocked ip=%s", ip)
-		return true
 	}
-	if !record.lastFailureAt.IsZero() && now.Sub(record.lastFailureAt) >= g.lockDuration {
-		delete(g.records, ip)
-		return true
-	}
-	return false
 }

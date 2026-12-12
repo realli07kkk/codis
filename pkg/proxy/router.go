@@ -48,13 +48,15 @@ type Router struct {
 	// same critical section. See slotsMappingResponse / buildSlotsMapping.
 	topoVersion       atomic.Uint64
 	slotsMappingCache atomic.Pointer[slotsMappingCacheEntry]
+	slotsMappingBuild sync.Mutex
 
 	hotKeyCacheBroadcast *hotKeyCacheBroadcastReporter
 	clusterNodes         *clusterNodesProvider
 	qpsLimiter           *QPSLimiter
 	mirror               *mirrorSink
 	acl                  struct {
-		snapshot atomic.Pointer[ACLSnapshot]
+		snapshot  atomic.Pointer[ACLSnapshot]
+		nextProbe atomic.Uint32
 	}
 
 	config *Config
@@ -172,23 +174,14 @@ func (s *Router) slotsMappingResponse() *slotsMappingCacheEntry {
 	if e := s.slotsMappingCache.Load(); e != nil {
 		return e
 	}
+	// 只串行化未命中的重建。等待者复用已发布的同版本结果，
+	// 拓扑写入无需获取此锁，仍由 buildSlotsMapping 校验版本。
+	s.slotsMappingBuild.Lock()
+	defer s.slotsMappingBuild.Unlock()
+	if e := s.slotsMappingCache.Load(); e != nil {
+		return e
+	}
 	return s.buildSlotsMapping()
-}
-
-// slotsMappingCachedRaw returns the pre-encoded bytes only when resp is exactly
-// the object published in the current cache entry. Pointer identity is what
-// ties the bytes to the tree: a reply built by a concurrent rebuild that was
-// not published, or one served before an invalidation, simply falls back to the
-// regular encoder.
-func (s *Router) slotsMappingCachedRaw(resp *proxyredis.Resp) []byte {
-	if s == nil || resp == nil || resp.Type != proxyredis.TypeArray || len(resp.Array) != MaxSlotNum {
-		return nil
-	}
-	e := s.slotsMappingCache.Load()
-	if e == nil || e.resp != resp {
-		return nil
-	}
-	return e.rawBytes
 }
 
 func (s *Router) buildSlotsMapping() *slotsMappingCacheEntry {
@@ -683,35 +676,33 @@ func (s *Router) dispatchSlot(r *Request, id int) error {
 }
 
 func (s *Router) dispatchAddr(r *Request, addr string) bool {
+	bc := s.backendByAddr(r, addr)
+	if bc == nil {
+		return false
+	}
+	// 队列满时不能持有拓扑锁。选址后若连接被移除，PushBack 与 Close
+	// 的生命周期协议会以 ErrBackendConnReset 完成请求并唤醒等待者。
+	bc.PushBack(r)
+	r.mirrorRouted = true
+	return true
+}
+
+func (s *Router) backendByAddr(r *Request, addr string) *BackendConn {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if pool := s.pool.primary.Get(addr); pool != nil {
-		if r.ACLIdentity != nil {
-			if bc := s.userBackendConn(addr, r.Database, r.Seed16(), false, r.ACLIdentity, true); bc != nil {
-				bc.PushBack(r)
-				r.mirrorRouted = true
-				return true
-			}
-		} else if bc := pool.BackendConn(r.Database, r.Seed16(), false); bc != nil {
-			bc.PushBack(r)
-			r.mirrorRouted = true
-			return true
-		}
+	shared := s.pool.primary.Get(addr)
+	replica := shared == nil
+	if replica {
+		shared = s.pool.replica.Get(addr)
 	}
-	if pool := s.pool.replica.Get(addr); pool != nil {
-		if r.ACLIdentity != nil {
-			if bc := s.userBackendConn(addr, r.Database, r.Seed16(), true, r.ACLIdentity, true); bc != nil {
-				bc.PushBack(r)
-				r.mirrorRouted = true
-				return true
-			}
-		} else if bc := pool.BackendConn(r.Database, r.Seed16(), false); bc != nil {
-			bc.PushBack(r)
-			r.mirrorRouted = true
-			return true
-		}
+	if shared == nil {
+		return nil
 	}
-	return false
+	if r.ACLIdentity != nil {
+		return s.userBackendConn(addr, r.Database, r.Seed16(), replica, r.ACLIdentity, true)
+	}
+	// 指定地址时没有其他候选。允许首次请求排队等待该 DB 的惰性建连。
+	return shared.BackendConn(r.Database, r.Seed16(), true)
 }
 
 func (s *Router) fillSlot(m *models.Slot, switched bool, method forwardMethod) {

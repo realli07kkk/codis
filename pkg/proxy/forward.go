@@ -5,6 +5,7 @@ package proxy
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/CodisLabs/codis/pkg/models"
@@ -468,6 +469,7 @@ func (d *forwardHelper) aclDryRunOnBackend(bc *sharedBackendConn, database int32
 
 	bc.BackendConn(database, seed, true).PushBack(m)
 	m.Batch.Wait()
+	defer releaseRequest(m)
 
 	if err := m.Err; err != nil {
 		return nil, err
@@ -477,9 +479,14 @@ func (d *forwardHelper) aclDryRunOnBackend(bc *sharedBackendConn, database int32
 		return nil, ErrRespIsRequired
 	case resp.IsError():
 		return resp, nil
-	case resp.IsString():
+	case resp.IsBulkBytes():
+		// Valkey 将拒绝原因编码成 bulk string。转换成单行 RESP2 错误，
+		// 不允许原因中的换行符改变客户端读到的帧边界。
+		reason := strings.ReplaceAll(strings.ReplaceAll(string(resp.Value), "\r", " "), "\n", " ")
+		return redis.NewErrorf("NOPERM %s", reason), nil
+	case resp.IsString() && string(resp.Value) == "OK":
 		return nil, nil
 	default:
-		return nil, fmt.Errorf("bad acl dryrun resp: should be string, but got %s", resp.Type)
+		return nil, fmt.Errorf("bad acl dryrun resp: expected OK, got %s", resp.Type)
 	}
 }

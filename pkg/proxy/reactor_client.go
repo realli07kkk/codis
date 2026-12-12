@@ -58,7 +58,8 @@ func (rt *reactor) processClientInput(c *reactorClient) {
 	sess := c.session
 	d := rt.router
 	dispatched := 0
-	for !c.closed && !c.closing && !c.slowInFlight {
+	// 慢路径完成后也会直接处理已缓存的命令，不能只依赖 EPOLLIN 暂停。
+	for !c.closed && !c.closing && !c.slowInFlight && !c.writePaused {
 		if c.count >= c.ringMax {
 			break
 		}

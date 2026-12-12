@@ -4,10 +4,9 @@
 package proxy
 
 import (
-	"bytes"
 	"cmp"
-	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -85,7 +84,7 @@ func (r *clientSessionRegistry) clearACLAuthorization(config *Config) {
 
 // Caller must not hold the registry lock while reading entries.
 // snapshot releases the registry lock before reading each session's fields.
-func (r *clientSessionRegistry) snapshot(now time.Time) []clientListEntry {
+func (r *clientSessionRegistry) snapshot() []*Session {
 	r.RLock()
 	sessions := make([]*Session, 0, len(r.sessions))
 	for _, s := range r.sessions {
@@ -93,19 +92,15 @@ func (r *clientSessionRegistry) snapshot(now time.Time) []clientListEntry {
 	}
 	r.RUnlock()
 
-	entries := make([]clientListEntry, 0, len(sessions))
-	for _, s := range sessions {
-		entries = append(entries, s.clientListEntry(now))
-	}
-	slices.SortFunc(entries, func(a, b clientListEntry) int {
-		return cmp.Compare(a.ID, b.ID)
+	slices.SortFunc(sessions, func(a, b *Session) int {
+		return cmp.Compare(a.Id, b.Id)
 	})
-	return entries
+	return sessions
 }
 
 // Caller must not hold the registry lock while reading entries.
 // snapshotByIDs releases the registry lock before reading each session's fields.
-func (r *clientSessionRegistry) snapshotByIDs(ids []int64, now time.Time) []clientListEntry {
+func (r *clientSessionRegistry) snapshotByIDs(ids []int64) []*Session {
 	r.RLock()
 	sessions := make([]*Session, 0, len(ids))
 	for _, id := range ids {
@@ -115,11 +110,7 @@ func (r *clientSessionRegistry) snapshotByIDs(ids []int64, now time.Time) []clie
 	}
 	r.RUnlock()
 
-	entries := make([]clientListEntry, 0, len(sessions))
-	for _, s := range sessions {
-		entries = append(entries, s.clientListEntry(now))
-	}
-	return entries
+	return sessions
 }
 
 type clientListEntry struct {
@@ -179,8 +170,12 @@ func (s *Session) clientListEntry(now time.Time) clientListEntry {
 		User:   user,
 	}
 	if s.Conn != nil {
-		entry.Addr = s.Conn.RemoteAddr()
-		entry.LAddr = s.Conn.LocalAddr()
+		s.clientAddr.once.Do(func() {
+			s.clientAddr.remote = s.Conn.RemoteAddr()
+			s.clientAddr.local = s.Conn.LocalAddr()
+		})
+		entry.Addr = s.clientAddr.remote
+		entry.LAddr = s.clientAddr.local
 	}
 	return entry
 }
@@ -200,31 +195,35 @@ func (r *clientSessionRegistry) handleRequestClient(caller *Session, req *Reques
 		}
 		return nil
 	case "LIST":
-		return r.handleRequestClientList(caller, req)
+		return r.handleRequestClientList(req)
 	default:
 		req.Resp = redis.NewErrorf("ERR unsupported CLIENT subcommand '%s'", string(req.Multi[1].Value))
 		return nil
 	}
 }
 
-func (r *clientSessionRegistry) handleRequestClientList(caller *Session, req *Request) error {
-	entries, ok := r.parseClientListEntries(caller, req)
+func (r *clientSessionRegistry) handleRequestClientList(req *Request) error {
+	now := time.Now()
+	sessions, ok := r.parseClientListEntries(req)
 	if !ok {
 		return nil
 	}
-	req.Resp = redis.NewBulkBytes(formatClientList(entries))
+	buf := newClientListBuffer(len(sessions))
+	for _, s := range sessions {
+		buf = appendClientListEntry(buf, s.clientListEntry(now))
+	}
+	req.Resp = redis.NewBulkBytes(buf)
 	return nil
 }
 
-func (r *clientSessionRegistry) parseClientListEntries(_ *Session, req *Request) ([]clientListEntry, bool) {
-	now := time.Now()
+func (r *clientSessionRegistry) parseClientListEntries(req *Request) ([]*Session, bool) {
 	switch {
 	case len(req.Multi) == 2:
-		return r.snapshot(now), true
+		return r.snapshot(), true
 	case len(req.Multi) == 4 && strings.EqualFold(string(req.Multi[2].Value), "TYPE"):
 		switch typ := strings.ToLower(string(req.Multi[3].Value)); typ {
 		case "normal":
-			return r.snapshot(now), true
+			return r.snapshot(), true
 		case "master", "replica", "pubsub":
 			return nil, true
 		default:
@@ -241,42 +240,50 @@ func (r *clientSessionRegistry) parseClientListEntries(_ *Session, req *Request)
 			}
 			ids = append(ids, id)
 		}
-		return r.snapshotByIDs(ids, now), true
+		return r.snapshotByIDs(ids), true
 	default:
 		req.Resp = redis.NewErrorf("ERR syntax error")
 		return nil, false
 	}
 }
 
-func formatClientList(entries []clientListEntry) []byte {
-	var b bytes.Buffer
-	for _, e := range entries {
-		fields := []string{
-			fmt.Sprintf("id=%d", e.ID),
-			"addr=" + e.Addr,
-			"laddr=" + e.LAddr,
-			"name=",
-			fmt.Sprintf("age=%d", e.Age),
-			fmt.Sprintf("idle=%d", e.Idle),
-			"flags=" + e.Flags,
-			fmt.Sprintf("db=%d", e.DB),
-			"sub=0",
-			"psub=0",
-			"ssub=0",
-			"multi=-1",
-			"qbuf=0",
-			"qbuf-free=0",
-			"obl=0",
-			"oll=0",
-			"omem=0",
-			"events=" + e.Events,
-			"cmd=" + e.Cmd,
-			"user=" + e.User,
-			"redir=-1",
-			"resp=2",
-		}
-		b.WriteString(strings.Join(fields, " "))
-		b.WriteByte('\n')
+func newClientListBuffer(n int) []byte {
+	if n == 0 {
+		// 与原 bytes.Buffer 零值一致，空结果在 RESP2 中编码为 null bulk。
+		return nil
 	}
-	return b.Bytes()
+	// 常见 IPv4 连接每行约 200 字节，长地址和用户名按需扩容。
+	return make([]byte, 0, n*208)
+}
+
+func formatClientList(entries []clientListEntry) []byte {
+	b := newClientListBuffer(len(entries))
+	for _, e := range entries {
+		b = appendClientListEntry(b, e)
+	}
+	return b
+}
+
+func appendClientListEntry(b []byte, e clientListEntry) []byte {
+	b = append(b, "id="...)
+	b = strconv.AppendInt(b, e.ID, 10)
+	b = append(b, " addr="...)
+	b = append(b, e.Addr...)
+	b = append(b, " laddr="...)
+	b = append(b, e.LAddr...)
+	b = append(b, " name= age="...)
+	b = strconv.AppendInt(b, e.Age, 10)
+	b = append(b, " idle="...)
+	b = strconv.AppendInt(b, e.Idle, 10)
+	b = append(b, " flags="...)
+	b = append(b, e.Flags...)
+	b = append(b, " db="...)
+	b = strconv.AppendInt(b, int64(e.DB), 10)
+	b = append(b, " sub=0 psub=0 ssub=0 multi=-1 qbuf=0 qbuf-free=0 obl=0 oll=0 omem=0 events="...)
+	b = append(b, e.Events...)
+	b = append(b, " cmd="...)
+	b = append(b, e.Cmd...)
+	b = append(b, " user="...)
+	b = append(b, e.User...)
+	return append(b, " redir=-1 resp=2\n"...)
 }
